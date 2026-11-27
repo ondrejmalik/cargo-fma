@@ -6,43 +6,162 @@ use std::time::Instant;
 
 use crate::ir::find_llvm_tool;
 
-const NON_VEX_V_PREFIX: &[&str] = &[
-    "verr", "verw", "vmcall", "vmlaunch", "vmresume", "vmxoff", "vmxon", "vmclear", "vmptrld",
-    "vmptrst", "vmread", "vmwrite", "vmfunc", "vmmcall", "vmload", "vmsave", "vmrun", "vmgexit",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Legacy,
+    Vex,
+    Evex,
+}
 
-const YMM_MEM_ONLY: &[&str] = &[
-    "vmovdqu",
-    "vmovdqa",
-    "vmovups",
-    "vmovaps",
-    "vmovntdq",
-    "vmovntps",
-    "vmovntpd",
-    "vmovapd",
-    "vmovupd",
-    "vzeroupper",
-    "vzeroall",
-    "vinserti128",
-    "vextracti128",
-    "vinsertf128",
-    "vextractf128",
-    "vbroadcastss",
-    "vbroadcastsd",
-    "vpbroadcastb",
-    "vpbroadcastw",
-    "vpbroadcastd",
-    "vpbroadcastq",
-    "vbroadcasti128",
-    "vbroadcastf128",
-    "vpxor",
-    "vxorps",
-    "vxorpd",
-    "vmovntdqa",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdWidth {
+    Scalar, // ss / sd / sh
+    W128,   // xmm (packed)
+    W256,   // ymm
+    W512,   // zmm
+    Mask,   // k0..k7 opmask ops (VEX-encoded)
+}
 
-fn is_vex(mn: &str) -> bool {
-    mn.starts_with('v') && !NON_VEX_V_PREFIX.iter().any(|p| mn.starts_with(p))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpClass {
+    Fp,
+    Int,
+    Mem,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct WidthStats {
+    fp: u64,
+    int: u64,
+    mem: u64,
+    legacy: u64,
+    vex: u64,
+    evex: u64,
+}
+
+impl WidthStats {
+    fn total(&self) -> u64 {
+        self.fp + self.int + self.mem
+    }
+
+    fn record(&mut self, class: OpClass, enc: Encoding) {
+        match class {
+            OpClass::Fp => self.fp += 1,
+            OpClass::Int => self.int += 1,
+            OpClass::Mem => self.mem += 1,
+        }
+        match enc {
+            Encoding::Legacy => self.legacy += 1,
+            Encoding::Vex => self.vex += 1,
+            Encoding::Evex => self.evex += 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AuditStats {
+    total: u64,
+    scalar: WidthStats,
+    w128: WidthStats,
+    w256: WidthStats,
+    w512: WidthStats,
+    opmask: u64,
+    fma_s: u64,
+    fma_128: u64,
+    fma_256: u64,
+    fma_512: u64,
+    unfused_s: u64,
+    unfused_128: u64,
+    unfused_256: u64,
+    unfused_512: u64,
+    vzeroupper: u64,
+    vhadd: u64,
+    fma_counts: HashMap<String, u64>,
+    prev_mn: String,
+    prev_width: Option<SimdWidth>,
+}
+
+impl AuditStats {
+    fn ingest_line(&mut self, line: &str) {
+        let s = line.trim();
+        if s.is_empty()
+            || s.ends_with(':')
+            || s.contains("file format")
+            || s.starts_with("Disassembly")
+        {
+            return;
+        }
+        let Some((mut mn, mut ops, enc)) = parse_instruction_line(s) else {
+            return;
+        };
+        if matches!(
+            mn,
+            "int3" | "nop" | "data16" | "cs" | "ds" | "es" | "fs" | "gs" | "ss"
+        ) {
+            return;
+        }
+        if matches!(mn, "lock" | "rep" | "repe" | "repne") && !ops.is_empty() {
+            let mut p2 = ops.splitn(2, char::is_whitespace);
+            mn = p2.next().unwrap_or("");
+            ops = p2.next().unwrap_or("").trim();
+        }
+        self.total += 1;
+
+        if matches!(mn, "vzeroupper" | "vzeroall") {
+            if mn == "vzeroupper" {
+                self.vzeroupper += 1;
+            }
+            self.prev_mn.clear();
+            self.prev_width = None;
+            return;
+        }
+
+        let width = classify_simd_width(mn, ops, enc);
+
+        if let Some(w) = width {
+            if matches!(mn, "vhaddps" | "vhsubps" | "vhaddpd" | "vhsubpd") {
+                self.vhadd += 1;
+            }
+            if is_fma(mn) {
+                *self.fma_counts.entry(mn.to_string()).or_insert(0) += 1;
+                match w {
+                    SimdWidth::Scalar => self.fma_s += 1,
+                    SimdWidth::W128 => self.fma_128 += 1,
+                    SimdWidth::W256 => self.fma_256 += 1,
+                    SimdWidth::W512 => self.fma_512 += 1,
+                    SimdWidth::Mask => {}
+                }
+            }
+
+            let op = classify_op(mn);
+            match w {
+                SimdWidth::Scalar => self.scalar.record(op, enc),
+                SimdWidth::W128 => self.w128.record(op, enc),
+                SimdWidth::W256 => self.w256.record(op, enc),
+                SimdWidth::W512 => self.w512.record(op, enc),
+                SimdWidth::Mask => self.opmask += 1,
+            }
+        }
+
+        if matches!(self.prev_mn.as_str(), "vmulss" | "vmulsd")
+            && matches!(mn, "vaddss" | "vsubss" | "vaddsd" | "vsubsd")
+        {
+            self.unfused_s += 1;
+        } else if matches!(self.prev_mn.as_str(), "vmulps" | "vmulpd")
+            && matches!(mn, "vaddps" | "vsubps" | "vaddpd" | "vsubpd")
+        {
+            match (self.prev_width, width) {
+                (Some(SimdWidth::W512), Some(SimdWidth::W512)) => self.unfused_512 += 1,
+                (Some(SimdWidth::W256), Some(SimdWidth::W256)) => self.unfused_256 += 1,
+                (Some(SimdWidth::W128), Some(SimdWidth::W128)) => self.unfused_128 += 1,
+                _ => {}
+            }
+        }
+
+        self.prev_mn.clear();
+        self.prev_mn.push_str(mn);
+        self.prev_width = width;
+    }
 }
 
 fn is_fma(mn: &str) -> bool {
@@ -56,38 +175,81 @@ fn is_hex_byte(token: &str) -> bool {
     token.len() == 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_instruction_line(line: &str) -> Option<(&str, &str, bool)> {
-    let s = line.trim();
-    let mut tokens = s.split_whitespace().peekable();
-    let first = tokens.next()?;
-    let (mn, is_evex) = if is_hex_byte(first) {
-        let is_evex = first.eq_ignore_ascii_case("62");
-        while tokens.next_if(|token| is_hex_byte(token)).is_some() {}
-        (tokens.next()?, is_evex)
-    } else {
-        (first, false)
+fn parse_instruction_line(line: &str) -> Option<(&str, &str, Encoding)> {
+    let mut rest = line.trim();
+    let mut encoding = Encoding::Legacy;
+    let mut prefix_done = false;
+
+    loop {
+        let tok = rest.split_whitespace().next()?;
+        if !is_hex_byte(tok) {
+            break;
+        }
+        if !prefix_done {
+            let b = u8::from_str_radix(tok, 16).ok()?;
+            match b {
+                // Segment overrides (ES/CS/SS/DS/FS/GS) and addr-size override can precede VEX/EVEX.
+                0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67 => {}
+                0x62 => {
+                    encoding = Encoding::Evex;
+                    prefix_done = true;
+                }
+                0xc4 | 0xc5 => {
+                    encoding = Encoding::Vex;
+                    prefix_done = true;
+                }
+                _ => prefix_done = true,
+            }
+        }
+        rest = rest[tok.len()..].trim_start();
+    }
+
+    let (mn, ops) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None if !rest.is_empty() => (rest, ""),
+        None => return None,
     };
-    let ops_start = s.find(mn)? + mn.len();
-    Some((mn, s[ops_start..].trim(), is_evex))
+    Some((mn, ops, encoding))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvexWidth {
-    Xmm,
-    Ymm,
-    Zmm,
-    Other,
-}
-
-fn evex_width(ops: &str) -> EvexWidth {
+fn classify_simd_width(mn: &str, ops: &str, enc: Encoding) -> Option<SimdWidth> {
     if ops.contains("zmm") {
-        EvexWidth::Zmm
+        Some(SimdWidth::W512)
     } else if ops.contains("ymm") {
-        EvexWidth::Ymm
+        Some(SimdWidth::W256)
     } else if ops.contains("xmm") {
-        EvexWidth::Xmm
+        let base = mn.strip_prefix('v').unwrap_or(mn);
+        let is_scalar = !base.starts_with('p')
+            && !base.contains("broadcast")
+            && (base.ends_with("ss") || base.ends_with("sd") || base.ends_with("sh"));
+        Some(if is_scalar {
+            SimdWidth::Scalar
+        } else {
+            SimdWidth::W128
+        })
+    } else if enc == Encoding::Vex && mn.starts_with('k') {
+        Some(SimdWidth::Mask)
     } else {
-        EvexWidth::Other
+        None
+    }
+}
+
+fn classify_op(mn: &str) -> OpClass {
+    let base = mn.strip_prefix('v').unwrap_or(mn);
+    if base.starts_with("mov")
+        || base.starts_with("broadcast")
+        || base.starts_with("pbroadcast")
+        || base.starts_with("insert")
+        || base.starts_with("extract")
+        || base.starts_with("pxor")
+        || base.starts_with("xorps")
+        || base.starts_with("xorpd")
+    {
+        OpClass::Mem
+    } else if base.starts_with('p') {
+        OpClass::Int
+    } else {
+        OpClass::Fp
     }
 }
 
@@ -123,30 +285,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         .ok_or("failed to capture llvm-objdump stdout")?;
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, stdout);
     let mut line = String::with_capacity(256);
-
-    let mut total = 0u64;
-    let mut v128_s = 0u64;
-    let mut v128_p = 0u64;
-    let mut v256_fp = 0u64;
-    let mut v256_int = 0u64;
-    let mut v256_mem = 0u64;
-    let mut evex_xmm = 0u64;
-    let mut evex_ymm = 0u64;
-    let mut evex_zmm = 0u64;
-    let mut evex_other = 0u64;
-    let mut leg = 0u64;
-    let mut fma_s = 0u64;
-    let mut fma_128 = 0u64;
-    let mut fma_256 = 0u64;
-    let mut unfused_s = 0u64;
-    let mut unfused_128 = 0u64;
-    let mut unfused_256 = 0u64;
-    let mut vzeroupper = 0u64;
-    let mut vhadd = 0u64;
-    let mut fma_counts: HashMap<String, u64> = HashMap::new();
-
-    let mut prev_mn = String::new();
-    let mut prev_ymm = false;
+    let mut stats = AuditStats::default();
 
     loop {
         line.clear();
@@ -156,107 +295,32 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         if n == 0 {
             break;
         }
-        let s = line.trim();
-        if s.is_empty()
-            || s.ends_with(':')
-            || s.contains("file format")
-            || s.starts_with("Disassembly")
-        {
-            continue;
-        }
-        let Some((mut mn, mut ops, is_evex)) = parse_instruction_line(s) else {
-            continue;
-        };
-        if matches!(
-            mn,
-            "int3" | "nop" | "data16" | "cs" | "ds" | "es" | "fs" | "gs" | "ss"
-        ) {
-            continue;
-        }
-        if matches!(mn, "lock" | "rep" | "repe" | "repne") && !ops.is_empty() {
-            let mut p2 = ops.splitn(2, char::is_whitespace);
-            mn = p2.next().unwrap_or("");
-            ops = p2.next().unwrap_or("").trim();
-        }
-        total += 1;
-        let has_ymm = ops.contains("ymm");
-
-        if is_evex {
-            match evex_width(ops) {
-                EvexWidth::Xmm => evex_xmm += 1,
-                EvexWidth::Ymm => evex_ymm += 1,
-                EvexWidth::Zmm => evex_zmm += 1,
-                EvexWidth::Other => evex_other += 1,
-            }
-        } else if is_vex(mn) {
-            if mn == "vzeroupper" {
-                vzeroupper += 1;
-            } else if matches!(mn, "vhaddps" | "vhsubps" | "vhaddpd" | "vhsubpd") {
-                vhadd += 1;
-            }
-            if is_fma(mn) {
-                *fma_counts.entry(mn.to_string()).or_insert(0) += 1;
-                if has_ymm {
-                    fma_256 += 1;
-                } else if mn.ends_with("ss") || mn.ends_with("sd") {
-                    fma_s += 1;
-                } else {
-                    fma_128 += 1;
-                }
-            }
-            if has_ymm {
-                if YMM_MEM_ONLY.contains(&mn) {
-                    v256_mem += 1;
-                } else if mn.starts_with("vp") {
-                    v256_int += 1;
-                } else {
-                    v256_fp += 1;
-                }
-            } else if (mn.ends_with("ss") || mn.ends_with("sd")) && !mn.starts_with("vbroadcast") {
-                v128_s += 1;
-            } else {
-                v128_p += 1;
-            }
-        } else if ops.contains("xmm") {
-            leg += 1;
-        }
-
-        if matches!(prev_mn.as_str(), "vmulss" | "vmulsd")
-            && matches!(mn, "vaddss" | "vsubss" | "vaddsd" | "vsubsd")
-        {
-            unfused_s += 1;
-        } else if matches!(prev_mn.as_str(), "vmulps" | "vmulpd")
-            && matches!(mn, "vaddps" | "vsubps" | "vaddpd" | "vsubpd")
-        {
-            if prev_ymm && has_ymm {
-                unfused_256 += 1;
-            } else {
-                unfused_128 += 1;
-            }
-        }
-
-        prev_mn.clear();
-        prev_mn.push_str(mn);
-        prev_ymm = has_ymm;
+        stats.ingest_line(&line);
     }
 
     let _ = child.wait();
 
-    let denom = total.max(1) as f64;
-    let avx512 = evex_xmm + evex_ymm + evex_zmm + evex_other;
-    let v128_tot = v128_s + v128_p;
-    let v256_tot = v256_fp + v256_int + v256_mem;
-    let fma_tot = fma_s + fma_128 + fma_256;
-    let fma_packed = fma_128 + fma_256;
-    let ratio_str = if fma_s > 0 {
-        format!("{:.2}:1", fma_packed as f64 / fma_s as f64)
+    let denom = stats.total.max(1) as f64;
+    let scalar_tot = stats.scalar.total();
+    let w128_tot = stats.w128.total();
+    let w256_tot = stats.w256.total();
+    let w512_tot = stats.w512.total();
+    let leg_tot =
+        stats.scalar.legacy + stats.w128.legacy + stats.w256.legacy + stats.w512.legacy;
+    let vex_tot =
+        stats.scalar.vex + stats.w128.vex + stats.w256.vex + stats.w512.vex + stats.opmask;
+    let evex_tot = stats.scalar.evex + stats.w128.evex + stats.w256.evex + stats.w512.evex;
+    let fma_tot = stats.fma_s + stats.fma_128 + stats.fma_256 + stats.fma_512;
+    let fma_packed = stats.fma_128 + stats.fma_256 + stats.fma_512;
+    let ratio_str = if stats.fma_s > 0 {
+        format!("{:.2}:1", fma_packed as f64 / stats.fma_s as f64)
     } else if fma_packed > 0 {
         "inf:1".to_string()
     } else {
         "0:0".to_string()
     };
 
-    let mut top_fma: Vec<(&String, &u64)> = fma_counts.iter().collect();
+    let mut top_fma: Vec<(&String, &u64)> = stats.fma_counts.iter().collect();
     top_fma.sort_by(|a, b| b.1.cmp(a.1));
 
     println!(
@@ -264,31 +328,73 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         binary.display(),
         t0.elapsed().as_secs_f64()
     );
-    println!("  Total instructions : {total}");
+    println!("  Total instructions : {}", stats.total);
     println!(
-        "  VEX 128-bit (xmm)  : {v128_tot} ({:.3}%) [scalar={v128_s}, packed={v128_p}]",
-        100.0 * v128_tot as f64 / denom
+        "  Scalar FP (ss/sd)  : {scalar_tot} ({:.3}%) [fp={}, mem={} | leg={}, vex={}, evex={}]",
+        100.0 * scalar_tot as f64 / denom,
+        stats.scalar.fp,
+        stats.scalar.mem,
+        stats.scalar.legacy,
+        stats.scalar.vex,
+        stats.scalar.evex,
     );
     println!(
-        "  VEX 256-bit (ymm)  : {v256_tot} ({:.3}%) [fp={v256_fp} ({:.4}%), int={v256_int}, mem={v256_mem}]",
-        100.0 * v256_tot as f64 / denom,
-        100.0 * v256_fp as f64 / denom
+        "  128-bit (xmm)      : {w128_tot} ({:.3}%) [fp={}, int={}, mem={} | leg={}, vex={}, evex={}]",
+        100.0 * w128_tot as f64 / denom,
+        stats.w128.fp,
+        stats.w128.int,
+        stats.w128.mem,
+        stats.w128.legacy,
+        stats.w128.vex,
+        stats.w128.evex,
     );
     println!(
-        "  Legacy SSE (xmm)   : {leg} ({:.4}%)",
-        100.0 * leg as f64 / denom
+        "  256-bit (ymm)      : {w256_tot} ({:.3}%) [fp={} ({:.4}%), int={}, mem={} | vex={}, evex={}]",
+        100.0 * w256_tot as f64 / denom,
+        stats.w256.fp,
+        100.0 * stats.w256.fp as f64 / denom,
+        stats.w256.int,
+        stats.w256.mem,
+        stats.w256.vex,
+        stats.w256.evex,
     );
     println!(
-        "  AVX-512 (EVEX)     : {avx512} ({:.4}%) [xmm={evex_xmm}, ymm={evex_ymm}, zmm={evex_zmm}, other={evex_other}]",
-        100.0 * avx512 as f64 / denom
+        "  512-bit (zmm)      : {w512_tot} ({:.3}%) [fp={} ({:.4}%), int={}, mem={} | evex={}]",
+        100.0 * w512_tot as f64 / denom,
+        stats.w512.fp,
+        100.0 * stats.w512.fp as f64 / denom,
+        stats.w512.int,
+        stats.w512.mem,
+        stats.w512.evex,
     );
     println!(
-        "  FMA3 TOTAL         : {fma_tot} ({:.4}%) [scalar={fma_s}, 128b={fma_128}, 256b={fma_256}]",
-        100.0 * fma_tot as f64 / denom
+        "  Opmask (k0-k7)     : {} ({:.3}%)",
+        stats.opmask,
+        100.0 * stats.opmask as f64 / denom,
+    );
+    println!(
+        "  Encoding summary   : legacy_sse={leg_tot} ({:.4}%), vex={vex_tot} ({:.3}%), evex={evex_tot} ({:.4}%)",
+        100.0 * leg_tot as f64 / denom,
+        100.0 * vex_tot as f64 / denom,
+        100.0 * evex_tot as f64 / denom,
+    );
+    println!(
+        "  FMA3 TOTAL         : {fma_tot} ({:.4}%) [scalar={}, 128b={}, 256b={}, 512b={}]",
+        100.0 * fma_tot as f64 / denom,
+        stats.fma_s,
+        stats.fma_128,
+        stats.fma_256,
+        stats.fma_512,
     );
     println!("  Packed:Scalar FMA  : {ratio_str}");
-    println!("  Adjacent unfused   : scalar={unfused_s}, xmm={unfused_128}, ymm={unfused_256}");
-    println!("  vzeroupper         : {vzeroupper} | vhadd/vhsub: {vhadd}");
+    println!(
+        "  Adjacent unfused   : scalar={}, 128b={}, 256b={}, 512b={}",
+        stats.unfused_s, stats.unfused_128, stats.unfused_256, stats.unfused_512,
+    );
+    println!(
+        "  vzeroupper         : {} | vhadd/vhsub: {}",
+        stats.vzeroupper, stats.vhadd
+    );
     if !top_fma.is_empty() {
         let top_str: Vec<String> = top_fma
             .into_iter()
@@ -305,36 +411,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identifies_evex_with_xmm_ymm_and_zmm_operands() {
+    fn identifies_evex_vex_and_legacy_encodings() {
         for line in [
             "62 f1 7c 08 58 c1 vaddps xmm0, xmm0, xmm1",
             "62 f1 7c 28 58 c1 vaddps ymm0, ymm0, ymm1",
             "62 f1 7c 48 58 c1 vaddps zmm0, zmm0, zmm1",
+            "64 62 f1 7c 48 58 00 vaddps zmm0, zmm0, zmmword ptr fs:[rax]",
         ] {
-            let (_, _, is_evex) = parse_instruction_line(line).unwrap();
-            assert!(is_evex, "expected EVEX encoding: {line}");
+            let (_, _, enc) = parse_instruction_line(line).unwrap();
+            assert_eq!(enc, Encoding::Evex, "expected EVEX encoding: {line}");
         }
+
+        assert_eq!(
+            parse_instruction_line("c5 f8 58 c1 vaddps xmm0, xmm0, xmm1")
+                .unwrap()
+                .2,
+            Encoding::Vex
+        );
+        assert_eq!(
+            parse_instruction_line("c4 e2 79 a8 c1 vfmadd213ps xmm0, xmm0, xmm1")
+                .unwrap()
+                .2,
+            Encoding::Vex
+        );
+        assert_eq!(
+            parse_instruction_line("0f 58 c1 addps xmm0, xmm1")
+                .unwrap()
+                .2,
+            Encoding::Legacy
+        );
     }
 
     #[test]
-    fn groups_evex_instructions_by_vector_width() {
-        assert_eq!(evex_width("xmm0, xmm0, xmm1"), EvexWidth::Xmm);
-        assert_eq!(evex_width("ymm0, ymm0, ymm1"), EvexWidth::Ymm);
-        assert_eq!(evex_width("zmm0, zmm0, zmm1"), EvexWidth::Zmm);
-        assert_eq!(evex_width("k1, k2"), EvexWidth::Other);
+    fn classifies_widths_and_excludes_non_simd_vex() {
+        assert_eq!(
+            classify_simd_width("vaddss", "xmm0, xmm0, xmm1", Encoding::Vex),
+            Some(SimdWidth::Scalar)
+        );
+        assert_eq!(
+            classify_simd_width("vaddps", "xmm0, xmm0, xmm1", Encoding::Evex),
+            Some(SimdWidth::W128)
+        );
+        assert_eq!(
+            classify_simd_width("vpmaxsd", "xmm0, xmm0, xmm1", Encoding::Vex),
+            Some(SimdWidth::W128)
+        );
+        assert_eq!(
+            classify_simd_width("vaddps", "ymm0, ymm0, ymm1", Encoding::Evex),
+            Some(SimdWidth::W256)
+        );
+        assert_eq!(
+            classify_simd_width("vaddps", "zmm0, zmm0, zmm1", Encoding::Evex),
+            Some(SimdWidth::W512)
+        );
+        assert_eq!(
+            classify_simd_width("kandw", "k1, k0, k1", Encoding::Vex),
+            Some(SimdWidth::Mask)
+        );
+        assert_eq!(
+            classify_simd_width("shlx", "eax, ecx, eax", Encoding::Vex),
+            None
+        );
     }
 
     #[test]
-    fn distinguishes_vex_and_legacy_encodings() {
-        assert!(
-            !parse_instruction_line("c5 f8 58 c1 vaddps xmm0, xmm0, xmm1")
-                .unwrap()
-                .2
-        );
-        assert!(
-            !parse_instruction_line("0f 58 c1 addps xmm0, xmm1")
-                .unwrap()
-                .2
-        );
+    fn counts_evex_fma_and_unfused_512_bit_consistently() {
+        let mut stats = AuditStats::default();
+        for line in [
+            "62 f2 7d 48 a8 c1 vfmadd213ps zmm0, zmm0, zmm1",
+            "62 f2 7d 28 a8 c1 vfmadd213ps ymm0, ymm0, ymm1",
+            "62 f2 7d 08 a9 c1 vfmadd213ss xmm0, xmm0, xmm1",
+            "62 f1 7c 48 59 c1 vmulps zmm0, zmm0, zmm1",
+            "62 f1 7c 48 58 c1 vaddps zmm0, zmm0, zmm1",
+            "c5 f8 77 vzeroupper",
+            "c5 f8 41 c9 kandw k1, k0, k1",
+        ] {
+            stats.ingest_line(line);
+        }
+
+        assert_eq!(stats.total, 7);
+        assert_eq!(stats.fma_512, 1);
+        assert_eq!(stats.fma_256, 1);
+        assert_eq!(stats.fma_s, 1);
+        assert_eq!(stats.unfused_512, 1);
+        assert_eq!(stats.unfused_128, 0);
+        assert_eq!(stats.w512.fp, 3);
+        assert_eq!(stats.w512.evex, 3);
+        assert_eq!(stats.w128.total(), 0);
+        assert_eq!(stats.vzeroupper, 1);
+        assert_eq!(stats.opmask, 1);
     }
 }
