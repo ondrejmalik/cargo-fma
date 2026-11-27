@@ -173,6 +173,12 @@ pub struct RewriteConfig<'a> {
     pub opt_passes: &'a str,
 }
 
+fn llc_relocation_model(host: &str) -> Option<&'static str> {
+    host.split('-')
+        .any(|component| component == "linux")
+        .then_some("pic")
+}
+
 /// Takes a Fat-LTO bitcode file (`*.lto.after-restriction.bc`), injects IR fast-math flags,
 /// runs `opt -passes=lto<O3>` and `llc -O3 -filetype=obj`, and writes `obj_out`.
 pub fn rewrite_and_compile_lto_bc(
@@ -266,10 +272,13 @@ pub fn rewrite_and_compile_lto_bc(
         "[cargo-fma] lowering to machine code with llc -O3 -mcpu={}...",
         cfg.cpu
     );
+    let mut llc_cmd = Command::new(&llc);
+    llc_cmd.arg("-O3").arg(format!("-mcpu={}", cfg.cpu));
+    if let Some(relocation_model) = llc_relocation_model(cfg.host) {
+        llc_cmd.arg(format!("-relocation-model={relocation_model}"));
+    }
     run_checked(
-        Command::new(&llc)
-            .arg("-O3")
-            .arg(format!("-mcpu={}", cfg.cpu))
+        llc_cmd
             .arg("-filetype=obj")
             .arg(&bc_opt)
             .arg("-o")
@@ -292,6 +301,15 @@ pub fn rewrite_and_compile_lto_bc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_pic_relocations_for_linux_only() {
+        assert_eq!(
+            llc_relocation_model("x86_64-unknown-linux-gnu"),
+            Some("pic")
+        );
+        assert_eq!(llc_relocation_model("x86_64-pc-windows-msvc"), None);
+    }
 
     #[test]
     fn patches_plain_and_partial_flags() {
