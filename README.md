@@ -16,7 +16,7 @@ Unlike Clang (`-ffp-contract=fast`), `rustc` preserves strict IEEE-754 floating-
 | `cargo fma fast` | Injects `-C target-cpu=<cpu> -C llvm-args=-fp-contract=fast` via `CARGO_ENCODED_RUSTFLAGS` | Backend `SelectionDAG` fusion of adjacent `fmul + fadd/fsub` across all crates (never silently dropped by `--target` or `.cargo/config.toml`). |
 | `cargo fma contract` | Forces Fat LTO + wraps the linker, rewrites merged pre-LTO bitcode to add IR `contract` on every `fadd`/`fsub`/`fmul`/`fdiv`, re-runs `opt -passes=lto<O3>` + `llc -O3`, and links natively | Middle-end + backend FMA contraction across inlined boundaries without reordering reductions. |
 | `cargo fma nuclear` | Same transparent Fat-LTO bitcode pipeline, injecting **`reassoc contract`** (or full `fast` with `--fast-math`) | Full FMA contraction **plus** reassociated/vectorized 128-bit (`xmm`) & 256-bit (`ymm`) FMA reduction loops (e.g., dot products, sums, noise/DSP). |
-| `cargo fma audit <bin>` | Streams `llvm-objdump` over any `.exe`/ELF/`.o` | Prints VEX 128-bit vs 256-bit breakdown, Legacy SSE, FMA3 scalar/128b/256b counts, **Packed:Scalar FMA ratio**, and remaining unfused `vmul+vadd` pairs. |
+| `cargo fma audit <bin>` | Streams `llvm-objdump` over any `.exe`/ELF/`.o` | Prints Legacy SSE, VEX 128-bit and 256-bit, all EVEX-encoded AVX-512 instructions, FMA3 scalar/128b/256b counts, **Packed:Scalar FMA ratio**, and remaining unfused `vmul+vadd` pairs. |
 
 ## How `nuclear` & `contract` Work (Without Hardcoding Linker Flags)
 

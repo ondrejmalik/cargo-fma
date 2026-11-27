@@ -17,7 +17,7 @@ SUBCOMMANDS:
     fast       Method 1: build with `-C target-cpu=<cpu> -C llvm-args=-fp-contract=fast`
     contract   Method 2a: Fat-LTO + inject LLVM IR `contract` on all FP ops & relink
     nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
-    audit      Disassemble a binary/object and report VEX 128/256, FMA3, and packed:scalar ratio
+    audit      Disassemble a binary/object and report SSE, VEX 128/256, EVEX/AVX-512, and FMA3
 
 OPTIONS (for fast / contract / nuclear):
     --cpu <CPU>          Target CPU passed to rustc/opt/llc (default: x86-64-v3; supports `native`)

@@ -52,6 +52,25 @@ fn is_fma(mn: &str) -> bool {
         || mn.starts_with("vfnmsub")
 }
 
+fn is_hex_byte(token: &str) -> bool {
+    token.len() == 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_instruction_line(line: &str) -> Option<(&str, &str, bool)> {
+    let s = line.trim();
+    let mut tokens = s.split_whitespace().peekable();
+    let first = tokens.next()?;
+    let (mn, is_evex) = if is_hex_byte(first) {
+        let is_evex = first.eq_ignore_ascii_case("62");
+        while tokens.next_if(|token| is_hex_byte(token)).is_some() {}
+        (tokens.next()?, is_evex)
+    } else {
+        (first, false)
+    };
+    let ops_start = s.find(mn)? + mn.len();
+    Some((mn, s[ops_start..].trim(), is_evex))
+}
+
 fn find_objdump(sysroot: &Path, host: &str) -> PathBuf {
     if let Ok(p) = find_llvm_tool(sysroot, host, "llvm-objdump") {
         return p;
@@ -71,12 +90,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
     let t0 = Instant::now();
 
     let mut child = Command::new(&objdump)
-        .args([
-            "-d",
-            "--x86-asm-syntax=intel",
-            "--no-show-raw-insn",
-            "--no-leading-addr",
-        ])
+        .args(["-d", "--x86-asm-syntax=intel", "--no-leading-addr"])
         .arg(binary)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -96,7 +110,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
     let mut v256_fp = 0u64;
     let mut v256_int = 0u64;
     let mut v256_mem = 0u64;
-    let mut evex = 0u64;
+    let mut avx512 = 0u64;
     let mut leg = 0u64;
     let mut fma_s = 0u64;
     let mut fma_128 = 0u64;
@@ -127,9 +141,9 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         {
             continue;
         }
-        let mut parts = s.splitn(2, char::is_whitespace);
-        let mut mn = parts.next().unwrap_or("");
-        let mut ops = parts.next().unwrap_or("").trim();
+        let Some((mut mn, mut ops, is_evex)) = parse_instruction_line(s) else {
+            continue;
+        };
         if matches!(
             mn,
             "int3" | "nop" | "data16" | "cs" | "ds" | "es" | "fs" | "gs" | "ss"
@@ -143,10 +157,9 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         }
         total += 1;
         let has_ymm = ops.contains("ymm");
-        let has_zmm = ops.contains("zmm") || ops.contains("{k");
 
-        if has_zmm {
-            evex += 1;
+        if is_evex {
+            avx512 += 1;
         } else if is_vex(mn) {
             if mn == "vzeroupper" {
                 vzeroupper += 1;
@@ -233,8 +246,12 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         100.0 * v256_fp as f64 / denom
     );
     println!(
-        "  Legacy SSE (xmm)   : {leg} ({:.4}%) | EVEX/AVX-512: {evex}",
+        "  Legacy SSE (xmm)   : {leg} ({:.4}%)",
         100.0 * leg as f64 / denom
+    );
+    println!(
+        "  AVX-512 (EVEX)     : {avx512} ({:.4}%)",
+        100.0 * avx512 as f64 / denom
     );
     println!(
         "  FMA3 TOTAL         : {fma_tot} ({:.4}%) [scalar={fma_s}, 128b={fma_128}, 256b={fma_256}]",
@@ -252,4 +269,35 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         println!("  Top FMA3           : {}", top_str.join(", "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_evex_with_xmm_ymm_and_zmm_operands() {
+        for line in [
+            "62 f1 7c 08 58 c1 vaddps xmm0, xmm0, xmm1",
+            "62 f1 7c 28 58 c1 vaddps ymm0, ymm0, ymm1",
+            "62 f1 7c 48 58 c1 vaddps zmm0, zmm0, zmm1",
+        ] {
+            let (_, _, is_evex) = parse_instruction_line(line).unwrap();
+            assert!(is_evex, "expected EVEX encoding: {line}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_vex_and_legacy_encodings() {
+        assert!(
+            !parse_instruction_line("c5 f8 58 c1 vaddps xmm0, xmm0, xmm1")
+                .unwrap()
+                .2
+        );
+        assert!(
+            !parse_instruction_line("0f 58 c1 addps xmm0, xmm1")
+                .unwrap()
+                .2
+        );
+    }
 }
