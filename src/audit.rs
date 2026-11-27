@@ -71,6 +71,26 @@ fn parse_instruction_line(line: &str) -> Option<(&str, &str, bool)> {
     Some((mn, s[ops_start..].trim(), is_evex))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvexWidth {
+    Xmm,
+    Ymm,
+    Zmm,
+    Other,
+}
+
+fn evex_width(ops: &str) -> EvexWidth {
+    if ops.contains("zmm") {
+        EvexWidth::Zmm
+    } else if ops.contains("ymm") {
+        EvexWidth::Ymm
+    } else if ops.contains("xmm") {
+        EvexWidth::Xmm
+    } else {
+        EvexWidth::Other
+    }
+}
+
 fn find_objdump(sysroot: &Path, host: &str) -> PathBuf {
     if let Ok(p) = find_llvm_tool(sysroot, host, "llvm-objdump") {
         return p;
@@ -110,7 +130,10 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
     let mut v256_fp = 0u64;
     let mut v256_int = 0u64;
     let mut v256_mem = 0u64;
-    let mut avx512 = 0u64;
+    let mut evex_xmm = 0u64;
+    let mut evex_ymm = 0u64;
+    let mut evex_zmm = 0u64;
+    let mut evex_other = 0u64;
     let mut leg = 0u64;
     let mut fma_s = 0u64;
     let mut fma_128 = 0u64;
@@ -159,7 +182,12 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         let has_ymm = ops.contains("ymm");
 
         if is_evex {
-            avx512 += 1;
+            match evex_width(ops) {
+                EvexWidth::Xmm => evex_xmm += 1,
+                EvexWidth::Ymm => evex_ymm += 1,
+                EvexWidth::Zmm => evex_zmm += 1,
+                EvexWidth::Other => evex_other += 1,
+            }
         } else if is_vex(mn) {
             if mn == "vzeroupper" {
                 vzeroupper += 1;
@@ -215,6 +243,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
     let _ = child.wait();
 
     let denom = total.max(1) as f64;
+    let avx512 = evex_xmm + evex_ymm + evex_zmm + evex_other;
     let v128_tot = v128_s + v128_p;
     let v256_tot = v256_fp + v256_int + v256_mem;
     let fma_tot = fma_s + fma_128 + fma_256;
@@ -250,7 +279,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
         100.0 * leg as f64 / denom
     );
     println!(
-        "  AVX-512 (EVEX)     : {avx512} ({:.4}%)",
+        "  AVX-512 (EVEX)     : {avx512} ({:.4}%) [xmm={evex_xmm}, ymm={evex_ymm}, zmm={evex_zmm}, other={evex_other}]",
         100.0 * avx512 as f64 / denom
     );
     println!(
@@ -285,6 +314,14 @@ mod tests {
             let (_, _, is_evex) = parse_instruction_line(line).unwrap();
             assert!(is_evex, "expected EVEX encoding: {line}");
         }
+    }
+
+    #[test]
+    fn groups_evex_instructions_by_vector_width() {
+        assert_eq!(evex_width("xmm0, xmm0, xmm1"), EvexWidth::Xmm);
+        assert_eq!(evex_width("ymm0, ymm0, ymm1"), EvexWidth::Ymm);
+        assert_eq!(evex_width("zmm0, zmm0, zmm1"), EvexWidth::Zmm);
+        assert_eq!(evex_width("k1, k2"), EvexWidth::Other);
     }
 
     #[test]
