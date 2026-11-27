@@ -305,8 +305,7 @@ pub fn run_audit(sysroot: &Path, host: &str, binary: &Path) -> Result<(), String
     let w128_tot = stats.w128.total();
     let w256_tot = stats.w256.total();
     let w512_tot = stats.w512.total();
-    let leg_tot =
-        stats.scalar.legacy + stats.w128.legacy + stats.w256.legacy + stats.w512.legacy;
+    let leg_tot = stats.scalar.legacy + stats.w128.legacy + stats.w256.legacy + stats.w512.legacy;
     let vex_tot =
         stats.scalar.vex + stats.w128.vex + stats.w256.vex + stats.w512.vex + stats.opmask;
     let evex_tot = stats.scalar.evex + stats.w128.evex + stats.w256.evex + stats.w512.evex;
