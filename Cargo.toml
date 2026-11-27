@@ -1,0 +1,20 @@
+[package]
+name = "cargo-fma"
+version = "0.1.0"
+edition = "2024"
+authors = ["Ondřej Malík"]
+license = "MIT OR Apache-2.0"
+description = "Cargo subcommand for global FMA3 contraction and LLVM IR fast-math (reassoc + contract) via Fat LTO + transparent linker wrapping, with built-in ISA/FMA auditing."
+readme = "README.md"
+repository = "https://github.com/ondrejmalik/cargo-fma"
+keywords = ["cargo", "fma", "simd", "avx2", "llvm"]
+categories = ["development-tools::cargo-plugins", "development-tools::build-utils"]
+
+[[bin]]
+name = "cargo-fma"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

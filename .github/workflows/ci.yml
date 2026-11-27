@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain & llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --all-targets
+      - name: Install cargo-fma
+        run: cargo install --path . --locked
+      - name: End-to-end smoke test (fast + nuclear + audit)
+        shell: bash
+        run: |
+          TMPDIR="$(mktemp -d)"
+          cat > "$TMPDIR/Cargo.toml" <<'EOF'
+          [package]
+          name = "fma_smoke"
+          version = "0.1.0"
+          edition = "2024"
+          EOF
+          mkdir -p "$TMPDIR/src"
+          cat > "$TMPDIR/src/main.rs" <<'EOF'
+          use std::hint::black_box;
+          #[inline(never)]
+          fn dot(a: &[f32], b: &[f32]) -> f32 {
+              a.iter().zip(b).map(|(x, y)| x * y).sum()
+          }
+          fn main() {
+              let a = black_box([1.25f32; 512]);
+              let b = black_box([2.5f32; 512]);
+              println!("{}", dot(&a, &b));
+          }
+          EOF
+          cd "$TMPDIR"
+          BIN="target/release/fma_smoke"
+          if [ "${RUNNER_OS}" = "Windows" ]; then BIN="${BIN}.exe"; fi
+          cargo fma fast --audit "$BIN"
+          "$BIN"
+          cargo fma nuclear --audit "$BIN"
+          "$BIN"

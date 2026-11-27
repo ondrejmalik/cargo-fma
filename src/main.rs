@@ -1,0 +1,307 @@
+mod audit;
+mod ir;
+mod linker;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn print_help() {
+    println!(
+        r#"cargo-fma — Global FMA3 contraction & IR fast-math optimizer for any Rust project
+
+USAGE:
+    cargo fma <SUBCOMMAND> [OPTIONS] [-- <CARGO_ARGS>...]
+
+SUBCOMMANDS:
+    fast       Method 1: build with `-C target-cpu=<cpu> -C llvm-args=-fp-contract=fast`
+    contract   Method 2a: Fat-LTO + inject LLVM IR `contract` on all FP ops & relink
+    nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
+    audit      Disassemble a binary/object and report VEX 128/256, FMA3, and packed:scalar ratio
+
+OPTIONS (for fast / contract / nuclear):
+    --cpu <CPU>          Target CPU passed to rustc/opt/llc (default: x86-64-v3; supports `native`)
+    --profile <PROF>     Cargo profile (default: release)
+    --fast-math          (nuclear) Inject full `fast` IR flag instead of `reassoc contract`
+    --linker <PATH>      Override real linker forwarded to by wrapper (default: rust-lld / cc)
+    --keep-debug         Do not run `opt --strip-debug` before IR rewrite (slower, larger temps)
+    --keep-temps         Keep intermediate .ll/.bc files for inspection
+    --audit <PATH>       Automatically run `cargo fma audit <PATH>` after a successful build
+    -V, --version        Show version
+    -h, --help           Show this help
+
+EXAMPLES:
+    cargo fma fast -- --bin my_app
+    cargo fma nuclear --cpu native -- --profile release --bin my_app
+    cargo fma nuclear --profile extreme -- -p horizon-client --bin horizon-client
+    cargo fma audit target/release/my_app.exe
+"#
+    );
+}
+
+fn rustc_sysroot_and_host() -> Result<(PathBuf, String), String> {
+    let sysroot_out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("failed to run rustc --print sysroot: {e}"))?;
+    if !sysroot_out.status.success() {
+        return Err("rustc --print sysroot failed".into());
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+
+    let vv_out = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("failed to run rustc -vV: {e}"))?;
+    let vv = String::from_utf8_lossy(&vv_out.stdout);
+    let host = vv
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(|s| s.trim().to_string()))
+        .ok_or("could not parse host triple from rustc -vV")?;
+
+    Ok((sysroot, host))
+}
+
+fn build_encoded_rustflags(extra: &[String]) -> String {
+    let mut flags: Vec<String> = Vec::new();
+    if let Ok(enc) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        if !enc.is_empty() {
+            flags.extend(enc.split('\x1f').map(String::from));
+        }
+    } else if let Ok(raw) = env::var("RUSTFLAGS") {
+        flags.extend(raw.split_whitespace().map(String::from));
+    }
+    flags.extend(extra.iter().cloned());
+    flags.join("\x1f")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildMode {
+    Fast,
+    Contract,
+    Nuclear,
+}
+
+fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
+    let (sysroot, host) = rustc_sysroot_and_host()?;
+
+    let mut cpu = "x86-64-v3".to_string();
+    let mut profile: Option<String> = None;
+    let mut full_fast_math = false;
+    let mut real_linker: Option<String> = None;
+    let mut strip_debug = true;
+    let mut keep_temps = false;
+    let mut audit_path: Option<PathBuf> = None;
+    let mut cargo_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                cargo_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--cpu" => {
+                i += 1;
+                cpu = args.get(i).ok_or("--cpu requires a value")?.clone();
+            }
+            "--profile" => {
+                i += 1;
+                profile = Some(args.get(i).ok_or("--profile requires a value")?.clone());
+            }
+            "--fast-math" => full_fast_math = true,
+            "--linker" => {
+                i += 1;
+                real_linker = Some(args.get(i).ok_or("--linker requires a value")?.clone());
+            }
+            "--keep-debug" => strip_debug = false,
+            "--keep-temps" => keep_temps = true,
+            "--audit" => {
+                i += 1;
+                audit_path = Some(PathBuf::from(args.get(i).ok_or("--audit requires a path")?));
+            }
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => {
+                // Forward unrecognized cargo flags directly (e.g. -p, --bin, --features, --target-dir)
+                cargo_args.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    // Check if user already passed --release or --profile in cargo_args
+    let mut profile_in_cargo: Option<String> = None;
+    let mut idx = 0;
+    while idx < cargo_args.len() {
+        if cargo_args[idx] == "--profile" {
+            if let Some(p) = cargo_args.get(idx + 1) {
+                profile_in_cargo = Some(p.clone());
+            }
+            idx += 2;
+            continue;
+        } else if let Some(p) = cargo_args[idx].strip_prefix("--profile=") {
+            profile_in_cargo = Some(p.to_string());
+        } else if cargo_args[idx] == "--release" && profile_in_cargo.is_none() {
+            profile_in_cargo = Some("release".to_string());
+        }
+        idx += 1;
+    }
+
+    let has_profile_in_cargo = profile_in_cargo.is_some();
+    let effective_profile = profile
+        .clone()
+        .or(profile_in_cargo)
+        .unwrap_or_else(|| "release".to_string());
+
+    let encoded_rustflags = build_encoded_rustflags(&[
+        "-C".into(),
+        format!("target-cpu={cpu}"),
+        "-C".into(),
+        "llvm-args=-fp-contract=fast".into(),
+    ]);
+
+    let mut cmd = Command::new("cargo");
+    match mode {
+        BuildMode::Fast => {
+            cmd.arg("build");
+            if let Some(ref p) = profile {
+                cmd.args(["--profile", p]);
+            } else if !has_profile_in_cargo {
+                cmd.arg("--release");
+            }
+            cmd.args(&cargo_args);
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags);
+            cmd.env_remove("RUSTFLAGS");
+
+            eprintln!(
+                "[cargo-fma] Mode: fast (-C target-cpu={cpu} -C llvm-args=-fp-contract=fast)"
+            );
+        }
+        BuildMode::Contract | BuildMode::Nuclear => {
+            // Verify rustup llvm-tools exist up front before spending time compiling!
+            ir::find_llvm_tool(&sysroot, &host, "opt")?;
+            ir::find_llvm_tool(&sysroot, &host, "llvm-dis")?;
+            ir::find_llvm_tool(&sysroot, &host, "llc")?;
+
+            let self_exe =
+                env::current_exe().map_err(|e| format!("cannot locate cargo-fma binary: {e}"))?;
+
+            let ir_flags = match (mode, full_fast_math) {
+                (BuildMode::Contract, _) => "contract",
+                (BuildMode::Nuclear, false) => "reassoc,contract",
+                (BuildMode::Nuclear, true) => "fast",
+                _ => unreachable!(),
+            };
+
+            cmd.arg("rustc");
+            if let Some(ref p) = profile {
+                cmd.args(["--profile", p]);
+            } else if !has_profile_in_cargo {
+                cmd.arg("--release");
+            }
+            // Force Fat LTO + CGU=1 across the whole crate graph so rustc embeds bitcode and produces one merged LTO module
+            cmd.args([
+                "--config",
+                &format!("profile.{effective_profile}.lto=\"fat\""),
+                "--config",
+                &format!("profile.{effective_profile}.codegen-units=1"),
+            ]);
+            cmd.args(&cargo_args);
+            cmd.arg("--");
+            cmd.args(["-C", "save-temps"]);
+            cmd.args(["-C", &format!("linker={}", self_exe.display())]);
+            if cfg!(windows) && host.contains("msvc") {
+                cmd.args(["-C", "linker-flavor=msvc"]);
+            }
+
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags);
+            cmd.env_remove("RUSTFLAGS");
+            cmd.env("CARGO_FMA_WRAPPER", "1");
+            cmd.env("CARGO_FMA_SYSROOT", &sysroot);
+            cmd.env("CARGO_FMA_HOST", &host);
+            cmd.env("CARGO_FMA_CPU", &cpu);
+            cmd.env("CARGO_FMA_FLAGS", ir_flags);
+            cmd.env("CARGO_FMA_STRIP_DEBUG", if strip_debug { "1" } else { "0" });
+            cmd.env("CARGO_FMA_KEEP_TEMPS", if keep_temps { "1" } else { "0" });
+            if let Some(rl) = real_linker {
+                cmd.env("CARGO_FMA_REAL_LINKER", rl);
+            }
+
+            eprintln!(
+                "[cargo-fma] Mode: {} (cpu={cpu}, IR flags=[{ir_flags}], Fat LTO via linker wrapper)",
+                if mode == BuildMode::Contract {
+                    "contract"
+                } else {
+                    "nuclear"
+                }
+            );
+        }
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo exited with {status}"));
+    }
+
+    if let Some(bin) = audit_path {
+        audit::run_audit(&sysroot, &host, &bin)?;
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    // Transparent linker wrapper mode (invoked by rustc during `cargo fma nuclear` / `contract`)
+    if env::var("CARGO_FMA_WRAPPER").as_deref() == Ok("1") {
+        return linker::run_linker_wrapper();
+    }
+
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    // When invoked as `cargo fma ...`, Cargo passes `"fma"` as argv[1].
+    if args.first().map(String::as_str) == Some("fma") {
+        args.remove(0);
+    }
+
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("cargo-fma {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+
+    let res = match sub {
+        "fast" => run_build(BuildMode::Fast, rest),
+        "contract" => run_build(BuildMode::Contract, rest),
+        "nuclear" => run_build(BuildMode::Nuclear, rest),
+        "audit" => {
+            if rest.is_empty() {
+                Err("usage: cargo fma audit <binary_or_object_path>".into())
+            } else {
+                rustc_sysroot_and_host().and_then(|(sysroot, host)| {
+                    audit::run_audit(&sysroot, &host, Path::new(&rest[0]))
+                })
+            }
+        }
+        other => Err(format!(
+            "unknown subcommand '{other}'. Run `cargo fma --help`."
+        )),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
