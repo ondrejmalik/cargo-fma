@@ -1,0 +1,13 @@
+{
+  "order": ["core", "platform", "product", "tool"],
+  "rules": {
+    "core": ["core"],
+    "platform": ["core", "platform"],
+    "product": ["platform", "product"],
+    "tool": ["core", "platform", "product", "tool"]
+  },
+  "packages": {
+    "cargo-fma": "product"
+  },
+  "allowed_exceptions": []
+}

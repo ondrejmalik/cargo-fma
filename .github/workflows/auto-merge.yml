@@ -1,0 +1,53 @@
+name: auto-merge
+
+on:
+  pull_request_target:
+    types: [labeled, ready_for_review, synchronize]
+    branches: [main]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [checks, pr-check]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  actions: read
+
+jobs:
+  merge-queue:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+        (github.event.action == 'ready_for_review' || github.event.action == 'synchronize' || github.event.label.name == 'agent-verified')) ||
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        contains(github.event.comment.body, 'Verification: PASS')) ||
+      github.event_name == 'workflow_run' ||
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: agent-auto-merge
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Evaluate verified PR queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Always sweep the queue: concurrency can replace a pending event
+          # for one PR with a later event for a different PR.
+        run: python3 -m scripts.gh_ci.auto_merge

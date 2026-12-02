@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "min_metrics": {},
+  "max_metrics": {
+    "safe_core_unsafe_blocks": 0,
+    "ffi_undocumented_unsafe": 0,
+    "lint_suppressions": 0
+  }
+}

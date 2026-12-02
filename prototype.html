@@ -1,0 +1,2320 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>cargo-fma audit — Interactive Console Prototype</title>
+  <!-- Tailwind CSS for responsive chrome and interactive filter bar -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Monospace & UI fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet" />
+  <style>
+    html, body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #070a0f;
+      color: #e2e8f0;
+      overscroll-behavior: none;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    /* Custom subtle scrollbars for filter strip */
+    .thin-scroll::-webkit-scrollbar {
+      height: 5px;
+      width: 5px;
+    }
+    .thin-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .thin-scroll::-webkit-scrollbar-thumb {
+      background: #273244;
+      border-radius: 9999px;
+    }
+    /* Prevent accidental text selection while dragging canvas */
+    #terminalCanvas {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col overflow-x-hidden bg-[#070a0f] text-slate-200 selection:bg-cyan-500/30">
+
+  <!-- Top Application Header & Utility Controls -->
+  <header class="w-full border-b border-slate-800/80 bg-[#0c1118]/95 backdrop-blur px-3 py-2.5 sm:px-4">
+    <div class="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
+      <!-- Brand / Identity -->
+      <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/10 border border-cyan-500/30">
+          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span class="mono text-xs sm:text-sm font-bold text-cyan-300 tracking-tight">cargo-fma audit</span>
+        </div>
+        <span class="hidden md:inline-block text-xs text-slate-400">
+          iced-x86 4D Tensor • ISA Gens • Reg Pressure • llvm-mca • Option A cargo-asm • 3-Tier Diff
+        </span>
+      </div>
+
+      <!-- Theme, Zoom & Utility Controls -->
+      <div class="flex items-center gap-1.5 sm:gap-2">
+        <select id="themeSelect" aria-label="Console Theme"
+          class="mono text-xs bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1.5 text-slate-300 focus:outline-none focus:border-cyan-500 cursor-pointer">
+          <option value="tokyo">Tokyo Night</option>
+          <option value="gruvbox">Gruvbox Dark</option>
+          <option value="amber">Phosphor CRT</option>
+        </select>
+
+        <div class="flex items-center rounded-lg border border-slate-700/80 bg-slate-900 overflow-hidden">
+          <button id="zoomOutBtn" title="Decrease font size" class="px-2 py-1.5 text-xs mono text-slate-300 hover:bg-slate-800 active:bg-slate-700">A-</button>
+          <button id="zoomInBtn" title="Increase font size" class="px-2 py-1.5 text-xs mono text-slate-300 hover:bg-slate-800 active:bg-slate-700 border-l border-slate-700/80">A+</button>
+        </div>
+
+        <button id="copyOutBtn" class="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition">
+          Copy Log
+        </button>
+        <button id="toggleBuilderBtn" class="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 transition">
+          Filters ▾
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Interactive Command Builder & Scenario Bar (Composable Flags) -->
+  <section id="builderPanel" class="w-full border-b border-slate-800/80 bg-[#0a0e14] px-3 py-2.5 sm:px-4 transition-all">
+    <div class="max-w-[1600px] mx-auto space-y-2.5">
+      <!-- Row 1: Quick Demo Presets -->
+      <div class="flex items-center gap-1.5 overflow-x-auto thin-scroll pb-0.5">
+        <span class="text-[11px] uppercase tracking-wider text-slate-500 font-semibold shrink-0 mr-1">Demos:</span>
+        <button data-cmd="cargo fma audit zen2top.exe --top 5 --pressure" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-cyan-300 transition">
+          1. zen2top + Pressure
+        </button>
+        <button data-cmd="cargo fma audit zen2top.exe --fp --arith --no-zero --matrix width,op" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-emerald-300 transition">
+          2. FP/Arith Slice + Matrix
+        </button>
+        <button data-cmd="cargo fma audit transforms.obj --top 4 --pressure --mca --mcpu znver2" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-amber-300 transition">
+          3. RyuJIT + llvm-mca
+        </button>
+        <button data-cmd="cargo fma audit horizon_base.exe --dbghelp --top 4 --pressure --print-asm-cmds" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-purple-300 transition">
+          4. Stripped + --dbghelp
+        </button>
+        <button data-cmd="cargo fma audit --diff horizon_base.exe horizon_nuclear.exe --dbghelp --top 5" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-rose-300 transition">
+          5. 3-Tier Stripped Diff
+        </button>
+        <button data-cmd="cargo fma audit zen2top.exe --inspect #1" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-sky-300 transition">
+          6. Option A: cargo asm
+        </button>
+        <button data-cmd="cargo fma audit horizon_base.exe --dbghelp --inspect #1" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-fuchsia-300 transition">
+          7. Annotated iced-x86
+        </button>
+        <button data-cmd="cargo fma audit transforms.obj --mca-detail #1 --mcpu znver2" class="preset-btn shrink-0 px-2.5 py-1 rounded-lg text-xs mono bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-orange-300 transition">
+          8. MCA Bottleneck
+        </button>
+      </div>
+
+      <!-- Row 2: Live Composable 4D Filter Controls -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-2 items-center bg-slate-900/60 border border-slate-800 rounded-xl p-2">
+        <!-- Binary / Mode selector -->
+        <div class="lg:col-span-3 flex items-center gap-1.5 flex-wrap">
+          <span class="text-[11px] font-semibold text-slate-400">Target:</span>
+          <select id="targetSelect" class="mono text-xs bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-cyan-300 focus:outline-none focus:border-cyan-500">
+            <option value="zen2top.exe">zen2top.exe (Rust PE)</option>
+            <option value="transforms.obj">transforms.obj (RyuJIT)</option>
+            <option value="horizon_base.exe">horizon_base.exe (Stripped)</option>
+            <option value="horizon_nuclear.exe">horizon_nuclear.exe (FMA3)</option>
+            <option value="DIFF">--diff base → nuclear</option>
+          </select>
+        </div>
+
+        <!-- Composable Axis Pills -->
+        <div class="lg:col-span-7 flex items-center gap-1 flex-wrap" id="flagPills">
+          <!-- OpClass -->
+          <button data-flag="--fp" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-cyan-500/60">--fp</button>
+          <button data-flag="--int" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-cyan-500/60">--int</button>
+          <button data-flag="--arith" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-cyan-500/60">--arith</button>
+          <button data-flag="--no-zero" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-cyan-500/60">--no-zero</button>
+          <button data-flag="--no-mov" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-cyan-500/60">--no-mov</button>
+          <span class="text-slate-700 mx-0.5">|</span>
+          <!-- Width -->
+          <button data-flag="--packed" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-emerald-500/60">--packed</button>
+          <button data-flag="--scalar" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-emerald-500/60">--scalar</button>
+          <button data-flag="--256" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-emerald-500/60">--256</button>
+          <span class="text-slate-700 mx-0.5">|</span>
+          <!-- Mem / Enc -->
+          <button data-flag="--reg" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-500/60">--reg</button>
+          <button data-flag="--spill" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-500/60">--spill</button>
+          <button data-flag="--leg" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-purple-500/60">--leg</button>
+          <button data-flag="--vex" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-purple-500/60">--vex</button>
+          <button data-flag="--evex" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-purple-500/60">--evex</button>
+          <span class="text-slate-700 mx-0.5">|</span>
+          <!-- Views -->
+          <button data-flag="--matrix width,op" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--matrix</button>
+          <button data-flag="--top 5" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--top 5</button>
+          <button data-flag="--pressure" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--pressure</button>
+          <button data-flag="--mca" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--mca</button>
+          <button data-flag="--by-crate" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--by-crate</button>
+          <button data-flag="--dbghelp" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-rose-500/60">--dbghelp</button>
+          <button data-flag="--print-asm-cmds" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-sky-500/60">--print-asm-cmds</button>
+          <button data-flag="--json" class="flag-pill px-2 py-1 rounded-md text-[11px] mono border border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500">--json</button>
+        </div>
+
+        <!-- Run / Reset -->
+        <div class="lg:col-span-2 flex items-center justify-end gap-1.5">
+          <button id="clearFlagsBtn" class="px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition">Reset</button>
+          <button id="runBuiltBtn" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-sm shadow-cyan-500/20 transition">
+            Run Command ↵
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Console Terminal Window (Pure HiDPI Canvas) -->
+  <main class="flex-1 flex flex-col max-w-[1600px] w-full mx-auto p-2 sm:p-4 min-h-0">
+    <div id="terminalFrame" class="flex-1 flex flex-col rounded-xl border border-slate-800 bg-[#0b0f14] shadow-2xl overflow-hidden min-h-[420px] relative">
+      <!-- Authentic Terminal Titlebar -->
+      <div class="flex items-center justify-between px-3 py-2 bg-[#111722] border-b border-slate-800/90 select-none">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-rose-500/80"></span>
+          <span class="w-2.5 h-2.5 rounded-full bg-amber-400/80"></span>
+          <span class="w-2.5 h-2.5 rounded-full bg-emerald-400/80"></span>
+          <span class="mono text-xs text-slate-400 ml-2 truncate">nu — C:\dev\cargo-fma (canvas tty)</span>
+        </div>
+        <div class="flex items-center gap-2 text-[11px] mono text-slate-500">
+          <span id="statusIndicator" class="hidden sm:inline text-emerald-400/90">ready</span>
+          <button id="clearTermBtn" class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition">clear</button>
+        </div>
+      </div>
+
+      <!-- Canvas Viewport Container -->
+      <div id="canvasContainer" class="flex-1 relative w-full min-h-[360px] cursor-text overflow-hidden">
+        <canvas id="terminalCanvas" class="block w-full h-full"></canvas>
+        <!-- Offscreen keyboard sink so desktop & mobile typing works directly inside the canvas terminal -->
+        <input id="hiddenInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          aria-label="Terminal command input"
+          class="fixed opacity-0 pointer-events-none w-1 h-1 left-0 top-0" />
+      </div>
+
+      <!-- Mobile / Quick Action Status Bar -->
+      <div class="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#0f151f] border-t border-slate-800/90 text-[11px] mono text-slate-400">
+        <div class="truncate">
+          <span class="text-cyan-400">TIP:</span> Type directly in console (<span class="text-slate-200">help</span>, <span class="text-slate-200">ls</span>, <span class="text-slate-200">Tab</span> autocomplete, <span class="text-slate-200">↑/↓</span> history) or click highlighted symbols/commands.
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span id="scrollMeta" class="text-slate-500">0 lines</span>
+          <button id="focusKbBtn" class="sm:hidden px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">Keyboard</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Non-blocking Toast Notification (No alert() used anywhere) -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 pointer-events-none opacity-0 translate-y-2 transition-all duration-200 px-3.5 py-2 rounded-xl bg-slate-900/95 border border-cyan-500/40 text-xs mono text-cyan-200 shadow-lg">
+    Copied to clipboard
+  </div>
+
+  <script>
+    /*************************************************************************
+     * 1. DATA MODEL & REALISTIC VIRTUAL BINARIES (4D TENSORS + FUNCTIONS)
+     *
+     * Dimensions of the 4D SIMD Contingency Tensor:
+     *   WIDTHS: 0=scalar, 1=w128, 2=w256, 3=w512, 4=mask
+     *   OPS   : 0=fp, 1=int, 2=logic, 3=zero, 4=shuffle, 5=mov, 6=cvt
+     *   MEM   : 0=reg, 1=load, 2=store, 3=spill
+     *   ENC   : 0=leg, 1=vex, 2=evex
+     *************************************************************************/
+    const WIDTH_NAMES = ['scalar', 'w128', 'w256', 'w512', 'mask'];
+    const WIDTH_LABELS = ['Scalar FP (ss/sd)', '128-bit (xmm)    ', '256-bit (ymm)    ', '512-bit (zmm)    ', 'Opmask (k0-k7)   '];
+    const WIDTH_SHORT = ['Scalar', '128b', '256b', '512b', 'Mask'];
+    const OP_NAMES = ['fp', 'int', 'logic', 'zero', 'shuffle', 'mov', 'cvt'];
+    const OP_LABELS = ['fp_arith', 'int_arith', 'logic', 'zero_idiom', 'shuffle', 'move', 'cmp_cvt'];
+    const MEM_NAMES = ['reg', 'load', 'store', 'spill'];
+    const MEM_LABELS = ['reg_only', 'mem_load', 'mem_store', 'stack_spill'];
+    const ENC_NAMES = ['leg', 'vex', 'evex'];
+    const ENC_LABELS = ['legacy_sse', 'vex', 'evex'];
+
+    function createEmptyTensor() {
+      // 5 * 7 * 4 * 3 = 420 cells
+      return new Uint32Array(5 * 7 * 4 * 3);
+    }
+
+    function tIdx(w, op, mem, enc) {
+      return (((w * 7 + op) * 4 + mem) * 3 + enc);
+    }
+
+    function addCell(t, w, op, mem, enc, count) {
+      if (count > 0) t[tIdx(w, op, mem, enc)] += count;
+    }
+
+    function mergeTensors(dst, src) {
+      for (let i = 0; i < dst.length; i++) dst[i] += src[i];
+    }
+
+    function sumTensor(t, filter) {
+      let s = 0;
+      for (let w = 0; w < 5; w++) {
+        if (filter && !(filter.widths & (1 << w))) continue;
+        for (let op = 0; op < 7; op++) {
+          if (filter && !(filter.ops & (1 << op))) continue;
+          for (let m = 0; m < 4; m++) {
+            if (filter && !(filter.mem & (1 << m))) continue;
+            for (let e = 0; e < 3; e++) {
+              if (filter && !(filter.encs & (1 << e))) continue;
+              s += t[tIdx(w, op, m, e)];
+            }
+          }
+        }
+      }
+      return s;
+    }
+
+    // Helper to build a realistic function entry with a populated 4D tensor
+    function makeFn(cfg) {
+      const t = createEmptyTensor();
+      for (const [w, op, mem, enc, cnt] of cfg.cells) {
+        addCell(t, w, op, mem, enc, cnt);
+      }
+      const simdTotal = sumTensor(t, null);
+      const totalInsns = (cfg.gprInsns || 0) + simdTotal;
+      return {
+        id: cfg.id,
+        rva: cfg.rva,
+        nativeName: cfg.nativeName || null,
+        dbghelpName: cfg.dbghelpName || null,
+        crateName: cfg.crateName || 'unknown',
+        origin: cfg.nativeName ? 'Native' : 'Synthetic',
+        tensor: t,
+        simdTotal,
+        gprInsns: cfg.gprInsns || 0,
+        totalInsns,
+        textBytes: cfg.textBytes || Math.round(totalInsns * 4.3),
+        isa: cfg.isa || { v1: totalInsns, v2: 0, v3: 0, v4: 0, ext: 0 },
+        fma: cfg.fma || { s: 0, w128: 0, w256: 0, w512: 0, top: {} },
+        unfused: cfg.unfused || { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 0, win128: 0, win256: 0, win512: 0 },
+        hazards: cfg.hazards || { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 0, fpInt: 0 },
+        pressure: cfg.pressure || { peakVec: 4, loopPeakVec: 4, maxVec: 16, peakGpr: 7, loopPeakGpr: 6, directSpills: 0, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+        mca: cfg.mca || { loopRva: cfg.rva, loopInsns: 24, ipc: 2.1, rthru: 8.5, uops: 28, port: 'Zn2FP0/1', bottleneck: 'Backend (Execution Ports)', timeline: [] },
+        fingerprint: cfg.fingerprint || { strings: [], iat: [], fpConsts: [], bbCount: 6, loops: 1 },
+        disasm: cfg.disasm || []
+      };
+    }
+
+    // Build 4 rich synthetic binaries mirroring real-world Rust PE, RyuJIT COFF, and Stripped C++/NativeAOT before/after FMA
+    const BINARIES = {
+      'zen2top.exe': {
+        name: 'zen2top.exe',
+        format: 'PE64 (.pdata + PDB)',
+        abi: 'Win64',
+        decodeMs: 42,
+        functions: [
+          makeFn({
+            id: 'z_telemetry', rva: 0x0142a0, nativeName: 'zen2top::telemetry::sample_core_metrics', crateName: 'zen2top',
+            gprInsns: 840,
+            cells: [
+              [0, 0, 0, 0, 412], [0, 0, 1, 0, 198], [0, 5, 1, 0, 520], [0, 5, 2, 0, 180], [0, 5, 3, 0, 62], [0, 6, 0, 0, 110],
+              [1, 0, 0, 0, 148], [1, 0, 1, 0, 42], [1, 0, 3, 0, 28], [1, 3, 0, 0, 340], [1, 4, 0, 0, 210], [1, 5, 1, 0, 1120], [1, 5, 3, 0, 96]
+            ],
+            isa: { v1: 4046, v2: 120, v3: 0, v4: 0, ext: 0 },
+            unfused: { adjS: 1, adj128: 0, adj256: 0, adj512: 0, winS: 14, win128: 8, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 18, gather: 0, gprVec: 42, fpInt: 6 },
+            pressure: { peakVec: 13, loopPeakVec: 12, maxVec: 16, peakGpr: 11, loopPeakGpr: 9, directSpills: 14, foldedSpills: 6, nvXmm: 7, nvXmmMax: 10 },
+            mca: {
+              loopRva: 0x014318, loopInsns: 26, ipc: 1.92, rthru: 11.5, uops: 31, port: 'Zn2FP2/3 (Add/Mul)',
+              bottleneck: 'Data Dependencies (64.2%) & FP Pipe Latency',
+              timeline: [
+                'Index     0123456789          0123456789          ',
+                '[0,0]     DeER .    .    .    .    .    .   movups (%rax,%rcx,4), %xmm0',
+                '[0,1]     D===eeeeER.    .    .    .    .   mulps  %xmm2, %xmm0',
+                '[0,2]     D=======eeeER  .    .    .    .   addps  %xmm1, %xmm0  # unfused chain',
+                '[0,3]     .D=========eER .    .    .    .   movaps %xmm0, 0x20(%rsp)'
+              ]
+            },
+            disasm: [
+              { va: '014310', bytes: '0f 10 04 88', text: 'movups xmm0, xmmword ptr [rax + rcx*4]', tags: ['L1'] },
+              { va: '014314', bytes: '0f 59 c2', text: 'mulps  xmm0, xmm2', tags: ['L1', 'V1'] },
+              { va: '014317', bytes: '0f 28 4c 24 20', text: 'movaps xmm1, xmmword ptr [rsp + 0x20]', tags: ['L1', 'SPILL'] },
+              { va: '01431c', bytes: '0f 58 c1', text: 'addps  xmm0, xmm1', tags: ['L1', 'UNFUSED-FMA'], comment: '# reg-dep xmm0 (dist=2)' },
+              { va: '01431f', bytes: '0f 5e 05 88 12 04 00', text: 'divps  xmm0, xmmword ptr [rip + 0x41288]', tags: ['L1', 'DIV/SQRT'], comment: '# f32x4 = 100.0' },
+              { va: '014326', bytes: '0f 29 44 24 20', text: 'movaps xmmword ptr [rsp + 0x20], xmm0', tags: ['L1', 'SPILL'] },
+              { va: '01432b', bytes: '48 83 c1 04', text: 'add    rcx, 4', tags: ['L1'] },
+              { va: '01432f', bytes: '48 39 d1', text: 'cmp    rcx, rdx', tags: ['L1'] },
+              { va: '014332', bytes: '72 dc', text: 'jb     0x014310', tags: ['L1', 'BACKEDGE'] }
+            ]
+          }),
+          makeFn({
+            id: 'z_memchr', rva: 0x04a800, nativeName: 'memchr::arch::x86_64::avx2::memchr::find_raw', crateName: 'memchr',
+            gprInsns: 210,
+            cells: [
+              [1, 1, 0, 1, 84], [1, 2, 0, 1, 36], [1, 5, 1, 1, 40],
+              [2, 1, 0, 1, 45], [2, 2, 0, 1, 24], [2, 5, 1, 1, 36], [2, 5, 0, 1, 18]
+            ],
+            isa: { v1: 180, v2: 14, v3: 299, v4: 0, ext: 0 },
+            hazards: { vzeroupper: 2, vhadd: 0, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 12, fpInt: 0 },
+            pressure: { peakVec: 7, loopPeakVec: 6, maxVec: 16, peakGpr: 8, loopPeakGpr: 6, directSpills: 0, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+            mca: {
+              loopRva: 0x04a840, loopInsns: 18, ipc: 3.45, rthru: 4.5, uops: 19, port: 'Zn2AGU0/1 (Load)',
+              bottleneck: 'Memory Bandwidth / Load Ports (78.0%)',
+              timeline: [
+                'Index     0123456789          ',
+                '[0,0]     DeER .    .    .    vpcmpeqb (%rcx), %ymm0, %ymm1',
+                '[0,1]     D=eER.    .    .    vpcmpeqb 0x20(%rcx), %ymm0, %ymm2',
+                '[0,2]     D==eER    .    .    vpor     %ymm2, %ymm1, %ymm1',
+                '[0,3]     .D==eeER  .    .    vpmovmskb %ymm1, %eax'
+              ]
+            },
+            disasm: [
+              { va: '04a840', bytes: 'c5 fd 74 09', text: 'vpcmpeqb ymm1, ymm0, ymmword ptr [rcx]', tags: ['L1', 'V3'] },
+              { va: '04a844', bytes: 'c5 fd 74 51 20', text: 'vpcmpeqb ymm2, ymm0, ymmword ptr [rcx + 0x20]', tags: ['L1', 'V3'] },
+              { va: '04a849', bytes: 'c5 f5 eb ca', text: 'vpor     ymm1, ymm1, ymm2', tags: ['L1', 'V3'] },
+              { va: '04a84d', bytes: 'c5 fd d7 c1', text: 'vpmovmskb eax, ymm1', tags: ['L1', 'V3', 'GPR<->VEC'] },
+              { va: '04a851', bytes: '85 c0', text: 'test     eax, eax', tags: ['L1'] },
+              { va: '04a853', bytes: '75 12', text: 'jne      0x04a867', tags: ['L1'] },
+              { va: '04a867', bytes: 'c5 f8 77', text: 'vzeroupper', tags: ['V3'] }
+            ]
+          }),
+          makeFn({
+            id: 'z_ui', rva: 0x028c40, nativeName: 'zen2top::ui::sparkline_render_frame', crateName: 'zen2top',
+            gprInsns: 2420,
+            cells: [
+              [0, 0, 0, 0, 240], [0, 0, 1, 0, 188], [0, 5, 1, 0, 410], [0, 5, 2, 0, 123],
+              [1, 1, 0, 0, 620], [1, 2, 0, 0, 310], [1, 3, 0, 0, 810], [1, 4, 0, 0, 540], [1, 5, 1, 0, 4210], [1, 5, 2, 0, 2940]
+            ],
+            isa: { v1: 12371, v2: 440, v3: 0, v4: 0, ext: 0 },
+            unfused: { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 5, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 9, gather: 0, gprVec: 34, fpInt: 12 },
+            pressure: { peakVec: 9, loopPeakVec: 8, maxVec: 16, peakGpr: 12, loopPeakGpr: 10, directSpills: 4, foldedSpills: 2, nvXmm: 3, nvXmmMax: 10 },
+            mca: { loopRva: 0x028ce0, loopInsns: 32, ipc: 2.38, rthru: 12.0, uops: 36, port: 'Zn2ALU0/1', bottleneck: 'Scalar Integer & Branching' }
+          }),
+          makeFn({
+            id: 'z_hash', rva: 0x061100, nativeName: 'hashbrown::raw::RawTable::find_or_find_insert_slot', crateName: 'hashbrown',
+            gprInsns: 1120,
+            cells: [
+              [1, 1, 0, 0, 595], [1, 2, 0, 0, 149], [1, 3, 0, 0, 140], [1, 4, 0, 0, 280], [1, 5, 1, 0, 1340]
+            ],
+            isa: { v1: 3180, v2: 444, v3: 0, v4: 0, ext: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 28, fpInt: 0 },
+            pressure: { peakVec: 5, loopPeakVec: 4, maxVec: 16, peakGpr: 10, loopPeakGpr: 8, directSpills: 0, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+            mca: { loopRva: 0x061140, loopInsns: 19, ipc: 2.61, rthru: 6.5, uops: 22, port: 'Zn2FP0 (Pcmp)', bottleneck: 'Control Flow / Probe Latency' }
+          }),
+          makeFn({
+            id: 'z_std', rva: 0x089400, nativeName: 'std::fmt::Formatter::pad_formatted_parts + [runtime/std]', crateName: 'std',
+            gprInsns: 507111,
+            cells: [
+              [0, 5, 1, 0, 110],
+              [1, 3, 0, 0, 1890], [1, 5, 1, 0, 13520], [1, 5, 2, 0, 9140], [1, 5, 0, 0, 1490], [1, 4, 0, 0, 410]
+            ],
+            isa: { v1: 530121, v2: 3550, v3: 0, v4: 0, ext: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 4, gather: 0, gprVec: 18, fpInt: 0 },
+            pressure: { peakVec: 4, loopPeakVec: 3, maxVec: 16, peakGpr: 13, loopPeakGpr: 9, directSpills: 12, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+            mca: { loopRva: 0x089480, loopInsns: 28, ipc: 1.74, rthru: 14.0, uops: 34, port: 'Zn2AGU0/1 (Mem)', bottleneck: 'Memory Copy / Stack Traffic' }
+          })
+        ]
+      },
+
+      'transforms.obj': {
+        name: 'transforms.obj',
+        format: 'COFF / .NET RyuJIT Disasm',
+        abi: 'Win64',
+        decodeMs: 4,
+        functions: [
+          makeFn({
+            id: 't_mat4', rva: 0x000100, nativeName: 'Transforms.Mat4::MultiplyVectorBatch', crateName: 'Transforms',
+            gprInsns: 220,
+            cells: [
+              [0, 0, 0, 1, 294], [0, 0, 1, 1, 128], [0, 5, 1, 1, 210], [0, 5, 2, 1, 96], [0, 5, 3, 1, 48],
+              [1, 0, 0, 1, 2], [1, 3, 0, 1, 68], [1, 4, 0, 1, 34], [1, 5, 1, 1, 124], [1, 5, 2, 1, 48],
+              [2, 3, 0, 1, 16], [2, 5, 2, 1, 22]
+            ],
+            isa: { v1: 210, v2: 10, v3: 1090, v4: 0, ext: 0 },
+            unfused: { adjS: 88, adj128: 0, adj256: 0, adj512: 0, winS: 112, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 4, vhadd: 0, sseAvx: 0, divSqrt: 4, gather: 0, gprVec: 6, fpInt: 0 },
+            pressure: { peakVec: 14, loopPeakVec: 14, maxVec: 16, peakGpr: 8, loopPeakGpr: 7, directSpills: 18, foldedSpills: 9, nvXmm: 8, nvXmmMax: 10 },
+            mca: {
+              loopRva: 0x000148, loopInsns: 34, ipc: 1.48, rthru: 16.5, uops: 41, port: 'Zn2FP0/1 (Mul/Add)',
+              bottleneck: 'Unfused Scalar Mul->Add Chains (71.4% cycle pressure)',
+              timeline: [
+                'Index     0123456789          0123456789          ',
+                '[0,0]     DeER .    .    .    .    .    .   vmovss (%rcx), %xmm0',
+                '[0,1]     D===eeeER .    .    .    .    .   vmulss (%rdx), %xmm0, %xmm0',
+                '[0,2]     D======eeeER   .    .    .    .   vaddss %xmm4, %xmm0, %xmm4  # UNFUSED',
+                '[0,3]     .DeER.    .    .    .    .    .   vmovss 4(%rcx), %xmm1',
+                '[0,4]     .D===eeeER.    .    .    .    .   vmulss 16(%rdx), %xmm1, %xmm1',
+                '[0,5]     .D========eeeER.    .    .    .   vaddss %xmm4, %xmm1, %xmm4  # UNFUSED'
+              ]
+            },
+            disasm: [
+              { va: '000148', bytes: 'c5 fa 10 01', text: 'vmovss xmm0, dword ptr [rcx]', tags: ['L1', 'V3'] },
+              { va: '00014c', bytes: 'c5 fa 59 02', text: 'vmulss xmm0, xmm0, dword ptr [rdx]', tags: ['L1', 'V3'] },
+              { va: '000150', bytes: 'c5 da 58 e0', text: 'vaddss xmm4, xmm4, xmm0', tags: ['L1', 'V3', 'UNFUSED-FMA'], comment: '# adjacent scalar ss' },
+              { va: '000154', bytes: 'c5 fa 10 49 04', text: 'vmovss xmm1, dword ptr [rcx + 4]', tags: ['L1', 'V3'] },
+              { va: '000159', bytes: 'c5 f2 59 4a 10', text: 'vmulss xmm1, xmm1, dword ptr [rdx + 0x10]', tags: ['L1', 'V3'] },
+              { va: '00015e', bytes: 'c5 da 58 e1', text: 'vaddss xmm4, xmm4, xmm1', tags: ['L1', 'V3', 'UNFUSED-FMA'], comment: '# adjacent scalar ss' },
+              { va: '000162', bytes: 'c5 f8 57 c0', text: 'vxorps xmm0, xmm0, xmm0', tags: ['L1', 'ZERO-IDIOM'] },
+              { va: '000166', bytes: 'c5 fc 11 44 24 20', text: 'vmovups ymmword ptr [rsp + 0x20], ymm0', tags: ['L1', 'SPILL'], comment: '# stack zero-init' },
+              { va: '00016c', bytes: 'c5 f8 77', text: 'vzeroupper', tags: ['V3'] }
+            ]
+          }),
+          makeFn({
+            id: 't_quat', rva: 0x000480, nativeName: 'Transforms.Quat::SlerpNormalized', crateName: 'Transforms',
+            gprInsns: 185,
+            cells: [
+              [0, 0, 0, 1, 152], [0, 0, 1, 1, 64], [0, 5, 1, 1, 118], [0, 5, 2, 1, 44], [0, 6, 0, 1, 22],
+              [1, 3, 0, 1, 34], [1, 5, 1, 1, 42], [1, 5, 2, 1, 26],
+              [2, 3, 0, 1, 7], [2, 5, 2, 1, 8]
+            ],
+            isa: { v1: 185, v2: 0, v3: 517, v4: 0, ext: 0 },
+            unfused: { adjS: 54, adj128: 0, adj256: 0, adj512: 0, winS: 61, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 3, vhadd: 0, sseAvx: 0, divSqrt: 11, gather: 0, gprVec: 2, fpInt: 0 },
+            pressure: { peakVec: 11, loopPeakVec: 10, maxVec: 16, peakGpr: 7, loopPeakGpr: 6, directSpills: 8, foldedSpills: 4, nvXmm: 5, nvXmmMax: 10 },
+            mca: { loopRva: 0x0004b0, loopInsns: 29, ipc: 1.21, rthru: 22.0, uops: 34, port: 'Zn2FP3 (Div/Sqrt)', bottleneck: 'Scalar vdivss / vsqrtss Latency' }
+          }),
+          makeFn({
+            id: 't_cam', rva: 0x000720, nativeName: 'Transforms.Camera::ProjectFrustum', crateName: 'Transforms',
+            gprInsns: 197,
+            cells: [
+              [0, 0, 0, 1, 78], [0, 0, 1, 1, 42], [0, 5, 1, 1, 72], [0, 5, 2, 1, 38],
+              [1, 3, 0, 1, 14], [1, 5, 1, 1, 14], [1, 5, 2, 1, 6],
+              [2, 3, 0, 1, 4], [2, 5, 2, 1, 4]
+            ],
+            isa: { v1: 197, v2: 0, v3: 272, v4: 0, ext: 0 },
+            unfused: { adjS: 32, adj128: 0, adj256: 0, adj512: 0, winS: 38, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 2, vhadd: 0, sseAvx: 0, divSqrt: 6, gather: 0, gprVec: 0, fpInt: 0 },
+            pressure: { peakVec: 9, loopPeakVec: 9, maxVec: 16, peakGpr: 6, loopPeakGpr: 5, directSpills: 2, foldedSpills: 1, nvXmm: 3, nvXmmMax: 10 },
+            mca: { loopRva: 0x000740, loopInsns: 22, ipc: 1.64, rthru: 11.0, uops: 25, port: 'Zn2FP0/1', bottleneck: 'Scalar FP Dependency Chain' }
+          })
+        ]
+      },
+
+      'horizon_base.exe': {
+        name: 'horizon_base.exe',
+        format: 'PE64 Stripped (.pdata only — NO PDB)',
+        abi: 'Win64',
+        decodeMs: 18,
+        functions: [
+          makeFn({
+            id: 'h_verlet', rva: 0x0142a0, nativeName: null, dbghelpName: 'physics::integrate_verlet_batch', crateName: 'physics',
+            gprInsns: 340,
+            cells: [
+              [0, 0, 0, 0, 92], [0, 0, 1, 0, 44], [0, 5, 1, 0, 62],
+              [1, 0, 0, 0, 210], [1, 0, 1, 0, 88], [1, 0, 3, 0, 34], [1, 3, 0, 0, 18], [1, 4, 0, 0, 42], [1, 5, 1, 0, 110], [1, 5, 3, 0, 44],
+              [2, 0, 0, 1, 24], [2, 5, 1, 1, 16]
+            ],
+            isa: { v1: 990, v2: 90, v3: 40, v4: 0, ext: 0 },
+            unfused: { adjS: 18, adj128: 64, adj256: 6, adj512: 0, winS: 26, win128: 92, win256: 10, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 4, sseAvx: 3, divSqrt: 8, gather: 0, gprVec: 6, fpInt: 2 },
+            pressure: { peakVec: 15, loopPeakVec: 15, maxVec: 16, peakGpr: 10, loopPeakGpr: 8, directSpills: 16, foldedSpills: 11, nvXmm: 10, nvXmmMax: 10 },
+            fingerprint: { strings: ['verlet_dt_clamp'], iat: ['ucrtbase!sqrtf'], fpConsts: ['0.5f', '9.80665f'], bbCount: 9, loops: 2, matchTier: 'T2:anchor' },
+            mca: {
+              loopRva: 0x0142e0, loopInsns: 36, ipc: 1.54, rthru: 18.0, uops: 45, port: 'Zn2AGU0/1 (Spills)',
+              bottleneck: 'Register Spilling + Unfused SSE Mul->Add + Missing vzeroupper',
+              timeline: [
+                'Index     0123456789          0123456789          ',
+                '[0,0]     DeER .    .    .    .    .    .   vaddps (%rcx), %ymm0, %ymm0',
+                '[0,1]     D==eeeER  .    .    .    .    .   mulps  0x20(%rsp), %xmm1  # HAZARD + FOLDED SPILL',
+                '[0,2]     D=====eeeER    .    .    .    .   addps  %xmm2, %xmm1       # UNFUSED'
+              ]
+            },
+            disasm: [
+              { va: '0142e0', bytes: 'c5 fc 58 01', text: 'vaddps ymm0, ymm0, ymmword ptr [rcx]', tags: ['L1', 'V3'] },
+              { va: '0142e4', bytes: '0f 59 4c 24 20', text: 'mulps  xmm1, xmmword ptr [rsp + 0x20]', tags: ['L1', 'FOLDED-SPILL', 'SSE-AVX-HAZARD'], comment: '# dirty YMM0!' },
+              { va: '0142e9', bytes: '0f 58 ca', text: 'addps  xmm1, xmm2', tags: ['L1', 'UNFUSED-FMA'], comment: '# mul->add on xmm1' },
+              { va: '0142ec', bytes: '0f 59 15 44 80 02 00', text: 'mulps  xmm2, xmmword ptr [rip + 0x28044]', tags: ['L1'], comment: '# f32x4 = 0.500000' },
+              { va: '0142f3', bytes: '0f 29 4c 24 30', text: 'movaps xmmword ptr [rsp + 0x30], xmm1', tags: ['L1', 'SPILL'] }
+            ]
+          }),
+          makeFn({
+            id: 'h_cull', rva: 0x019b10, nativeName: null, dbghelpName: 'render::cull_frustum_aabb', crateName: 'render',
+            gprInsns: 280,
+            cells: [
+              [1, 0, 0, 0, 168], [1, 0, 1, 0, 62], [1, 4, 0, 0, 56], [1, 5, 1, 0, 94], [1, 6, 0, 0, 48]
+            ],
+            isa: { v1: 540, v2: 168, v3: 0, v4: 0, ext: 0 },
+            unfused: { adjS: 0, adj128: 48, adj256: 0, adj512: 0, winS: 0, win128: 64, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 6, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 14, fpInt: 4 },
+            pressure: { peakVec: 12, loopPeakVec: 11, maxVec: 16, peakGpr: 9, loopPeakGpr: 7, directSpills: 6, foldedSpills: 4, nvXmm: 6, nvXmmMax: 10 },
+            fingerprint: { strings: [], iat: [], fpConsts: ['0x7fffffff', '-1.0f'], bbCount: 7, loops: 1, matchTier: 'T3:cfg+const' },
+            mca: { loopRva: 0x019b48, loopInsns: 28, ipc: 2.02, rthru: 11.5, uops: 33, port: 'Zn2FP0/1', bottleneck: 'Horizontal haddps + Unfused Dot4' }
+          }),
+          makeFn({
+            id: 'h_audio', rva: 0x024400, nativeName: 'audio_biquad_process', dbghelpName: null, crateName: 'audio',
+            gprInsns: 190,
+            cells: [
+              [0, 0, 0, 0, 148], [0, 0, 1, 0, 54], [0, 5, 1, 0, 74], [0, 5, 2, 0, 42],
+              [1, 0, 0, 0, 32], [1, 3, 0, 0, 14]
+            ],
+            isa: { v1: 520, v2: 34, v3: 0, v4: 0, ext: 0 },
+            unfused: { adjS: 34, adj128: 8, adj256: 0, adj512: 0, winS: 44, win128: 10, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 2, gather: 0, gprVec: 4, fpInt: 0 },
+            pressure: { peakVec: 9, loopPeakVec: 9, maxVec: 16, peakGpr: 7, loopPeakGpr: 6, directSpills: 2, foldedSpills: 0, nvXmm: 3, nvXmmMax: 10 },
+            fingerprint: { strings: [], iat: [], fpConsts: ['1e-18f'], bbCount: 5, loops: 1, matchTier: 'T1:name' },
+            mca: { loopRva: 0x024430, loopInsns: 22, ipc: 1.38, rthru: 13.0, uops: 24, port: 'Zn2FP0/1', bottleneck: 'Loop-Carried IIR Latency' }
+          }),
+          makeFn({
+            id: 'h_skin', rva: 0x02c880, nativeName: null, dbghelpName: 'anim::dual_quat_skinning', crateName: 'anim',
+            gprInsns: 410,
+            cells: [
+              [1, 0, 0, 0, 260], [1, 0, 1, 0, 96], [1, 4, 0, 0, 78], [1, 5, 1, 0, 128], [1, 5, 2, 0, 64], [1, 5, 3, 0, 26]
+            ],
+            isa: { v1: 942, v2: 120, v3: 0, v4: 0, ext: 0 },
+            unfused: { adjS: 0, adj128: 72, adj256: 0, adj512: 0, winS: 0, win128: 88, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 2, sseAvx: 0, divSqrt: 4, gather: 0, gprVec: 10, fpInt: 0 },
+            pressure: { peakVec: 14, loopPeakVec: 14, maxVec: 16, peakGpr: 11, loopPeakGpr: 9, directSpills: 12, foldedSpills: 6, nvXmm: 8, nvXmmMax: 10 },
+            fingerprint: { strings: ['skin_bone_overflow'], iat: [], fpConsts: ['2.0f'], bbCount: 8, loops: 1, matchTier: 'T2:anchor' },
+            mca: { loopRva: 0x02c8c0, loopInsns: 42, ipc: 1.88, rthru: 19.5, uops: 48, port: 'Zn2FP0/1', bottleneck: 'Unfused 128b Quat Multiply' }
+          }),
+          makeFn({
+            id: 'h_rt', rva: 0x040000, nativeName: null, dbghelpName: 'crt::alloc_and_dispatch', crateName: 'crt',
+            gprInsns: 14200,
+            cells: [
+              [1, 3, 0, 0, 420], [1, 5, 1, 0, 1180], [1, 5, 2, 0, 890]
+            ],
+            isa: { v1: 16210, v2: 480, v3: 0, v4: 0, ext: 0 },
+            pressure: { peakVec: 4, loopPeakVec: 3, maxVec: 16, peakGpr: 12, loopPeakGpr: 8, directSpills: 2, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+            fingerprint: { strings: ['heap_corrupt'], iat: ['kernel32!VirtualAlloc'], fpConsts: [], bbCount: 44, loops: 4, matchTier: 'T2:anchor' },
+            mca: { loopRva: 0x040120, loopInsns: 18, ipc: 2.1, rthru: 8.0, uops: 20, port: 'Zn2AGU0/1', bottleneck: 'Memory Copy' }
+          })
+        ]
+      },
+
+      'horizon_nuclear.exe': {
+        name: 'horizon_nuclear.exe',
+        format: 'PE64 Stripped (.pdata only — cargo fma nuclear --cpu native)',
+        abi: 'Win64',
+        decodeMs: 17,
+        functions: [
+          makeFn({
+            id: 'h_verlet', rva: 0x013f80, nativeName: null, dbghelpName: 'physics::integrate_verlet_batch', crateName: 'physics',
+            gprInsns: 280,
+            cells: [
+              [0, 0, 0, 1, 24], [0, 5, 1, 1, 20],
+              [1, 0, 0, 1, 36], [1, 3, 0, 1, 12], [1, 5, 1, 1, 28],
+              [2, 0, 0, 1, 198], [2, 0, 1, 1, 86], [2, 4, 0, 1, 26], [2, 5, 1, 1, 68], [2, 5, 2, 1, 44], [2, 5, 3, 1, 6]
+            ],
+            isa: { v1: 210, v2: 28, v3: 590, v4: 0, ext: 0 },
+            fma: { s: 12, w128: 16, w256: 118, w512: 0, top: { vfmadd213ps: 84, vfmadd231ps: 34, vfmsub213ps: 16, vfmadd213ss: 12 } },
+            unfused: { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 2, win128: 1, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 2, vhadd: 0, sseAvx: 0, divSqrt: 4, gather: 0, gprVec: 4, fpInt: 0 },
+            pressure: { peakVec: 11, loopPeakVec: 10, maxVec: 16, peakGpr: 8, loopPeakGpr: 7, directSpills: 2, foldedSpills: 1, nvXmm: 4, nvXmmMax: 10 },
+            fingerprint: { strings: ['verlet_dt_clamp'], iat: ['ucrtbase!sqrtf'], fpConsts: ['0.5f', '9.80665f'], bbCount: 8, loops: 2, matchTier: 'T2:anchor' },
+            mca: {
+              loopRva: 0x013fc0, loopInsns: 22, ipc: 3.24, rthru: 6.5, uops: 24, port: 'Zn2FP0/1 (FMAC)',
+              bottleneck: 'FP FMAC Throughput Saturated (Ideal!)',
+              timeline: [
+                'Index     0123456789          ',
+                '[0,0]     DeER .    .    .    vmovups (%rcx), %ymm0',
+                '[0,1]     D===eeeeER.    .    vfmadd213ps 0x20(%rdx), %ymm2, %ymm0',
+                '[0,2]     .D======eeeeER .    vfmadd231ps %ymm3, %ymm1, %ymm0',
+                '[0,3]     .D==========eER.    vmovups %ymm0, (%rcx)'
+              ]
+            },
+            disasm: [
+              { va: '013fc0', bytes: 'c5 fc 10 01', text: 'vmovups     ymm0, ymmword ptr [rcx]', tags: ['L1', 'V3'] },
+              { va: '013fc4', bytes: 'c4 e2 6d a8 42 20', text: 'vfmadd213ps ymm0, ymm2, ymmword ptr [rdx + 0x20]', tags: ['L1', 'V3', 'FMA3'] },
+              { va: '013fca', bytes: 'c4 e2 75 b8 c3', text: 'vfmadd231ps ymm0, ymm1, ymm3', tags: ['L1', 'V3', 'FMA3'] },
+              { va: '013fcf', bytes: 'c5 fc 11 01', text: 'vmovups     ymmword ptr [rcx], ymm0', tags: ['L1', 'V3'] },
+              { va: '013fe4', bytes: 'c5 f8 77', text: 'vzeroupper', tags: ['V3'] }
+            ]
+          }),
+          makeFn({
+            id: 'h_cull', rva: 0x018940, nativeName: null, dbghelpName: 'render::cull_frustum_aabb', crateName: 'render',
+            gprInsns: 240,
+            cells: [
+              [2, 0, 0, 1, 114], [2, 0, 1, 1, 46], [2, 4, 0, 1, 24], [2, 5, 1, 1, 52], [2, 6, 0, 1, 30]
+            ],
+            isa: { v1: 180, v2: 20, v3: 306, v4: 0, ext: 0 },
+            fma: { s: 0, w128: 0, w256: 64, w512: 0, top: { vfmadd213ps: 48, vfmadd132ps: 16 } },
+            unfused: { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 0, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 1, vhadd: 0, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 6, fpInt: 0 },
+            pressure: { peakVec: 9, loopPeakVec: 8, maxVec: 16, peakGpr: 7, loopPeakGpr: 6, directSpills: 0, foldedSpills: 0, nvXmm: 2, nvXmmMax: 10 },
+            fingerprint: { strings: [], iat: [], fpConsts: ['0x7fffffff', '-1.0f'], bbCount: 7, loops: 1, matchTier: 'T3:cfg+const' },
+            mca: { loopRva: 0x018970, loopInsns: 18, ipc: 3.38, rthru: 5.0, uops: 19, port: 'Zn2FP0/1 (FMAC)', bottleneck: 'FP Throughput (256b AVX2+FMA)' }
+          }),
+          makeFn({
+            id: 'h_audio', rva: 0x022a10, nativeName: 'audio_biquad_process', dbghelpName: null, crateName: 'audio',
+            gprInsns: 170,
+            cells: [
+              [0, 0, 0, 1, 96], [0, 0, 1, 1, 38], [0, 5, 1, 1, 58], [0, 5, 2, 1, 34],
+              [1, 0, 0, 1, 24], [1, 3, 0, 1, 10]
+            ],
+            isa: { v1: 150, v2: 12, v3: 268, v4: 0, ext: 0 },
+            fma: { s: 42, w128: 10, w256: 0, w512: 0, top: { vfmadd213ss: 30, vfnmadd213ss: 12, vfmadd213ps: 10 } },
+            unfused: { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 2, win128: 0, win256: 0, win512: 0 },
+            hazards: { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 2, gather: 0, gprVec: 4, fpInt: 0 },
+            pressure: { peakVec: 7, loopPeakVec: 7, maxVec: 16, peakGpr: 6, loopPeakGpr: 5, directSpills: 0, foldedSpills: 0, nvXmm: 1, nvXmmMax: 10 },
+            fingerprint: { strings: [], iat: [], fpConsts: ['1e-18f'], bbCount: 5, loops: 1, matchTier: 'T1:name' },
+            mca: { loopRva: 0x022a38, loopInsns: 16, ipc: 2.05, rthru: 7.5, uops: 17, port: 'Zn2FP0/1 (FMAC)', bottleneck: 'Scalar FMA Latency Chain' }
+          }),
+          makeFn({
+            id: 'h_skin', rva: 0x02a600, nativeName: null, dbghelpName: 'anim::dual_quat_skinning', crateName: 'anim',
+            gprInsns: 330,
+            cells: [
+              [2, 0, 0, 1, 178], [2, 0, 1, 1, 62], [2, 4, 0, 1, 42], [2, 5, 1, 1, 74], [2, 5, 2, 1, 42], [2, 5, 3, 1, 8]
+            ],
+            isa: { v1: 270, v2: 30, v3: 436, v4: 0, ext: 0 },
+            fma: { s: 0, w128: 0, w256: 96, w512: 0, top: { vfmadd213ps: 62, vfnmadd231ps: 34 } },
+            unfused: { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 0, win128: 0, win256: 2, win512: 0 },
+            hazards: { vzeroupper: 1, vhadd: 0, sseAvx: 0, divSqrt: 2, gather: 0, gprVec: 6, fpInt: 0 },
+            pressure: { peakVec: 11, loopPeakVec: 10, maxVec: 16, peakGpr: 9, loopPeakGpr: 7, directSpills: 2, foldedSpills: 1, nvXmm: 4, nvXmmMax: 10 },
+            fingerprint: { strings: ['skin_bone_overflow'], iat: [], fpConsts: ['2.0f'], bbCount: 8, loops: 1, matchTier: 'T2:anchor' },
+            mca: { loopRva: 0x02a640, loopInsns: 28, ipc: 3.16, rthru: 8.5, uops: 30, port: 'Zn2FP0/1 (FMAC)', bottleneck: '256b FMA Throughput' }
+          }),
+          makeFn({
+            id: 'h_rt', rva: 0x03d100, nativeName: null, dbghelpName: 'crt::alloc_and_dispatch', crateName: 'crt',
+            gprInsns: 13840,
+            cells: [
+              [1, 3, 0, 1, 410], [1, 5, 1, 1, 1140], [1, 5, 2, 1, 880]
+            ],
+            isa: { v1: 12100, v2: 1120, v3: 3050, v4: 0, ext: 0 },
+            pressure: { peakVec: 4, loopPeakVec: 3, maxVec: 16, peakGpr: 11, loopPeakGpr: 8, directSpills: 1, foldedSpills: 0, nvXmm: 0, nvXmmMax: 10 },
+            fingerprint: { strings: ['heap_corrupt'], iat: ['kernel32!VirtualAlloc'], fpConsts: [], bbCount: 44, loops: 4, matchTier: 'T2:anchor' },
+            mca: { loopRva: 0x03d220, loopInsns: 18, ipc: 2.25, rthru: 7.5, uops: 19, port: 'Zn2AGU0/1', bottleneck: 'Memory Copy' }
+          })
+        ]
+      }
+    };
+
+    /*************************************************************************
+     * 2. CONSOLE THEMES & CANVAS TERMINAL ENGINE
+     *************************************************************************/
+    const THEMES = {
+      tokyo: {
+        bg: '#0b0f14',
+        fg: '#d5deec',
+        dim: '#5c6b82',
+        cyan: '#56d4dd',
+        blue: '#7aa2f7',
+        green: '#73daca',
+        yellow: '#e0af68',
+        orange: '#ff9e64',
+        red: '#f7768e',
+        magenta: '#bb9af7',
+        badgeBg: '#1a2332',
+        cursor: '#56d4dd',
+        prompt: '#73daca',
+        scanlines: false
+      },
+      gruvbox: {
+        bg: '#1d2021',
+        fg: '#ebdbb2',
+        dim: '#928374',
+        cyan: '#8ec07c',
+        blue: '#83a598',
+        green: '#b8bb26',
+        yellow: '#fabd2f',
+        orange: '#fe8019',
+        red: '#fb4934',
+        magenta: '#d3869b',
+        badgeBg: '#32302f',
+        cursor: '#fabd2f',
+        prompt: '#b8bb26',
+        scanlines: false
+      },
+      amber: {
+        bg: '#0c0904',
+        fg: '#ffb84d',
+        dim: '#8a5d1f',
+        cyan: '#ffd480',
+        blue: '#ffaa33',
+        green: '#ffcc66',
+        yellow: '#ffe099',
+        orange: '#ff8811',
+        red: '#ff5522',
+        magenta: '#ffb066',
+        badgeBg: '#241808',
+        cursor: '#ffcc66',
+        prompt: '#ffd480',
+        scanlines: true
+      }
+    };
+
+    const canvas = document.getElementById('terminalCanvas');
+    const ctx = canvas.getContext('2d');
+    const container = document.getElementById('canvasContainer');
+    const hiddenInput = document.getElementById('hiddenInput');
+    const scrollMeta = document.getElementById('scrollMeta');
+    const statusIndicator = document.getElementById('statusIndicator');
+
+    const term = {
+      themeKey: 'tokyo',
+      fontSize: window.innerWidth < 640 ? 11 : 13,
+      charW: 7.8,
+      lineH: 19,
+      padX: 14,
+      padY: 12,
+      lines: [],
+      scrollY: 0,
+      scrollX: 0,
+      maxLineCols: 100,
+      input: '',
+      cursorPos: 0,
+      history: [],
+      histIdx: -1,
+      cursorVisible: true,
+      lastBlink: performance.now(),
+      hitBoxes: [],
+      hoveredHit: null,
+      isDragging: false,
+      dragStartY: 0,
+      dragStartX: 0,
+      dragScrollY: 0,
+      dragScrollX: 0,
+      lastAuditState: { binary: 'zen2top.exe', topFns: [], dbghelp: false }
+    };
+
+    function T() {
+      return THEMES[term.themeKey];
+    }
+
+    function measureFont() {
+      ctx.font = `500 ${term.fontSize}px 'JetBrains Mono', ui-monospace, monospace`;
+      const m = ctx.measureText('M');
+      term.charW = m.width || term.fontSize * 0.6;
+      term.lineH = Math.round(term.fontSize * 1.48);
+    }
+
+    function pushLine(spans) {
+      if (typeof spans === 'string') {
+        spans = [{ text: spans, color: 'fg' }];
+      }
+      const len = spans.reduce((acc, s) => acc + s.text.length, 0);
+      if (len > term.maxLineCols) term.maxLineCols = len;
+      term.lines.push({ spans });
+      if (term.lines.length > 1500) {
+        term.lines.splice(0, term.lines.length - 1500);
+      }
+    }
+
+    function pushBlank() {
+      term.lines.push({ spans: [{ text: '', color: 'fg' }] });
+    }
+
+    function scrollToBottom() {
+      const viewH = container.clientHeight || 400;
+      const contentH = (term.lines.length + 2) * term.lineH + term.padY * 2;
+      term.scrollY = Math.max(0, contentH - viewH);
+      term.scrollX = 0;
+    }
+
+    function clampScroll() {
+      const viewH = container.clientHeight || 400;
+      const viewW = container.clientWidth || 600;
+      const contentH = (term.lines.length + 2) * term.lineH + term.padY * 2;
+      const contentW = term.maxLineCols * term.charW + term.padX * 2 + 24;
+      term.scrollY = Math.max(0, Math.min(term.scrollY, Math.max(0, contentH - viewH)));
+      term.scrollX = Math.max(0, Math.min(term.scrollX, Math.max(0, contentW - viewW)));
+    }
+
+    function getAutocompleteSuggestion(raw) {
+      if (!raw) return '';
+      const candidates = [
+        'cargo fma audit zen2top.exe --top 5 --pressure',
+        'cargo fma audit zen2top.exe --fp --arith --no-zero --matrix width,op',
+        'cargo fma audit zen2top.exe --inspect #1',
+        'cargo fma audit transforms.obj --top 4 --pressure --mca --mcpu znver2',
+        'cargo fma audit transforms.obj --mca-detail #1 --mcpu znver2',
+        'cargo fma audit horizon_base.exe --dbghelp --top 4 --pressure --print-asm-cmds',
+        'cargo fma audit --diff horizon_base.exe horizon_nuclear.exe --dbghelp --top 5',
+        'cargo fma audit horizon_nuclear.exe --vex --fp --matrix width,op',
+        'help',
+        'ls',
+        'clear'
+      ];
+      const match = candidates.find(c => c.startsWith(raw) && c.length > raw.length);
+      return match ? match.slice(raw.length) : '';
+    }
+
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(200, container.clientWidth);
+      const h = Math.max(200, container.clientHeight);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      canvas.style.width = w + 'px';
+      canvas.style.height = h + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      measureFont();
+      clampScroll();
+      renderTerminal();
+    }
+
+    function renderTerminal() {
+      const theme = T();
+      const w = container.clientWidth || 600;
+      const h = container.clientHeight || 400;
+
+      // Clear background
+      ctx.fillStyle = theme.bg;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.textBaseline = 'top';
+      term.hitBoxes = [];
+
+      const totalRows = term.lines.length + 1;
+      const firstRow = Math.max(0, Math.floor((term.scrollY - term.padY) / term.lineH));
+      const lastRow = Math.min(totalRows - 1, Math.ceil((term.scrollY + h - term.padY) / term.lineH));
+
+      // Draw visible output buffer lines
+      for (let r = firstRow; r <= lastRow; r++) {
+        const y = term.padY + r * term.lineH - term.scrollY;
+        if (r < term.lines.length) {
+          let x = term.padX - term.scrollX;
+          const line = term.lines[r];
+          for (const span of line.spans) {
+            const text = span.text;
+            if (!text) continue;
+            const weight = span.bold ? '700' : '500';
+            ctx.font = `${weight} ${term.fontSize}px 'JetBrains Mono', ui-monospace, monospace`;
+            const sw = ctx.measureText(text).width;
+
+            // Optional badge / highlight background
+            if (span.bg) {
+              ctx.fillStyle = theme[span.bg] || span.bg;
+              ctx.fillRect(x - 2, y - 1, sw + 4, term.lineH - 2);
+            }
+
+            const isHovered = span.action && term.hoveredHit &&
+              term.hoveredHit.action.value === span.action.value &&
+              term.hoveredHit.row === r;
+
+            if (isHovered) {
+              ctx.fillStyle = theme.badgeBg;
+              ctx.fillRect(x - 2, y - 1, sw + 4, term.lineH - 2);
+            }
+
+            ctx.fillStyle = theme[span.color] || theme.fg;
+            ctx.fillText(text, x, y + 1);
+
+            // Subtle underline on interactive clickable elements
+            if (span.action) {
+              ctx.fillStyle = isHovered ? theme.cyan : theme.dim;
+              ctx.fillRect(x, y + term.lineH - 4, sw, isHovered ? 1.5 : 1);
+              term.hitBoxes.push({ x, y, w: sw, h: term.lineH, action: span.action, row: r });
+            }
+
+            x += sw;
+          }
+        } else {
+          // Active interactive prompt line
+          let x = term.padX - term.scrollX;
+          const promptPrefix = '✦ ❯ ';
+          ctx.font = `700 ${term.fontSize}px 'JetBrains Mono', ui-monospace, monospace`;
+          ctx.fillStyle = theme.prompt;
+          ctx.fillText(promptPrefix, x, y + 1);
+          x += ctx.measureText(promptPrefix).width;
+
+          ctx.font = `500 ${term.fontSize}px 'JetBrains Mono', ui-monospace, monospace`;
+          ctx.fillStyle = theme.fg;
+          ctx.fillText(term.input, x, y + 1);
+
+          // Ghost autocomplete suffix
+          const ghost = getAutocompleteSuggestion(term.input);
+          const inputW = ctx.measureText(term.input).width;
+          if (ghost && term.cursorPos === term.input.length) {
+            ctx.fillStyle = theme.dim;
+            ctx.fillText(ghost, x + inputW, y + 1);
+          }
+
+          // Blinking block cursor
+          if (term.cursorVisible) {
+            const beforeCursorW = ctx.measureText(term.input.slice(0, term.cursorPos)).width;
+            ctx.fillStyle = theme.cursor;
+            ctx.globalAlpha = 0.85;
+            ctx.fillRect(x + beforeCursorW, y + 1, Math.max(7, term.charW * 0.9), term.lineH - 4);
+            ctx.globalAlpha = 1.0;
+          }
+        }
+      }
+
+      // Optional CRT scanline effect for Phosphor theme
+      if (theme.scanlines) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+        for (let sy = 0; sy < h; sy += 3) {
+          ctx.fillRect(0, sy, w, 1);
+        }
+      }
+
+      // Vertical scrollbar indicator inside canvas
+      const contentH = (term.lines.length + 2) * term.lineH + term.padY * 2;
+      if (contentH > h) {
+        const barH = Math.max(24, (h / contentH) * (h - 12));
+        const maxScroll = contentH - h;
+        const barY = 6 + (term.scrollY / Math.max(1, maxScroll)) * (h - 12 - barH);
+        ctx.fillStyle = theme.dim;
+        ctx.globalAlpha = 0.45;
+        ctx.fillRect(w - 7, barY, 4, barH);
+        ctx.globalAlpha = 1.0;
+      }
+
+      // Update status footer line count
+      scrollMeta.textContent = `${term.lines.length} lines`;
+    }
+
+    /*************************************************************************
+     * 3. FORMATTING & AUDIT ENGINE UTILITIES
+     *************************************************************************/
+    function padR(str, len) {
+      const s = String(str);
+      return s.length >= len ? s : s + ' '.repeat(len - s.length);
+    }
+
+    function padL(str, len) {
+      const s = String(str);
+      return s.length >= len ? s : ' '.repeat(len - s.length) + s;
+    }
+
+    function truncMid(str, max) {
+      if (str.length <= max) return str;
+      const keep = Math.max(4, Math.floor((max - 3) / 2));
+      return str.slice(0, keep) + '...' + str.slice(str.length - (max - 3 - keep));
+    }
+
+    function pct(n, d, digits = 3) {
+      if (!d) return (0).toFixed(digits) + '%';
+      return ((100 * n) / d).toFixed(digits) + '%';
+    }
+
+    function fmtDelta(n) {
+      if (n > 0) return '+' + n;
+      return String(n);
+    }
+
+    function resolveFnName(fn, useDbgHelp) {
+      if (fn.nativeName) return { name: fn.nativeName, origin: 'Native', inferred: false };
+      if (useDbgHelp && fn.dbghelpName) return { name: '~' + fn.dbghelpName, origin: 'DbgHelp', inferred: true };
+      return { name: `sub_${fn.rva.toString(16).padStart(8, '0')}`, origin: 'Synthetic', inferred: false };
+    }
+
+    function dbghelpFlagStr(cfg) {
+      if (!cfg.dbghelp) return '';
+      return cfg.dbghelp === 'auto' ? ' --dbghelp' : ` --dbghelp ${cfg.dbghelp}`;
+    }
+
+    function dbghelpHeaderLabel(cfg) {
+      if (!cfg.dbghelp) return '';
+      return cfg.dbghelp === 'auto' ? '.\\dbghelp.dll (CWD)' : cfg.dbghelp;
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.classList.remove('opacity-0', 'translate-y-2');
+      toast.classList.add('opacity-100', 'translate-y-0');
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => {
+        toast.classList.add('opacity-0', 'translate-y-2');
+        toast.classList.remove('opacity-100', 'translate-y-0');
+      }, 1900);
+    }
+
+    function copyTextToClipboard(text, label) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(label || 'Copied to clipboard');
+      } catch (err) {
+        showToast('Copy unavailable in this context');
+      }
+    }
+
+    /*************************************************************************
+     * 4. CLI PARSER & COMPOSABLE 4D FILTER SPEC
+     *************************************************************************/
+    const ALL_WIDTHS = (1 << 5) - 1;
+    const ALL_OPS = (1 << 7) - 1;
+    const ALL_MEM = (1 << 4) - 1;
+    const ALL_ENCS = (1 << 3) - 1;
+
+    function tokenizeCmd(cmd) {
+      const tokens = [];
+      let cur = '';
+      let quote = null;
+      for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i];
+        if (quote) {
+          if (ch === quote) quote = null;
+          else cur += ch;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (/\s/.test(ch)) {
+          if (cur) {
+            tokens.push(cur);
+            cur = '';
+          }
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur) tokens.push(cur);
+      return tokens;
+    }
+
+    function parseAuditArgs(tokens) {
+      const cfg = {
+        binary: null,
+        diffBase: null,
+        diffNew: null,
+        rawWidths: 0,
+        rawOps: 0,
+        negOps: 0,
+        rawMem: 0,
+        rawEncs: 0,
+        matrix: null,
+        top: 0,
+        sort: null,
+        pressure: false,
+        mca: false,
+        mcaDetail: null,
+        mcpu: 'znver2',
+        byCrate: false,
+        inspect: null,
+        printAsmCmds: false,
+        dbghelp: null,
+        fmaWindow: 8,
+        json: false,
+        symFilter: null,
+        crateFilter: null,
+        activeFlagNames: []
+      };
+
+      const positional = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        switch (tok) {
+          // Widths
+          case '--scalar': cfg.rawWidths |= (1 << 0); cfg.activeFlagNames.push(tok); break;
+          case '--128': cfg.rawWidths |= (1 << 1); cfg.activeFlagNames.push(tok); break;
+          case '--256': cfg.rawWidths |= (1 << 2); cfg.activeFlagNames.push(tok); break;
+          case '--512': cfg.rawWidths |= (1 << 3); cfg.activeFlagNames.push(tok); break;
+          case '--mask': cfg.rawWidths |= (1 << 4); cfg.activeFlagNames.push(tok); break;
+          case '--packed': cfg.rawWidths |= (1 << 1) | (1 << 2) | (1 << 3); cfg.activeFlagNames.push(tok); break;
+
+          // OpClass
+          case '--fp': cfg.rawOps |= (1 << 0); cfg.activeFlagNames.push(tok); break;
+          case '--int': cfg.rawOps |= (1 << 1); cfg.activeFlagNames.push(tok); break;
+          case '--logic': cfg.rawOps |= (1 << 2); cfg.activeFlagNames.push(tok); break;
+          case '--zero': cfg.rawOps |= (1 << 3); cfg.activeFlagNames.push(tok); break;
+          case '--shuffle': cfg.rawOps |= (1 << 4); cfg.activeFlagNames.push(tok); break;
+          case '--mov': cfg.rawOps |= (1 << 5); cfg.activeFlagNames.push(tok); break;
+          case '--cvt': cfg.rawOps |= (1 << 6); cfg.activeFlagNames.push(tok); break;
+          case '--arith': cfg.rawOps |= (1 << 0) | (1 << 1); cfg.activeFlagNames.push(tok); break;
+          case '--compute': cfg.rawOps |= (1 << 0) | (1 << 1) | (1 << 2); cfg.activeFlagNames.push(tok); break;
+          case '--no-zero': cfg.negOps |= (1 << 3); cfg.activeFlagNames.push(tok); break;
+          case '--no-mov': cfg.negOps |= (1 << 5); cfg.activeFlagNames.push(tok); break;
+
+          // Memory
+          case '--reg': cfg.rawMem |= (1 << 0); cfg.activeFlagNames.push(tok); break;
+          case '--load': cfg.rawMem |= (1 << 1); cfg.activeFlagNames.push(tok); break;
+          case '--store': cfg.rawMem |= (1 << 2); cfg.activeFlagNames.push(tok); break;
+          case '--spill': cfg.rawMem |= (1 << 3); cfg.activeFlagNames.push(tok); break;
+          case '--mem': cfg.rawMem |= (1 << 1) | (1 << 2) | (1 << 3); cfg.activeFlagNames.push(tok); break;
+
+          // Encoding
+          case '--leg': cfg.rawEncs |= (1 << 0); cfg.activeFlagNames.push(tok); break;
+          case '--vex': cfg.rawEncs |= (1 << 1); cfg.activeFlagNames.push(tok); break;
+          case '--evex': cfg.rawEncs |= (1 << 2); cfg.activeFlagNames.push(tok); break;
+
+          // Views & Options
+          case '--matrix': cfg.matrix = (tokens[++i] || 'width,op').toLowerCase(); break;
+          case '--top': cfg.top = parseInt(tokens[++i] || '5', 10) || 5; break;
+          case '--sort': cfg.sort = (tokens[++i] || 'packed-fp').toLowerCase(); break;
+          case '--pressure': cfg.pressure = true; break;
+          case '--mca': cfg.mca = true; break;
+          case '--mca-detail': cfg.mcaDetail = tokens[++i] || '#1'; break;
+          case '--mcpu': cfg.mcpu = tokens[++i] || 'znver2'; break;
+          case '--by-crate': cfg.byCrate = true; break;
+          case '--inspect':
+          case '--asm': cfg.inspect = tokens[++i] || '#1'; break;
+          case '--print-asm-cmds': cfg.printAsmCmds = true; break;
+          case '--dbghelp': {
+            const next = tokens[i + 1];
+            if (next && !next.startsWith('-') && (/\.dll$/i.test(next) || next.includes('\\') || next.includes('/'))) {
+              cfg.dbghelp = tokens[++i];
+            } else {
+              cfg.dbghelp = 'auto';
+            }
+            break;
+          }
+          case '--fma-window': cfg.fmaWindow = parseInt(tokens[++i] || '8', 10) || 8; break;
+          case '--json': cfg.json = true; break;
+          case '--sym': cfg.symFilter = tokens[++i] || ''; break;
+          case '--crate': cfg.crateFilter = tokens[++i] || ''; break;
+          case '--diff':
+            cfg.diffBase = tokens[++i] || null;
+            cfg.diffNew = tokens[++i] || null;
+            break;
+          default:
+            if (!tok.startsWith('-')) positional.push(tok);
+            break;
+        }
+      }
+
+      if (!cfg.diffBase && positional.length > 0) {
+        cfg.binary = positional[0];
+      }
+
+      const isFiltered = !!(cfg.rawWidths || cfg.rawOps || cfg.negOps || cfg.rawMem || cfg.rawEncs);
+      const filter = {
+        active: isFiltered,
+        widths: cfg.rawWidths || ALL_WIDTHS,
+        ops: (cfg.rawOps || ALL_OPS) & (~cfg.negOps & ALL_OPS),
+        mem: cfg.rawMem || ALL_MEM,
+        encs: cfg.rawEncs || ALL_ENCS
+      };
+      cfg.filter = filter;
+      return cfg;
+    }
+
+    function aggregateBinary(bin, cfg) {
+      const fns = bin.functions.filter(fn => {
+        if (cfg.crateFilter && !fn.crateName.toLowerCase().startsWith(cfg.crateFilter.toLowerCase())) return false;
+        if (cfg.symFilter) {
+          const name = resolveFnName(fn, !!cfg.dbghelp).name.toLowerCase();
+          if (!name.includes(cfg.symFilter.toLowerCase())) return false;
+        }
+        return true;
+      });
+
+      const tensor = createEmptyTensor();
+      let totalInsns = 0;
+      let textBytes = 0;
+      const isa = { v1: 0, v2: 0, v3: 0, v4: 0, ext: 0 };
+      const fma = { s: 0, w128: 0, w256: 0, w512: 0, top: {} };
+      const unfused = { adjS: 0, adj128: 0, adj256: 0, adj512: 0, winS: 0, win128: 0, win256: 0, win512: 0 };
+      const hazards = { vzeroupper: 0, vhadd: 0, sseAvx: 0, divSqrt: 0, gather: 0, gprVec: 0, fpInt: 0 };
+      let directSpills = 0;
+      let foldedSpills = 0;
+
+      for (const fn of fns) {
+        mergeTensors(tensor, fn.tensor);
+        totalInsns += fn.totalInsns;
+        textBytes += fn.textBytes;
+        isa.v1 += fn.isa.v1;
+        isa.v2 += fn.isa.v2;
+        isa.v3 += fn.isa.v3;
+        isa.v4 += fn.isa.v4;
+        isa.ext += fn.isa.ext;
+        fma.s += fn.fma.s;
+        fma.w128 += fn.fma.w128;
+        fma.w256 += fn.fma.w256;
+        fma.w512 += fn.fma.w512;
+        for (const [k, v] of Object.entries(fn.fma.top || {})) {
+          fma.top[k] = (fma.top[k] || 0) + v;
+        }
+        unfused.adjS += fn.unfused.adjS;
+        unfused.adj128 += fn.unfused.adj128;
+        unfused.adj256 += fn.unfused.adj256;
+        unfused.adj512 += fn.unfused.adj512;
+        unfused.winS += fn.unfused.winS;
+        unfused.win128 += fn.unfused.win128;
+        unfused.win256 += fn.unfused.win256;
+        unfused.win512 += fn.unfused.win512;
+        hazards.vzeroupper += fn.hazards.vzeroupper;
+        hazards.vhadd += fn.hazards.vhadd;
+        hazards.sseAvx += fn.hazards.sseAvx;
+        hazards.divSqrt += fn.hazards.divSqrt;
+        hazards.gather += fn.hazards.gather;
+        hazards.gprVec += fn.hazards.gprVec;
+        hazards.fpInt += fn.hazards.fpInt;
+        directSpills += fn.pressure.directSpills;
+        foldedSpills += fn.pressure.foldedSpills;
+      }
+
+      return { fns, tensor, totalInsns, textBytes, isa, fma, unfused, hazards, directSpills, foldedSpills };
+    }
+
+    function rankFunctions(fns, cfg) {
+      const sortKey = cfg.sort || (cfg.filter.active ? 'filtered' : 'packed-fp');
+      const score = (fn) => {
+        switch (sortKey) {
+          case 'filtered': return sumTensor(fn.tensor, cfg.filter);
+          case 'insns': return fn.totalInsns;
+          case 'fma': return fn.fma.s + fn.fma.w128 + fn.fma.w256 + fn.fma.w512;
+          case 'unfused': return fn.unfused.winS + fn.unfused.win128 + fn.unfused.win256 + fn.unfused.win512;
+          case 'spills': return fn.pressure.directSpills + fn.pressure.foldedSpills;
+          case 'pressure': return fn.pressure.loopPeakVec * 100 + fn.pressure.directSpills + fn.pressure.foldedSpills;
+          case 'vex': return sumTensor(fn.tensor, { widths: ALL_WIDTHS, ops: ALL_OPS, mem: ALL_MEM, encs: 1 << 1 });
+          case 'legacy': return sumTensor(fn.tensor, { widths: ALL_WIDTHS, ops: ALL_OPS, mem: ALL_MEM, encs: 1 << 0 });
+          case 'hazards': return fn.hazards.sseAvx * 50 + fn.hazards.vhadd * 10 + fn.hazards.divSqrt;
+          case 'packed-fp':
+          default: {
+            const pfp = sumTensor(fn.tensor, { widths: (1 << 1) | (1 << 2) | (1 << 3), ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+            const sfp = sumTensor(fn.tensor, { widths: 1 << 0, ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+            return pfp * 1000 + sfp + fn.unfused.winS + fn.unfused.win128;
+          }
+        }
+      };
+      return [...fns].sort((a, b) => score(b) - score(a));
+    }
+
+    function resolveTargetFn(bin, query, cfg) {
+      const ranked = rankFunctions(bin.functions, cfg);
+      if (query.startsWith('#')) {
+        const idx = parseInt(query.slice(1), 10) - 1;
+        if (idx >= 0 && idx < ranked.length) return ranked[idx];
+      }
+      const q = query.toLowerCase().replace(/^0x/, '');
+      return bin.functions.find(fn => {
+        const rvaHex = fn.rva.toString(16);
+        const name = resolveFnName(fn, !!cfg.dbghelp).name.toLowerCase();
+        return rvaHex === q || name.includes(q);
+      }) || ranked[0];
+    }
+
+    /*************************************************************************
+     * 5. REPORT RENDERERS (SUMMARY, MATRIX, TOP-N, INSPECT, MCA, DIFF)
+     *************************************************************************/
+    function renderMatrix(tensor, filter, matrixSpec) {
+      const parts = matrixSpec.split(',');
+      const rowAxis = parts[0] || 'width';
+      const colAxis = parts[1] || 'op';
+
+      const axisInfo = {
+        width: { count: 5, labels: WIDTH_SHORT, mask: filter.widths },
+        op: { count: 7, labels: OP_NAMES, mask: filter.ops },
+        mem: { count: 4, labels: MEM_NAMES, mask: filter.mem },
+        enc: { count: 3, labels: ENC_NAMES, mask: filter.encs }
+      };
+
+      const rA = axisInfo[rowAxis] || axisInfo.width;
+      const cA = axisInfo[colAxis] || axisInfo.op;
+      const rKey = axisInfo[rowAxis] ? rowAxis : 'width';
+      const cKey = axisInfo[colAxis] ? colAxis : 'op';
+
+      pushBlank();
+      pushLine([
+        { text: `  2D Cross-Tab Matrix (${rKey} \\ ${cKey})`, color: 'blue', bold: true },
+        { text: filter.active ? ' [filtered slice]' : ' [all SIMD]', color: 'dim' }
+      ]);
+
+      const colW = 10;
+      let hdr = '  ' + padR(`${rKey}\\${cKey}`, 10) + ' |';
+      for (let c = 0; c < cA.count; c++) {
+        if (!(cA.mask & (1 << c))) continue;
+        hdr += padL(cA.labels[c], colW);
+      }
+      hdr += ' | ' + padL('TOTAL', 8);
+      pushLine([{ text: hdr, color: 'cyan', bold: true }]);
+      pushLine([{ text: '  ' + '-'.repeat(hdr.length - 2), color: 'dim' }]);
+
+      for (let r = 0; r < rA.count; r++) {
+        if (!(rA.mask & (1 << r))) continue;
+        const spans = [
+          { text: '  ' + padR(rA.labels[r], 10) + ' |', color: 'fg', bold: true }
+        ];
+        let rowSum = 0;
+        for (let c = 0; c < cA.count; c++) {
+          if (!(cA.mask & (1 << c))) continue;
+          const cellFilter = {
+            widths: filter.widths,
+            ops: filter.ops,
+            mem: filter.mem,
+            encs: filter.encs
+          };
+          if (rKey === 'width') cellFilter.widths = (1 << r);
+          if (rKey === 'op') cellFilter.ops = (1 << r);
+          if (rKey === 'mem') cellFilter.mem = (1 << r);
+          if (rKey === 'enc') cellFilter.encs = (1 << r);
+          if (cKey === 'width') cellFilter.widths &= (1 << c);
+          if (cKey === 'op') cellFilter.ops &= (1 << c);
+          if (cKey === 'mem') cellFilter.mem &= (1 << c);
+          if (cKey === 'enc') cellFilter.encs &= (1 << c);
+
+          const val = sumTensor(tensor, cellFilter);
+          rowSum += val;
+          spans.push({
+            text: padL(val, colW),
+            color: val > 0 ? (cKey === 'op' && c === 0 ? 'green' : 'fg') : 'dim'
+          });
+        }
+        spans.push({ text: ' | ', color: 'dim' });
+        spans.push({ text: padL(rowSum, 8), color: rowSum > 0 ? 'cyan' : 'dim', bold: rowSum > 0 });
+        pushLine(spans);
+      }
+    }
+
+    function renderInspect(bin, cfg) {
+      const fn = resolveTargetFn(bin, cfg.inspect, cfg);
+      if (!fn) {
+        pushLine([{ text: `error: no function matched '${cfg.inspect}'`, color: 'red' }]);
+        return;
+      }
+      const resolved = resolveFnName(fn, !!cfg.dbghelp);
+
+      pushLine([
+        { text: `=== cargo-fma audit --inspect: ${bin.name} `, color: 'cyan', bold: true },
+        { text: `(rva=0x${fn.rva.toString(16).padStart(6, '0')} | origin=${resolved.origin}) ===`, color: 'dim' }
+      ]);
+
+      if (resolved.origin === 'Native') {
+        const asmCmd = `cargo asm --file ${bin.name} --intel "${resolved.name}"`;
+        pushLine([
+          { text: '  [Option A] Spawning: ', color: 'green', bold: true },
+          { text: asmCmd, color: 'yellow', action: { type: 'copy', value: asmCmd } }
+        ]);
+        pushLine([{ text: '  [cargo-show-asm --features disasm] matched native symbol directly in linked binary', color: 'dim' }]);
+      } else {
+        pushLine([
+          { text: '  [Option A Fallback] ', color: 'magenta', bold: true },
+          { text: `Symbol origin is ${resolved.origin} (stripped .pdata${cfg.dbghelp ? ' + ' + dbghelpHeaderLabel(cfg) : ''}) -> using annotated iced-x86 disassembler`, color: 'dim' }
+        ]);
+      }
+
+      pushBlank();
+      pushLine([
+        { text: `  ${resolved.name}:`, color: resolved.inferred ? 'magenta' : 'cyan', bold: true },
+        { text: `  // ${fn.totalInsns} insns | Peak Vec=${fn.pressure.peakVec}/${fn.pressure.maxVec} (Loop ${fn.pressure.loopPeakVec}) | Spills=${fn.pressure.directSpills} direct + ${fn.pressure.foldedSpills} folded`, color: 'dim' }
+      ]);
+
+      const lines = fn.disasm && fn.disasm.length ? fn.disasm : [
+        { va: fn.rva.toString(16).padStart(6, '0'), bytes: '48 83 ec 28', text: 'sub    rsp, 0x28', tags: ['PROLOGUE'] },
+        { va: (fn.rva + 4).toString(16).padStart(6, '0'), bytes: 'c5 fc 10 01', text: 'vmovups ymm0, ymmword ptr [rcx]', tags: ['L1', 'V3'] },
+        { va: (fn.rva + 8).toString(16).padStart(6, '0'), bytes: 'c4 e2 75 a8 c2', text: 'vfmadd213ps ymm0, ymm1, ymm2', tags: ['L1', 'V3', 'FMA3'] },
+        { va: (fn.rva + 13).toString(16).padStart(6, '0'), bytes: 'c5 f8 77', text: 'vzeroupper', tags: ['V3'] },
+        { va: (fn.rva + 16).toString(16).padStart(6, '0'), bytes: '48 83 c4 28', text: 'add    rsp, 0x28', tags: ['EPILOGUE'] },
+        { va: (fn.rva + 20).toString(16).padStart(6, '0'), bytes: 'c3', text: 'ret', tags: ['EPILOGUE'] }
+      ];
+
+      for (const insn of lines) {
+        const spans = [
+          { text: `    0x${insn.va}  `, color: 'dim' },
+          { text: padR(insn.bytes, 22), color: 'dim' },
+          { text: padR(insn.text, 46), color: 'fg' }
+        ];
+        for (const tag of (insn.tags || [])) {
+          let col = 'blue';
+          if (tag === 'UNFUSED-FMA' || tag === 'SSE-AVX-HAZARD') col = 'red';
+          else if (tag === 'SPILL' || tag === 'FOLDED-SPILL' || tag === 'DIV/SQRT') col = 'orange';
+          else if (tag === 'FMA3' || tag === 'V3') col = 'green';
+          else if (tag === 'ZERO-IDIOM') col = 'dim';
+          spans.push({ text: `[${tag}] `, color: col, bold: col === 'red' || col === 'green' });
+        }
+        if (insn.comment) {
+          spans.push({ text: insn.comment, color: 'yellow' });
+        }
+        pushLine(spans);
+      }
+
+      pushBlank();
+      const mcaCmd = `cargo fma audit ${bin.name}${dbghelpFlagStr(cfg)} --mca-detail ${resolved.name.replace(/^~/, '')} --mcpu ${cfg.mcpu}`;
+      pushLine([
+        { text: '  Next step: ', color: 'dim' },
+        { text: '[Run llvm-mca bottleneck timeline]', color: 'cyan', bold: true, action: { type: 'run', value: mcaCmd } }
+      ]);
+    }
+
+    function renderMcaDetail(bin, cfg) {
+      const fn = resolveTargetFn(bin, cfg.mcaDetail, cfg);
+      if (!fn) {
+        pushLine([{ text: `error: no function matched '${cfg.mcaDetail}'`, color: 'red' }]);
+        return;
+      }
+      const resolved = resolveFnName(fn, !!cfg.dbghelp);
+      const m = fn.mca;
+
+      pushLine([
+        { text: `=== llvm-mca -mcpu=${cfg.mcpu} -bottleneck-analysis -timeline ===`, color: 'orange', bold: true }
+      ]);
+      pushLine([
+        { text: `  Function : `, color: 'dim' },
+        { text: resolved.name, color: resolved.inferred ? 'magenta' : 'cyan', bold: true },
+        { text: ` (auto-extracted loop @ 0x${m.loopRva.toString(16).padStart(6, '0')}, ${m.loopInsns} insns, GasFormatter -> 0(%rip) sanitized)`, color: 'dim' }
+      ]);
+      pushBlank();
+      pushLine([
+        { text: `  IPC               : `, color: 'dim' }, { text: m.ipc.toFixed(2), color: m.ipc >= 2.5 ? 'green' : 'yellow', bold: true },
+        { text: `   |  Block RThroughput : `, color: 'dim' }, { text: m.rthru.toFixed(2), color: 'cyan', bold: true },
+        { text: `   |  Total uOps : `, color: 'dim' }, { text: String(m.uops), color: 'fg' }
+      ]);
+      pushLine([
+        { text: `  Saturated Port    : `, color: 'dim' }, { text: m.port, color: 'orange', bold: true }
+      ]);
+      pushLine([
+        { text: `  Bottleneck Cause  : `, color: 'dim' }, { text: m.bottleneck, color: 'red' }
+      ]);
+
+      pushBlank();
+      pushLine([{ text: '  Timeline View (D=Dispatched, e=Executing, E=Executed, R=Retired):', color: 'blue', bold: true }]);
+      const tl = m.timeline && m.timeline.length ? m.timeline : [
+        'Index     0123456789          0123456789',
+        '[0,0]     DeER .    .    .    vmovups (%rcx), %ymm0',
+        '[0,1]     D===eeeeER.    .    vfmadd213ps (%rdx), %ymm1, %ymm0',
+        '[0,2]     .D======eER    .    vmovups %ymm0, (%rcx)'
+      ];
+      for (const row of tl) {
+        pushLine([{ text: '    ' + row, color: row.includes('#') ? 'yellow' : 'fg' }]);
+      }
+      pushBlank();
+      const inspCmd = `cargo fma audit ${bin.name}${dbghelpFlagStr(cfg)} --inspect ${resolved.name.replace(/^~/, '')}`;
+      pushLine([
+        { text: '  Inspect body: ', color: 'dim' },
+        { text: `[Disassemble ${resolved.name}]`, color: 'cyan', bold: true, action: { type: 'run', value: inspCmd } }
+      ]);
+    }
+
+    function renderDiff(binA, binB, cfg) {
+      const aggA = aggregateBinary(binA, cfg);
+      const aggB = aggregateBinary(binB, cfg);
+
+      const fmaA = aggA.fma.s + aggA.fma.w128 + aggA.fma.w256 + aggA.fma.w512;
+      const fmaB = aggB.fma.s + aggB.fma.w128 + aggB.fma.w256 + aggB.fma.w512;
+      const unfA = aggA.unfused.winS + aggA.unfused.win128 + aggA.unfused.win256 + aggA.unfused.win512;
+      const unfB = aggB.unfused.winS + aggB.unfused.win128 + aggB.unfused.win256 + aggB.unfused.win512;
+      const spillsA = aggA.directSpills + aggA.foldedSpills;
+      const spillsB = aggB.directSpills + aggB.foldedSpills;
+      const pfpA = sumTensor(aggA.tensor, { widths: (1 << 1) | (1 << 2) | (1 << 3), ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+      const pfpB = sumTensor(aggB.tensor, { widths: (1 << 1) | (1 << 2) | (1 << 3), ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+
+      pushLine([
+        { text: `=== cargo-fma audit --diff: ${binA.name} -> ${binB.name} `, color: 'cyan', bold: true },
+        { text: `(${(binA.decodeMs + binB.decodeMs)}ms via iced-x86${cfg.dbghelp ? ', dbghelp=' + dbghelpHeaderLabel(cfg) : ''}) ===`, color: 'dim' }
+      ]);
+
+      const dInsns = aggB.totalInsns - aggA.totalInsns;
+      const dBytesPct = ((aggB.textBytes - aggA.textBytes) / Math.max(1, aggA.textBytes) * 100).toFixed(1);
+      pushLine([
+        { text: '  Binary Delta       : ', color: 'dim' },
+        { text: `insns ${fmtDelta(dInsns)}`, color: dInsns <= 0 ? 'green' : 'yellow', bold: true },
+        { text: ` (${aggA.totalInsns} -> ${aggB.totalInsns}) | .text ${dBytesPct >= 0 ? '+' : ''}${dBytesPct}%`, color: 'fg' }
+      ]);
+      pushLine([
+        { text: '  ISA Gen Shift      : ', color: 'dim' },
+        { text: `v1 ${fmtDelta(aggB.isa.v1 - aggA.isa.v1)}`, color: 'dim' },
+        { text: ', ', color: 'dim' },
+        { text: `v3 (AVX2/FMA/BMI) ${fmtDelta(aggB.isa.v3 - aggA.isa.v3)}`, color: 'green', bold: true }
+      ]);
+      pushLine([
+        { text: '  FMA3 / Unfused     : ', color: 'dim' },
+        { text: `FMA3 ${fmtDelta(fmaB - fmaA)}`, color: fmaB > fmaA ? 'green' : 'fg', bold: true },
+        { text: ` (${fmaA} -> ${fmaB}) | `, color: 'dim' },
+        { text: `Windowed Unfused ${fmtDelta(unfB - unfA)}`, color: unfB < unfA ? 'green' : 'red', bold: true },
+        { text: ` (${unfA} -> ${unfB})`, color: 'dim' }
+      ]);
+      pushLine([
+        { text: '  Spills & Hazards   : ', color: 'dim' },
+        { text: `Stack Spills ${fmtDelta(spillsB - spillsA)}`, color: spillsB <= spillsA ? 'green' : 'orange', bold: true },
+        { text: ` (${spillsA} -> ${spillsB}) | `, color: 'dim' },
+        { text: `SSE<->AVX Hazards ${fmtDelta(aggB.hazards.sseAvx - aggA.hazards.sseAvx)}`, color: aggB.hazards.sseAvx < aggA.hazards.sseAvx ? 'green' : 'fg', bold: true },
+        { text: ` (${aggA.hazards.sseAvx} -> ${aggB.hazards.sseAvx})`, color: 'dim' }
+      ]);
+      pushLine([
+        { text: '  Packed FP Arith    : ', color: 'dim' },
+        { text: `${fmtDelta(pfpB - pfpA)}`, color: 'cyan', bold: true },
+        { text: ` (${pfpA} -> ${pfpB}) [shifted 128b SSE -> 256b AVX2+FMA]`, color: 'dim' }
+      ]);
+
+      // 3-Tier Matched Per-Function Delta Table
+      const pairs = [];
+      for (const fnA of aggA.fns) {
+        const fnB = aggB.fns.find(f => f.id === fnA.id);
+        if (!fnB) continue;
+        const resA = resolveFnName(fnA, !!cfg.dbghelp);
+        const resB = resolveFnName(fnB, !!cfg.dbghelp);
+        const tier = fnA.nativeName ? 'T1:name' : (fnA.fingerprint.matchTier || 'T2:anchor');
+        const displayName = (!cfg.dbghelp && !fnA.nativeName)
+          ? `${resA.name} -> ${resB.name}`
+          : resB.name;
+
+        const dFma = (fnB.fma.s + fnB.fma.w128 + fnB.fma.w256) - (fnA.fma.s + fnA.fma.w128 + fnA.fma.w256);
+        const dUnf = (fnB.unfused.winS + fnB.unfused.win128 + fnB.unfused.win256) - (fnA.unfused.winS + fnA.unfused.win128 + fnA.unfused.win256);
+        const dSp = (fnB.pressure.directSpills + fnB.pressure.foldedSpills) - (fnA.pressure.directSpills + fnA.pressure.foldedSpills);
+        const dVec = fnB.pressure.loopPeakVec - fnA.pressure.loopPeakVec;
+        const dIpc = fnB.mca.ipc - fnA.mca.ipc;
+
+        pairs.push({
+          displayName,
+          inspectTarget: resB.name,
+          inferred: resB.inferred,
+          tier,
+          dInsns: fnB.totalInsns - fnA.totalInsns,
+          dFma,
+          dUnf,
+          dSp,
+          dVec,
+          dIpc
+        });
+      }
+
+      pairs.sort((a, b) => Math.abs(b.dFma) - Math.abs(a.dFma));
+      const limit = cfg.top || pairs.length;
+
+      pushBlank();
+      pushLine([{ text: `  Top ${Math.min(limit, pairs.length)} Matched Functions (3-Tier Stripped Matcher — click function to inspect):`, color: 'blue', bold: true }]);
+      pushLine([{ text: '  Function                          | Match        | ΔInsns |  ΔFMA | ΔUnfus | ΔSpill | ΔVecPk |  ΔIPC', color: 'cyan', bold: true }]);
+      pushLine([{ text: '  ----------------------------------+--------------+--------+-------+--------+--------+--------+------', color: 'dim' }]);
+
+      for (const p of pairs.slice(0, limit)) {
+        const tierCol = p.tier.startsWith('T1') ? 'green' : (p.tier.startsWith('T2') ? 'yellow' : 'magenta');
+        pushLine([
+          { text: '  ' + padR(truncMid(p.displayName, 33), 33), color: p.inferred ? 'magenta' : 'fg', action: { type: 'run', value: `cargo fma audit ${binB.name}${dbghelpFlagStr(cfg)} --inspect ${p.inspectTarget.replace(/^~/, '')}` } },
+          { text: ' | ', color: 'dim' },
+          { text: padR(`[${p.tier}]`, 12), color: tierCol },
+          { text: ' | ', color: 'dim' },
+          { text: padL(fmtDelta(p.dInsns), 6), color: p.dInsns <= 0 ? 'green' : 'yellow' },
+          { text: ' | ', color: 'dim' },
+          { text: padL(fmtDelta(p.dFma), 5), color: p.dFma > 0 ? 'green' : 'dim', bold: p.dFma > 0 },
+          { text: ' | ', color: 'dim' },
+          { text: padL(fmtDelta(p.dUnf), 6), color: p.dUnf < 0 ? 'green' : 'dim', bold: p.dUnf < 0 },
+          { text: ' | ', color: 'dim' },
+          { text: padL(fmtDelta(p.dSp), 6), color: p.dSp < 0 ? 'green' : (p.dSp > 0 ? 'red' : 'dim') },
+          { text: ' | ', color: 'dim' },
+          { text: padL(fmtDelta(p.dVec), 6), color: p.dVec < 0 ? 'green' : 'dim' },
+          { text: ' | ', color: 'dim' },
+          { text: padL((p.dIpc >= 0 ? '+' : '') + p.dIpc.toFixed(2), 5), color: p.dIpc > 0 ? 'green' : 'dim', bold: p.dIpc > 0.5 }
+        ]);
+      }
+    }
+
+    function renderAuditReport(bin, cfg) {
+      const agg = aggregateBinary(bin, cfg);
+      const filter = cfg.filter;
+      const denomAll = Math.max(1, agg.totalInsns);
+      const filteredTotal = sumTensor(agg.tensor, filter);
+      const denomFilt = Math.max(1, filteredTotal);
+      const ranked = rankFunctions(agg.fns, cfg);
+
+      term.lastAuditState = { binary: bin.name, topFns: ranked, dbghelp: !!cfg.dbghelp };
+
+      // JSON mode
+      if (cfg.json) {
+        const payload = {
+          binary: bin.name,
+          format: bin.format,
+          dbghelp: cfg.dbghelp ? dbghelpHeaderLabel(cfg) : null,
+          decode_ms: bin.decodeMs,
+          total_instructions: agg.totalInsns,
+          filter_active: filter.active,
+          filtered_instructions: filteredTotal,
+          isa_generations: agg.isa,
+          fma3: agg.fma,
+          unfused_windowed: agg.unfused,
+          hazards: agg.hazards,
+          top_functions: ranked.slice(0, cfg.top || 3).map(fn => ({
+            name: resolveFnName(fn, !!cfg.dbghelp).name,
+            rva: '0x' + fn.rva.toString(16),
+            insns: fn.totalInsns,
+            peak_vec: fn.pressure.peakVec,
+            loop_peak_vec: fn.pressure.loopPeakVec,
+            spills: { direct: fn.pressure.directSpills, folded: fn.pressure.foldedSpills },
+            mca: { ipc: fn.mca.ipc, rthru: fn.mca.rthru, port: fn.mca.port }
+          }))
+        };
+        const pretty = JSON.stringify(payload, null, 2).split('\n');
+        for (const l of pretty) {
+          pushLine([{ text: l, color: l.includes(':') ? 'cyan' : 'fg' }]);
+        }
+        return;
+      }
+
+      // Header
+      pushLine([
+        { text: `=== cargo-fma audit: ${bin.name} `, color: 'cyan', bold: true },
+        { text: `(${bin.decodeMs}ms via iced-x86 | ${bin.format}${cfg.dbghelp ? ' + dbghelp=' + dbghelpHeaderLabel(cfg) : ''}) ===`, color: 'dim' }
+      ]);
+
+      pushLine([
+        { text: `  Total instructions : `, color: 'dim' },
+        { text: `${agg.totalInsns.toLocaleString()}`, color: 'fg', bold: true },
+        { text: ` (${agg.fns.length} funcs, ${(agg.textBytes / 1024).toFixed(1)} KB .text)`, color: 'dim' }
+      ]);
+
+      if (filter.active) {
+        pushLine([
+          { text: `  Active filter      : `, color: 'yellow', bold: true },
+          { text: cfg.activeFlagNames.join(' '), color: 'yellow' },
+          { text: `  -> matched ${filteredTotal.toLocaleString()} (${pct(filteredTotal, denomAll)} of binary)`, color: 'green', bold: true }
+        ]);
+      }
+
+      // Width breakdown rows (respecting active 4D filter + dual denominators)
+      for (let w = 0; w < 5; w++) {
+        if (!(filter.widths & (1 << w))) continue;
+        const rowFilter = { widths: 1 << w, ops: filter.ops, mem: filter.mem, encs: filter.encs };
+        const tot = sumTensor(agg.tensor, rowFilter);
+        if (w === 3 && tot === 0 && filter.active) continue;
+        if (w === 4 && tot === 0 && filter.active) continue;
+
+        const fp = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 0) });
+        const intA = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 1) });
+        const log = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 2) });
+        const zero = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 3) });
+        const shuf = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 4) });
+        const mov = sumTensor(agg.tensor, { ...rowFilter, ops: filter.ops & (1 << 5) });
+        const reg = sumTensor(agg.tensor, { ...rowFilter, mem: filter.mem & (1 << 0) });
+        const sp = sumTensor(agg.tensor, { ...rowFilter, mem: filter.mem & (1 << 3) });
+        const leg = sumTensor(agg.tensor, { ...rowFilter, encs: filter.encs & (1 << 0) });
+        const vex = sumTensor(agg.tensor, { ...rowFilter, encs: filter.encs & (1 << 1) });
+        const evex = sumTensor(agg.tensor, { ...rowFilter, encs: filter.encs & (1 << 2) });
+
+        const pctStr = filter.active
+          ? `(${pct(tot, denomFilt, 2)} of filt | ${pct(tot, denomAll, 3)} of all)`
+          : `(${pct(tot, denomAll, 3)})`;
+
+        if (w === 4) {
+          pushLine([
+            { text: `  ${WIDTH_LABELS[w]}  : `, color: 'dim' },
+            { text: `${tot} ${pctStr}`, color: tot > 0 ? 'magenta' : 'dim' }
+          ]);
+        } else {
+          const detailParts = [];
+          if (w === 0) {
+            detailParts.push(`fp=${fp}`);
+            if (mov > 0 || !filter.active) detailParts.push(`mov=${mov}`);
+          } else {
+            detailParts.push(`fp=${fp}`);
+            if (intA > 0 || !filter.active) detailParts.push(`int=${intA}`);
+            if (log > 0) detailParts.push(`logic=${log}`);
+            if (zero > 0) detailParts.push(`zero=${zero}`);
+            if (shuf > 0) detailParts.push(`shuf=${shuf}`);
+            if (mov > 0 || !filter.active) detailParts.push(`mov=${mov}`);
+          }
+
+          pushLine([
+            { text: `  ${WIDTH_LABELS[w]}  : `, color: 'dim' },
+            { text: `${tot} `, color: tot > 0 ? 'fg' : 'dim', bold: tot > 0 },
+            { text: `${pctStr} `, color: filter.active ? 'green' : 'cyan' },
+            { text: `[${detailParts.join(', ')} | reg=${reg}, spill=${sp} | leg=${leg}, vex=${vex}, evex=${evex}]`, color: 'dim' }
+          ]);
+        }
+      }
+
+      // True Vectorization Compute Ratio (excludes mov/zero boilerplate)
+      const scalarFp = sumTensor(agg.tensor, { widths: 1 << 0, ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+      const packed128Fp = sumTensor(agg.tensor, { widths: 1 << 1, ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+      const packed256Fp = sumTensor(agg.tensor, { widths: 1 << 2, ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+      const packed512Fp = sumTensor(agg.tensor, { widths: 1 << 3, ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+      const packedFpTot = packed128Fp + packed256Fp + packed512Fp;
+      const vecRatio = scalarFp > 0 ? (packedFpTot / scalarFp).toFixed(2) + ':1' : (packedFpTot > 0 ? 'inf:1' : '0:0');
+      const laneEquiv = packed128Fp * 4 + packed256Fp * 8 + packed512Fp * 16;
+
+      pushLine([
+        { text: '  True FP Compute    : ', color: 'dim' },
+        { text: `Packed:Scalar = ${packedFpTot}:${scalarFp} (${vecRatio})`, color: packedFpTot > scalarFp ? 'green' : 'yellow', bold: true },
+        { text: ` | lane-weighted ops=${laneEquiv.toLocaleString()} (excl. zero/mov)`, color: 'dim' }
+      ]);
+
+      // ISA Generations Histogram
+      const v3Pct = (100 * agg.isa.v3) / denomAll;
+      const runtimeDispatch = v3Pct > 0 && v3Pct < 5 && agg.isa.v1 / denomAll > 0.9;
+      pushLine([
+        { text: '  ISA Generations    : ', color: 'dim' },
+        { text: `v1=${pct(agg.isa.v1, denomAll, 2)}`, color: 'fg' },
+        { text: `, v2=${pct(agg.isa.v2, denomAll, 2)}`, color: 'blue' },
+        { text: `, v3=${pct(agg.isa.v3, denomAll, 2)}`, color: agg.isa.v3 > 0 ? 'green' : 'dim', bold: agg.isa.v3 > 0 },
+        { text: `, v4=${pct(agg.isa.v4, denomAll, 2)}`, color: agg.isa.v4 > 0 ? 'magenta' : 'dim' },
+        { text: runtimeDispatch ? '  [likely runtime CPU dispatch]' : '', color: 'yellow', bold: true }
+      ]);
+
+      // FMA3 & Windowed Unfused + Hazards
+      const fmaTot = agg.fma.s + agg.fma.w128 + agg.fma.w256 + agg.fma.w512;
+      const adjTot = agg.unfused.adjS + agg.unfused.adj128 + agg.unfused.adj256 + agg.unfused.adj512;
+      const winTot = agg.unfused.winS + agg.unfused.win128 + agg.unfused.win256 + agg.unfused.win512;
+      pushLine([
+        { text: '  FMA3 TOTAL         : ', color: 'dim' },
+        { text: `${fmaTot} (${pct(fmaTot, denomAll, 3)}) `, color: fmaTot > 0 ? 'green' : 'dim', bold: fmaTot > 0 },
+        { text: `[scalar=${agg.fma.s}, 128b=${agg.fma.w128}, 256b=${agg.fma.w256}, 512b=${agg.fma.w512}]`, color: 'dim' }
+      ]);
+      pushLine([
+        { text: `  Unfused (win=${cfg.fmaWindow})   : `, color: 'dim' },
+        { text: `windowed=${winTot} `, color: winTot > 0 ? 'orange' : 'green', bold: winTot > 0 },
+        { text: `(adj=${adjTot}) [s=${agg.unfused.winS}, 128b=${agg.unfused.win128}, 256b=${agg.unfused.win256}]`, color: 'dim' }
+      ]);
+      pushLine([
+        { text: '  Spills & Hazards   : ', color: 'dim' },
+        { text: `spills=${agg.directSpills} direct + ${agg.foldedSpills} folded`, color: (agg.directSpills + agg.foldedSpills) > 10 ? 'orange' : 'fg' },
+        { text: ` | SSE<->AVX=${agg.hazards.sseAvx}`, color: agg.hazards.sseAvx > 0 ? 'red' : 'green', bold: agg.hazards.sseAvx > 0 },
+        { text: ` | vzeroupper=${agg.hazards.vzeroupper} | vhadd=${agg.hazards.vhadd} | div/sqrt=${agg.hazards.divSqrt}`, color: 'dim' }
+      ]);
+
+      // Optional 2D Matrix
+      if (cfg.matrix) {
+        renderMatrix(agg.tensor, filter, cfg.matrix);
+      }
+
+      // Optional --by-crate rollup
+      if (cfg.byCrate) {
+        const byCrate = new Map();
+        for (const fn of agg.fns) {
+          if (!byCrate.has(fn.crateName)) {
+            byCrate.set(fn.crateName, { insns: 0, pfp: 0, vex: 0, leg: 0, spills: 0 });
+          }
+          const c = byCrate.get(fn.crateName);
+          c.insns += fn.totalInsns;
+          c.pfp += sumTensor(fn.tensor, { widths: (1 << 1) | (1 << 2) | (1 << 3), ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+          c.vex += sumTensor(fn.tensor, { widths: ALL_WIDTHS, ops: ALL_OPS, mem: ALL_MEM, encs: 1 << 1 });
+          c.leg += sumTensor(fn.tensor, { widths: ALL_WIDTHS, ops: ALL_OPS, mem: ALL_MEM, encs: 1 << 0 });
+          c.spills += fn.pressure.directSpills + fn.pressure.foldedSpills;
+        }
+        pushBlank();
+        pushLine([{ text: '  Per-Crate / Namespace Rollup:', color: 'blue', bold: true }]);
+        pushLine([{ text: '  Crate / NS       |   Insns | PackedFP |     VEX |  Legacy | Spills', color: 'cyan', bold: true }]);
+        pushLine([{ text: '  -----------------+---------+----------+---------+---------+-------', color: 'dim' }]);
+        for (const [name, c] of [...byCrate.entries()].sort((a, b) => b[1].pfp - a[1].pfp || b[1].insns - a[1].insns)) {
+          pushLine([
+            { text: '  ' + padR(name, 16), color: 'fg', bold: true },
+            { text: ' | ' + padL(c.insns, 7), color: 'dim' },
+            { text: ' | ' + padL(c.pfp, 8), color: c.pfp > 0 ? 'green' : 'dim' },
+            { text: ' | ' + padL(c.vex, 7), color: c.vex > 0 ? 'cyan' : 'dim' },
+            { text: ' | ' + padL(c.leg, 7), color: c.leg > 0 ? 'yellow' : 'dim' },
+            { text: ' | ' + padL(c.spills, 6), color: c.spills > 0 ? 'orange' : 'dim' }
+          ]);
+        }
+      }
+
+      // Optional --top N table (+ --pressure and/or --mca)
+      if (cfg.top > 0 || cfg.pressure || cfg.mca) {
+        const limit = cfg.top > 0 ? cfg.top : 5;
+        pushBlank();
+        pushLine([
+          { text: `  Top ${Math.min(limit, ranked.length)} Functions `, color: 'blue', bold: true },
+          { text: `(click #rank or name for Option A --inspect${cfg.mca ? ', click IPC for --mca-detail' : ''}):`, color: 'dim' }
+        ]);
+
+        let hdr = '  #  Function                           |  Insns |  PkdFP | Unfus';
+        if (cfg.pressure) hdr += ' | VecPk(Lp) | Spills(F) | NV-XMM';
+        if (cfg.mca) hdr += ` |  IPC | RThru | Bottleneck (${cfg.mcpu})`;
+        pushLine([{ text: hdr, color: 'cyan', bold: true }]);
+        pushLine([{ text: '  ' + '-'.repeat(hdr.length - 2), color: 'dim' }]);
+
+        ranked.slice(0, limit).forEach((fn, idx) => {
+          const res = resolveFnName(fn, !!cfg.dbghelp);
+          const pfp = sumTensor(fn.tensor, { widths: (1 << 1) | (1 << 2) | (1 << 3), ops: 1 << 0, mem: ALL_MEM, encs: ALL_ENCS });
+          const unf = fn.unfused.winS + fn.unfused.win128 + fn.unfused.win256;
+          const inspectCmd = `cargo fma audit ${bin.name}${dbghelpFlagStr(cfg)} --inspect #${idx + 1}`;
+          const mcaCmd = `cargo fma audit ${bin.name}${dbghelpFlagStr(cfg)} --mca-detail #${idx + 1} --mcpu ${cfg.mcpu}`;
+
+          const spans = [
+            { text: `  #${idx + 1} `, color: 'yellow', bold: true, action: { type: 'run', value: inspectCmd } },
+            { text: padR(truncMid(res.name, 34), 34), color: res.inferred ? 'magenta' : 'fg', action: { type: 'run', value: inspectCmd } },
+            { text: ' | ', color: 'dim' },
+            { text: padL(fn.totalInsns, 6), color: 'dim' },
+            { text: ' | ', color: 'dim' },
+            { text: padL(pfp, 6), color: pfp > 0 ? 'green' : 'dim', bold: pfp > 0 },
+            { text: ' | ', color: 'dim' },
+            { text: padL(unf, 5), color: unf > 0 ? 'orange' : 'dim', bold: unf > 0 }
+          ];
+
+          if (cfg.pressure) {
+            const p = fn.pressure;
+            const vecStr = `${p.peakVec}/${p.maxVec}(${p.loopPeakVec})`;
+            const spStr = `${p.directSpills}(${p.foldedSpills})`;
+            const nvStr = `${p.nvXmm}/${p.nvXmmMax}`;
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: padL(vecStr, 9), color: p.loopPeakVec >= 13 ? 'red' : (p.loopPeakVec >= 10 ? 'yellow' : 'green') });
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: padL(spStr, 9), color: (p.directSpills + p.foldedSpills) >= 10 ? 'orange' : 'fg' });
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: padL(nvStr, 6), color: p.nvXmm >= 8 ? 'red' : 'dim' });
+          }
+
+          if (cfg.mca) {
+            const m = fn.mca;
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: padL(m.ipc.toFixed(2), 4), color: m.ipc >= 2.5 ? 'green' : (m.ipc >= 1.8 ? 'yellow' : 'red'), bold: true, action: { type: 'run', value: mcaCmd } });
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: padL(m.rthru.toFixed(1), 5), color: 'cyan', action: { type: 'run', value: mcaCmd } });
+            spans.push({ text: ' | ', color: 'dim' });
+            spans.push({ text: m.port, color: 'orange', action: { type: 'run', value: mcaCmd } });
+          }
+
+          pushLine(spans);
+        });
+
+        // Option A: --print-asm-cmds
+        if (cfg.printAsmCmds) {
+          pushBlank();
+          pushLine([{ text: '  Option A cargo-show-asm Commands (click to copy):', color: 'blue', bold: true }]);
+          for (const fn of ranked.slice(0, 3)) {
+            const res = resolveFnName(fn, !!cfg.dbghelp);
+            const cmd = res.origin === 'Native'
+              ? `cargo asm --file ${bin.name} --intel "${res.name}"`
+              : `cargo fma audit ${bin.name}${dbghelpFlagStr(cfg)} --inspect ${res.name.replace(/^~/, '')}`;
+            pushLine([
+              { text: '    $ ', color: 'dim' },
+              { text: cmd, color: 'yellow', action: { type: 'copy', value: cmd } }
+            ]);
+          }
+        }
+      }
+    }
+
+    /*************************************************************************
+     * 6. COMMAND DISPATCHER
+     *************************************************************************/
+    function executeCommand(rawCmd) {
+      const cmd = rawCmd.trim();
+      pushLine([
+        { text: '✦ ❯ ', color: 'prompt', bold: true },
+        { text: cmd, color: 'fg' }
+      ]);
+
+      if (!cmd) {
+        scrollToBottom();
+        renderTerminal();
+        return;
+      }
+
+      if (term.history[term.history.length - 1] !== cmd) {
+        term.history.push(cmd);
+      }
+      term.histIdx = term.history.length;
+
+      const tokens = tokenizeCmd(cmd);
+      const head = tokens[0].toLowerCase();
+
+      if (head === 'clear' || head === 'cls') {
+        term.lines = [];
+        term.scrollY = 0;
+        term.scrollX = 0;
+        renderTerminal();
+        return;
+      }
+
+      if (head === 'ls' || head === 'dir') {
+        pushLine([{ text: '  Available sample binaries in C:\\dev\\cargo-fma:', color: 'cyan', bold: true }]);
+        for (const b of Object.values(BINARIES)) {
+          const insns = b.functions.reduce((s, f) => s + f.totalInsns, 0);
+          const runCmd = `cargo fma audit ${b.name} --top 5 --pressure`;
+          pushLine([
+            { text: '    ' + padR(b.name, 22), color: 'green', bold: true, action: { type: 'run', value: runCmd } },
+            { text: `${padR(b.format, 52)} (${insns.toLocaleString()} insns)`, color: 'dim' }
+          ]);
+        }
+        pushLine([
+          { text: '    ' + padR('dbghelp.dll', 22), color: 'magenta', bold: true },
+          { text: 'Local DbgHelp proxy in CWD (auto-picked by bare --dbghelp)', color: 'dim' }
+        ]);
+        pushBlank();
+        scrollToBottom();
+        renderTerminal();
+        return;
+      }
+
+      if (head === 'help' || tokens.includes('--help') || tokens.includes('-h')) {
+        pushLine([{ text: 'cargo-fma audit (prototype) — iced-x86 4D Tensor & Performance Auditor', color: 'cyan', bold: true }]);
+        pushLine([{ text: '  USAGE: cargo fma audit <BIN> [FILTERS] [VIEWS]', color: 'fg' }]);
+        pushLine([{ text: '         cargo fma audit --diff <BASE> <NEW> [--dbghelp] [--top N]', color: 'fg' }]);
+        pushLine([{ text: '  WIDTHS   : --scalar --128 --256 --512 --mask --packed', color: 'blue' }]);
+        pushLine([{ text: '  OPCLASS  : --fp --int --logic --zero --shuffle --mov --cvt --arith --no-zero --no-mov', color: 'blue' }]);
+        pushLine([{ text: '  MEM/ENC  : --reg --mem --load --store --spill | --leg --vex --evex', color: 'blue' }]);
+        pushLine([{ text: '  VIEWS    : --matrix width,op | --top N | --pressure | --by-crate | --json', color: 'green' }]);
+        pushLine([{ text: '  MCA/ASM  : --mca --mcpu znver2 | --mca-detail #1 | --inspect #1 | --print-asm-cmds', color: 'orange' }]);
+        pushLine([{ text: '  STRIPPED : --dbghelp [PATH]  (resolves CWD -> bin dir -> PATH -> System32)', color: 'magenta' }]);
+        pushBlank();
+        scrollToBottom();
+        renderTerminal();
+        return;
+      }
+
+      // Support `cargo fma audit ...`, `cargo-fma audit ...`, or shorthand `audit ...`
+      let argStart = 0;
+      if (head === 'cargo' && tokens[1] === 'fma' && tokens[2] === 'audit') argStart = 3;
+      else if (head === 'cargo-fma' && tokens[1] === 'audit') argStart = 2;
+      else if (head === 'audit') argStart = 1;
+      else {
+        pushLine([{ text: `error: unknown command '${head}'. Type 'help' or 'ls', or click a Demo button above.`, color: 'red' }]);
+        pushBlank();
+        scrollToBottom();
+        renderTerminal();
+        return;
+      }
+
+      try {
+        const cfg = parseAuditArgs(tokens.slice(argStart));
+
+        if (cfg.diffBase && cfg.diffNew) {
+          const binA = BINARIES[cfg.diffBase];
+          const binB = BINARIES[cfg.diffNew];
+          if (!binA || !binB) {
+            pushLine([{ text: `error: binary not found for --diff (try 'horizon_base.exe horizon_nuclear.exe')`, color: 'red' }]);
+          } else {
+            renderDiff(binA, binB, cfg);
+          }
+        } else {
+          const targetName = cfg.binary || term.lastAuditState.binary || 'zen2top.exe';
+          const bin = BINARIES[targetName];
+          if (!bin) {
+            pushLine([{ text: `error: binary not found: '${targetName}'. Run 'ls' to see available sample binaries.`, color: 'red' }]);
+          } else if (cfg.inspect) {
+            renderInspect(bin, cfg);
+          } else if (cfg.mcaDetail) {
+            renderMcaDetail(bin, cfg);
+          } else {
+            renderAuditReport(bin, cfg);
+          }
+        }
+      } catch (err) {
+        pushLine([{ text: `internal error: ${err.message}`, color: 'red' }]);
+      }
+
+      pushBlank();
+      scrollToBottom();
+      renderTerminal();
+    }
+
+    /*************************************************************************
+     * 7. INTERACTIVE UI WIRING (CANVAS INPUT, TOUCH/WHEEL, BUILDER BAR)
+     *************************************************************************/
+    function focusTerminal() {
+      hiddenInput.value = term.input;
+      hiddenInput.focus({ preventScroll: true });
+      term.cursorVisible = true;
+      term.lastBlink = performance.now();
+      renderTerminal();
+    }
+
+    function getHitAt(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      return term.hitBoxes.find(b => x >= b.x - 2 && x <= b.x + b.w + 2 && y >= b.y && y <= b.y + b.h) || null;
+    }
+
+    function triggerHit(hit) {
+      if (!hit || !hit.action) return;
+      if (hit.action.type === 'run') {
+        executeCommand(hit.action.value);
+      } else if (hit.action.type === 'copy') {
+        copyTextToClipboard(hit.action.value, 'Command copied!');
+      }
+    }
+
+    // Mouse / Pointer interaction on Canvas
+    canvas.addEventListener('mousemove', (e) => {
+      if (term.isDragging) {
+        const dy = e.clientY - term.dragStartY;
+        const dx = e.clientX - term.dragStartX;
+        term.scrollY = term.dragScrollY - dy;
+        term.scrollX = term.dragScrollX - dx;
+        clampScroll();
+        renderTerminal();
+        return;
+      }
+      const hit = getHitAt(e.clientX, e.clientY);
+      if (hit !== term.hoveredHit) {
+        term.hoveredHit = hit;
+        canvas.style.cursor = hit ? 'pointer' : 'text';
+        renderTerminal();
+      }
+    });
+
+    canvas.addEventListener('mousedown', (e) => {
+      const hit = getHitAt(e.clientX, e.clientY);
+      if (hit) {
+        triggerHit(hit);
+        return;
+      }
+      term.isDragging = true;
+      term.dragStartY = e.clientY;
+      term.dragStartX = e.clientX;
+      term.dragScrollY = term.scrollY;
+      term.dragScrollX = term.scrollX;
+      focusTerminal();
+    });
+
+    window.addEventListener('mouseup', () => {
+      term.isDragging = false;
+    });
+
+    // Wheel scrolling (vertical + Shift horizontal)
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (e.shiftKey) {
+        term.scrollX += e.deltaY || e.deltaX;
+      } else {
+        term.scrollY += e.deltaY;
+        term.scrollX += e.deltaX;
+      }
+      clampScroll();
+      renderTerminal();
+    }, { passive: false });
+
+    // Touch drag scrolling & tap hitboxes
+    let touchMoved = false;
+    canvas.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) return;
+      touchMoved = false;
+      const t = e.touches[0];
+      term.isDragging = true;
+      term.dragStartY = t.clientY;
+      term.dragStartX = t.clientX;
+      term.dragScrollY = term.scrollY;
+      term.dragScrollX = term.scrollX;
+    }, { passive: true });
+
+    canvas.addEventListener('touchmove', (e) => {
+      if (!term.isDragging || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dy = t.clientY - term.dragStartY;
+      const dx = t.clientX - term.dragStartX;
+      if (Math.abs(dy) > 4 || Math.abs(dx) > 4) touchMoved = true;
+      term.scrollY = term.dragScrollY - dy;
+      term.scrollX = term.dragScrollX - dx;
+      clampScroll();
+      renderTerminal();
+    }, { passive: true });
+
+    canvas.addEventListener('touchend', (e) => {
+      term.isDragging = false;
+      if (!touchMoved && e.changedTouches.length === 1) {
+        const t = e.changedTouches[0];
+        const hit = getHitAt(t.clientX, t.clientY);
+        if (hit) triggerHit(hit);
+        else focusTerminal();
+      }
+    });
+
+    // Keyboard input handling (supports both hiddenInput for mobile and direct desktop typing)
+    hiddenInput.addEventListener('input', () => {
+      term.input = hiddenInput.value;
+      term.cursorPos = hiddenInput.selectionStart ?? term.input.length;
+      term.cursorVisible = true;
+      term.lastBlink = performance.now();
+      scrollToBottom();
+      renderTerminal();
+    });
+
+    function handleSpecialKey(e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const cmd = term.input;
+        term.input = '';
+        term.cursorPos = 0;
+        hiddenInput.value = '';
+        executeCommand(cmd);
+        return true;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const ghost = getAutocompleteSuggestion(term.input);
+        if (ghost) {
+          term.input += ghost;
+          term.cursorPos = term.input.length;
+          hiddenInput.value = term.input;
+          renderTerminal();
+        }
+        return true;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (term.history.length > 0 && term.histIdx > 0) {
+          term.histIdx--;
+          term.input = term.history[term.histIdx];
+          term.cursorPos = term.input.length;
+          hiddenInput.value = term.input;
+          renderTerminal();
+        }
+        return true;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (term.histIdx < term.history.length - 1) {
+          term.histIdx++;
+          term.input = term.history[term.histIdx];
+        } else {
+          term.histIdx = term.history.length;
+          term.input = '';
+        }
+        term.cursorPos = term.input.length;
+        hiddenInput.value = term.input;
+        renderTerminal();
+        return true;
+      }
+      if (e.key === 'l' && e.ctrlKey) {
+        e.preventDefault();
+        executeCommand('clear');
+        return true;
+      }
+      if (e.key === 'PageUp') {
+        e.preventDefault();
+        term.scrollY -= (container.clientHeight || 360) * 0.8;
+        clampScroll();
+        renderTerminal();
+        return true;
+      }
+      if (e.key === 'PageDown') {
+        e.preventDefault();
+        term.scrollY += (container.clientHeight || 360) * 0.8;
+        clampScroll();
+        renderTerminal();
+        return true;
+      }
+      return false;
+    }
+
+    hiddenInput.addEventListener('keydown', (e) => {
+      handleSpecialKey(e);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === 'SELECT' || tag === 'BUTTON') return;
+      if (document.activeElement !== hiddenInput) {
+        if (e.metaKey || e.ctrlKey || e.altKey) {
+          if (e.key === 'l' && e.ctrlKey) handleSpecialKey(e);
+          return;
+        }
+        if (e.key.length === 1 || ['Backspace', 'Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key)) {
+          focusTerminal();
+          if (handleSpecialKey(e)) return;
+          if (e.key === 'Backspace') {
+            e.preventDefault();
+            term.input = term.input.slice(0, -1);
+            term.cursorPos = term.input.length;
+            hiddenInput.value = term.input;
+            renderTerminal();
+          } else if (e.key.length === 1) {
+            e.preventDefault();
+            term.input += e.key;
+            term.cursorPos = term.input.length;
+            hiddenInput.value = term.input;
+            scrollToBottom();
+            renderTerminal();
+          }
+        }
+      }
+    });
+
+    // Composable Filter Builder State
+    const activePills = new Set();
+    const targetSelect = document.getElementById('targetSelect');
+
+    function buildCommandFromUI() {
+      const target = targetSelect.value;
+      const flags = [...activePills].join(' ');
+      if (target === 'DIFF') {
+        return `cargo fma audit --diff horizon_base.exe horizon_nuclear.exe${flags ? ' ' + flags : ''}`;
+      }
+      return `cargo fma audit ${target}${flags ? ' ' + flags : ''}`;
+    }
+
+    function syncInputPreview() {
+      term.input = buildCommandFromUI();
+      term.cursorPos = term.input.length;
+      hiddenInput.value = term.input;
+      scrollToBottom();
+      renderTerminal();
+    }
+
+    document.querySelectorAll('.flag-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const flag = btn.dataset.flag;
+        if (activePills.has(flag)) {
+          activePills.delete(flag);
+          btn.classList.remove('bg-cyan-500/20', 'border-cyan-400', 'text-cyan-200');
+          btn.classList.add('bg-slate-950', 'border-slate-700', 'text-slate-300');
+        } else {
+          activePills.add(flag);
+          btn.classList.remove('bg-slate-950', 'border-slate-700', 'text-slate-300');
+          btn.classList.add('bg-cyan-500/20', 'border-cyan-400', 'text-cyan-200');
+        }
+        syncInputPreview();
+      });
+    });
+
+    targetSelect.addEventListener('change', syncInputPreview);
+
+    document.getElementById('clearFlagsBtn').addEventListener('click', () => {
+      activePills.clear();
+      document.querySelectorAll('.flag-pill').forEach(btn => {
+        btn.classList.remove('bg-cyan-500/20', 'border-cyan-400', 'text-cyan-200');
+        btn.classList.add('bg-slate-950', 'border-slate-700', 'text-slate-300');
+      });
+      syncInputPreview();
+    });
+
+    document.getElementById('runBuiltBtn').addEventListener('click', () => {
+      const cmd = buildCommandFromUI();
+      term.input = '';
+      term.cursorPos = 0;
+      hiddenInput.value = '';
+      executeCommand(cmd);
+    });
+
+    document.querySelectorAll('.preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        term.input = '';
+        term.cursorPos = 0;
+        hiddenInput.value = '';
+        executeCommand(btn.dataset.cmd);
+      });
+    });
+
+    // Header / Chrome Controls
+    document.getElementById('themeSelect').addEventListener('change', (e) => {
+      term.themeKey = e.target.value;
+      document.getElementById('terminalFrame').style.backgroundColor = T().bg;
+      renderTerminal();
+    });
+
+    document.getElementById('zoomInBtn').addEventListener('click', () => {
+      term.fontSize = Math.min(18, term.fontSize + 1);
+      measureFont();
+      clampScroll();
+      renderTerminal();
+    });
+
+    document.getElementById('zoomOutBtn').addEventListener('click', () => {
+      term.fontSize = Math.max(9, term.fontSize - 1);
+      measureFont();
+      clampScroll();
+      renderTerminal();
+    });
+
+    document.getElementById('clearTermBtn').addEventListener('click', () => {
+      executeCommand('clear');
+    });
+
+    document.getElementById('focusKbBtn').addEventListener('click', () => {
+      focusTerminal();
+    });
+
+    document.getElementById('copyOutBtn').addEventListener('click', () => {
+      const plain = term.lines.map(l => l.spans.map(s => s.text).join('')).join('\n');
+      copyTextToClipboard(plain, 'Console log copied!');
+    });
+
+    document.getElementById('toggleBuilderBtn').addEventListener('click', () => {
+      const panel = document.getElementById('builderPanel');
+      const hidden = panel.classList.toggle('hidden');
+      document.getElementById('toggleBuilderBtn').textContent = hidden ? 'Filters ▸' : 'Filters ▾';
+      setTimeout(resizeCanvas, 30);
+    });
+
+    // Cursor blink animation loop
+    function blinkLoop(now) {
+      if (now - term.lastBlink >= 530) {
+        term.cursorVisible = !term.cursorVisible;
+        term.lastBlink = now;
+        renderTerminal();
+      }
+      requestAnimationFrame(blinkLoop);
+    }
+
+    // Boot sequence on window load
+    window.onload = function () {
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas);
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(resizeCanvas).observe(container);
+      }
+
+      pushLine([{ text: 'cargo-fma audit v0.2.0 — Interactive Canvas Console Prototype', color: 'cyan', bold: true }]);
+      pushLine([{ text: 'Engine: iced-x86 4D Tensor | PE .pdata + bare --dbghelp (CWD -> bin -> PATH) | llvm-mca | Option A cargo-asm', color: 'dim' }]);
+      pushLine([{ text: 'Click any Demo preset above, toggle filter pills, or type `help` / `ls` below.', color: 'dim' }]);
+      pushBlank();
+
+      // Run an initial representative audit so the console opens alive with real data
+      executeCommand('cargo fma audit zen2top.exe --top 5 --pressure');
+      statusIndicator.textContent = 'iced-x86 ready';
+      requestAnimationFrame(blinkLoop);
+    };
+  </script>
+</body>
+</html>

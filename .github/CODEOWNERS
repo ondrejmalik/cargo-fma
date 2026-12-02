@@ -1,0 +1,12 @@
+# Changes to goals, pipeline, toolchain, and governance require maintainer review.
+/GOALS.md                         @ondrejmalik
+/.github/                         @ondrejmalik
+/Jenkinsfile                      @ondrejmalik
+/rust-toolchain.toml              @ondrejmalik
+/scripts/                         @ondrejmalik
+/tests/data/ratchet-baseline.json @ondrejmalik
+/Cargo.toml                       @ondrejmalik
+/AGENTS.md                        @ondrejmalik
+/docs/ARCHITECTURE_RULES.md       @ondrejmalik
+/docs/GOVERNANCE.md               @ondrejmalik
+/CONTRIBUTING.md                  @ondrejmalik

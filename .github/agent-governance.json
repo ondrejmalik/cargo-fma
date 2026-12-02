@@ -1,0 +1,34 @@
+{
+  "roadmap_labels": ["roadmap", "stage:active"],
+  "stage_gate_label": "stage-gate",
+  "human_review_label": "needs-human",
+  "ready_label": "ready",
+  "planned_label": "planned",
+  "backlog_label": "backlog",
+  "backlog_tracker_labels": ["backlog", "tracker", "not claimable"],
+  "scope_approved_label": "scope:approved",
+  "verified_label": "agent-verified",
+  "review_label": "needs-review",
+  "changes_requested_label": "changes-requested",
+  "claim_labels": {
+    "implement": "in-progress",
+    "review": "review-in-progress",
+    "fix": "fix-in-progress"
+  },
+  "lease_minutes": {
+    "implement": 120,
+    "review": 45,
+    "fix": 120
+  },
+  "required_checks": ["verify", "pr-check"],
+  "protected_paths": [
+    ".github/",
+    "AGENTS.md",
+    "GOALS.md",
+    "scripts/gh_ci/",
+    "scripts/ci.py"
+  ],
+  "freeze_milestone_scope": true,
+  "requeue_behind_branch": true,
+  "auto_merge_enabled": true
+}

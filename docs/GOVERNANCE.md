@@ -1,0 +1,32 @@
+# Governance & Maintainer Guide
+
+This repo uses a lean, zero-cron, portable **Agent Governance Kit** configured solely by [`.github/agent-governance.json`](../.github/agent-governance.json). It requires no custom GitHub App and works identically on public and private repos on any GitHub plan.
+
+## 1. Milestone Lifecycle & Pre-Seeded Stages
+
+1. **Upfront Pre-Seeding:** All planned milestones (`v0.2-core-engine-filters`, `v0.3-pressure-symbols`, `v0.4-mca-inspect`, `v0.5-diff-ci-gates`) have their issues created upfront with `scope:approved`:
+   - Active milestone issues are labeled `ready` (workers claim these).
+   - Future milestone issues are labeled `planned` (invisible to workers; summarized in the Roadmap's *Upcoming Stages* section).
+2. **Active Sprint (Autonomous):**
+   - `claim-command.yml` serializes `/claim`, `/claim-review`, `/claim-fix`, `/unclaim`, and `/force-unclaim` with **renewable leases** (2h implement/fix, 45m review). Expired leases are **lazily taken over** by the next `/claim` — zero stuck claims, zero cron.
+   - `roadmap-sync.yml` refreshes the pinned `Roadmap` issue on every issue/PR/milestone event.
+   - `issue-lint.yml` quarantines any newly opened issue lacking `scope:approved` into un-milestoned `backlog` so active milestone scope stays frozen.
+   - `auto-merge.yml` merges `agent-verified` PRs one-by-one after verifying independent `Session` PASS and green CI (`verify`, `pr-check`) for the current head. A behind-main PR, invalidated approval, or missing/failed required CI with no pending workflow returns to `changes-requested` with a fix assignment; a worker synchronizes and pushes, replaces the PR body's commit-bound readiness evidence, and obtains new independent verification. The bot does not update branches itself because its token can suppress PR CI events. Every eligible merge-queue run sweeps the verified queue, including after a bot merge. Any `Non-blocking notes:` from the verifier comment are automatically collected as checkboxes in the single `Backlog: Deferred Polish & Verifier Notes` issue for post-MVP triage. Matching release commands remain valid after merge or closure.
+3. **Protected Paths:** Any PR touching paths in `protected_paths` (`.github/`, `AGENTS.md`, `GOALS.md`, `scripts/gh_ci/`, `scripts/ci.py`) is automatically labeled `needs-human` and paused for manual maintainer merge.
+4. **Stage Completion & Delta Transition:**
+   - When open `ready` issues and open PRs in the active milestone hit `0`, `roadmap-sync.yml` flips `Stage Gate` to `awaiting-human-review` (pausing workers) and opens `[Stage Review] <milestone>`.
+   - Smoke-check `main` locally (`python scripts/ci.py all`).
+   - If the completed stage altered paths/APIs affecting pre-seeded next-stage issues, run one short delta-reconcile prompt editing *only* the affected `planned` issues (skip if unchanged).
+   - Advance the stage with one command (closes the old Stage Review & milestone, promotes `planned` -> `ready`, and **repurposes the single pinned Roadmap issue in-place** so you never have to re-pin):
+     ```sh
+     python -m scripts.gh_ci.stage_advance --from v0.2-core-engine-filters --to v0.3-pressure-symbols
+     ```
+   - Update `GOALS.md` active milestone & `HANDOFF.md` snapshot, commit to `main`, and workers immediately resume on the next stage.
+
+## 2. Porting This Kit to a New Repository
+
+Copy these files into any new repository and edit only `.github/agent-governance.json` + `AGENTS.md`:
+- `.github/agent-governance.json`
+- `.github/pull_request_template.md`
+- `.github/workflows/{claim-command,roadmap-sync,auto-merge,issue-lint,pr-check,pr-labels}.yml`
+- `scripts/gh_ci/{config,claim_command,roadmap_sync,auto_merge,issue_lint,stage_advance,pr_check,pr_labels,diff_size}.py`

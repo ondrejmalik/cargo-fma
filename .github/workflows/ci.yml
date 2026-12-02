@@ -1,65 +1,153 @@
-name: CI
+name: checks
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUTF8: "1"
 
 jobs:
-  check:
+  verify-hygiene:
+    name: verify (hygiene, gate self-tests, layers, ratchet, bench)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check hygiene, gate unit tests, layers, ratchet, and B A A B self-test
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: |
+          python3 scripts/ci.py hygiene
+          python3 scripts/ci.py layers ${BASE:+--base "$BASE"}
+          python3 scripts/ci.py ratchet
+          python3 scripts/ci.py bench
+
+  verify-lint:
+    name: verify (format and clippy on ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain & llvm-tools
-        uses: dtolnay/rust-toolchain@stable
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy, llvm-tools
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --all-targets
-      - name: Install cargo-fma
-        run: cargo install --path . --locked
-      - name: End-to-end smoke test (fast + nuclear + audit)
+      - uses: Swatinem/rust-cache@v2
+      - name: Run zero-warning format and clippy checks
+        run: python scripts/ci.py lint
+
+  verify-test:
+    name: verify (unit and headless smoke on ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust test suite and headless CLI harness
         shell: bash
         run: |
-          TMPDIR="$(mktemp -d)"
-          cat > "$TMPDIR/Cargo.toml" <<'EOF'
-          [package]
-          name = "fma_smoke"
-          version = "0.1.0"
-          edition = "2024"
-          EOF
-          mkdir -p "$TMPDIR/src"
-          cat > "$TMPDIR/src/main.rs" <<'EOF'
-          use std::hint::black_box;
-          #[inline(never)]
-          fn dot(a: &[f32], b: &[f32]) -> f32 {
-              a.iter().zip(b).map(|(x, y)| x * y).sum()
+          python scripts/ci.py test
+          python scripts/ci.py headless
+
+  verify-head:
+    name: verify (exact PR head)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: Execute local evidence gates independently on exact head
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $actualHead = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actualHead -ne $env:EXPECTED_HEAD) { exit 1 }
+          $mergeBase = git merge-base $env:BASE_SHA $env:EXPECTED_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --quiet $mergeBase $env:BASE_SHA -- .github scripts tests/data/ratchet-baseline.json rust-toolchain.toml .cargo Cargo.toml AGENTS.md CONTRIBUTING.md
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Validation base has changed. Update the branch before generating evidence."
+            exit 1
           }
-          fn main() {
-              let a = black_box([1.25f32; 512]);
-              let b = black_box([2.5f32; 512]);
-              println!("{}", dot(&a, &b));
-          }
-          EOF
-          cd "$TMPDIR"
-          BIN="target/release/fma_smoke"
-          if [ "${RUNNER_OS}" = "Windows" ]; then BIN="${BIN}.exe"; fi
-          cargo fma fast --audit "$BIN"
-          "$BIN"
-          AUDIT_OUT="$(cargo fma nuclear --audit "$BIN")"
-          printf '%s\n' "$AUDIT_OUT"
-          "$BIN"
-          printf '%s\n' "$AUDIT_OUT" | grep -q 'Scalar FP (ss/sd).*\[fp_arith=.*, mov=.* | reg=.*, mem=.* |'
-          printf '%s\n' "$AUDIT_OUT" | grep -q '128-bit (xmm).*\[packed_fp=.*, int=.*, logic=.*, mov=.* | reg=.*, mem=.* |'
-          printf '%s\n' "$AUDIT_OUT" | grep -q '256-bit (ymm).*\[packed_fp=.*, int=.*, logic=.*, mov=.* | reg=.*, mem=.* |'
-          printf '%s\n' "$AUDIT_OUT" | grep -q 'SIMD operands      : reg_only=.*, mem_op='
-          printf '%s\n' "$AUDIT_OUT" | grep -q 'Adjacent unfused   :.*(reg-dep mul->add/sub)'
-          printf '%s\n' "$AUDIT_OUT" | grep -Eq 'FMA3 TOTAL         : [1-9][0-9]* '
+          python scripts/pr_ready.py --base $env:BASE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci.py bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  verify:
+    needs: [verify-hygiene, verify-lint, verify-test, verify-head]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every required verification job passed
+        env:
+          HYGIENE: ${{ needs.verify-hygiene.result }}
+          LINT: ${{ needs.verify-lint.result }}
+          TEST: ${{ needs.verify-test.result }}
+          HEAD_RESULT: ${{ needs.verify-head.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "hygiene: $HYGIENE, lint: $LINT, test: $TEST"
+          [ "$HYGIENE" = success ] && [ "$TEST" = success ] && [ "$LINT" = success ] || exit 1
+          if [ "$EVENT" = pull_request ]; then
+            [ "$HEAD_RESULT" = success ] || exit 1
+          else
+            [ "$HEAD_RESULT" = skipped ] || exit 1
+          fi

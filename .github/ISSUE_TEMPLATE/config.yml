@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Project Goals, Non-Goals & Anti-Goals
+    url: ../blob/main/GOALS.md
+    about: Read GOALS.md before filing an issue to verify goal alignment and avoid Anti-Goals.
+  - name: cargo-fma Engineering Constitution
+    url: https://github.com/ondrejmalik/cargo-fma/blob/main/docs/ARCHITECTURE_RULES.md
+    about: Read the architecture reference for iced-x86 4D tensor, symbols, register pressure, llvm-mca, cargo-show-asm, and diff specifications.

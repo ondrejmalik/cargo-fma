@@ -1,0 +1,108 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify without publishing"
+        default: true
+        type: boolean
+      tag:
+        description: "Existing release tag whose commit must be an ancestor of main"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  gate-and-build:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    environment: release-build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify the selected release tag is an ancestor of the dispatch commit
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid release tag."
+            exit 1
+          }
+          $checkedOutSha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkedOutSha -ne $env:GITHUB_SHA) {
+            Write-Error "Checkout does not match the main-branch dispatch commit."
+            exit 1
+          }
+          git fetch --no-tags origin "+refs/tags/$tag:refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tagSha = git rev-parse "refs/tags/$tag^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $tagSha -notmatch '^[0-9a-f]{40}$') {
+            Write-Error "Release tag does not resolve to a commit."
+            exit 1
+          }
+          git merge-base --is-ancestor $tagSha $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Release tag commit is not an ancestor of the dispatch commit."
+            exit 1
+          }
+          "RELEASE_TAG_SHA=$tagSha" >> $env:GITHUB_ENV
+      - name: Refuse release while any release-blocker issue is open
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          $blockers = [int](gh issue list -R "$env:REPO" --state open --label "release-blocker" --json number --jq 'length')
+          if ($blockers -gt 0) {
+            Write-Error "::error::Release held by $blockers open release-blocker issue(s)."
+            exit 1
+          }
+      - name: Run full verification, ratchet, and headless smoke test
+        shell: pwsh
+        run: python scripts/ci.py all
+      - name: Build release binary and generate SHA256SUMS
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin cargo-fma
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\cargo-fma.exe dist\cargo-fma-windows-x64.exe
+          "release-commit=$env:GITHUB_SHA" | Out-File -FilePath dist\BUILD_INFO.txt -Encoding utf8
+          python -c "import hashlib, pathlib; d = pathlib.Path('dist'); lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}' for p in sorted(d.iterdir()) if p.is_file() and p.name != 'SHA256SUMS']; (d / 'SHA256SUMS').write_text('\n'.join(lines) + '\n', encoding='utf-8')"
+      - name: Write release metadata for the trusted publisher
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_TARGET_SHA: ${{ github.sha }}
+        run: |
+          $metadata = @{
+            tag = $env:RELEASE_TAG
+            tag_sha = $env:RELEASE_TAG_SHA
+            dry_run = ($env:RELEASE_DRY_RUN -eq 'true')
+            event = $env:GITHUB_EVENT_NAME
+            repository = $env:RELEASE_REPOSITORY
+            target_sha = $env:RELEASE_TARGET_SHA
+          } | ConvertTo-Json -Compress
+          $metadata | Out-File -FilePath dist\release-metadata.json -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/

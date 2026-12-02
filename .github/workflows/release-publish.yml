@@ -1,0 +1,140 @@
+name: trusted release publisher
+
+# Loaded from default-branch main by workflow_run. Artifacts are data only;
+# this privileged workflow never checks out or executes tag/PR-controlled code.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.actor.login == github.repository_owner &&
+      github.event.workflow_run.triggering_actor.login == github.repository_owner &&
+      github.event.workflow_run.repository.full_name == github.repository &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/release.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+      - name: Verify the exact read-only build run and main ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, sys
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          run = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], text=True))
+          workflow = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/workflows/release.yml"], text=True))
+          repository = run.get("repository") if isinstance(run.get("repository"), dict) else {}
+          head_repository = run.get("head_repository") if isinstance(run.get("head_repository"), dict) else {}
+          actor = run.get("actor") if isinstance(run.get("actor"), dict) else {}
+          triggering_actor = run.get("triggering_actor") if isinstance(run.get("triggering_actor"), dict) else {}
+          if (run.get("id") != int(run_id) or run.get("path") != ".github/workflows/release.yml"
+                  or workflow.get("path") != ".github/workflows/release.yml"
+                  or type(run.get("workflow_id")) is not int or workflow.get("id") != run.get("workflow_id")
+                  or run.get("conclusion") != "success" or run.get("event") != "workflow_dispatch"
+                  or run.get("head_branch") != "main" or repository.get("full_name") != repo
+                  or head_repository.get("full_name") != repo
+                  or actor.get("login") != os.environ["REPOSITORY_OWNER"]
+                  or triggering_actor.get("login") != os.environ["REPOSITORY_OWNER"]):
+              raise SystemExit("source run is not the successful release build workflow in this repository")
+          with open("release-bundle/release-metadata.json", encoding="utf-8-sig") as stream:
+              metadata = json.load(stream)
+          from pathlib import Path
+          bundle = Path("release-bundle")
+          expected_files = {"cargo-fma-windows-x64.exe", "BUILD_INFO.txt", "SHA256SUMS", "release-metadata.json"}
+          actual_paths = list(bundle.iterdir())
+          actual_files = {path.name for path in actual_paths if path.is_file() and not path.is_symlink()}
+          if actual_files != expected_files or len(actual_paths) != len(expected_files):
+              raise SystemExit("release artifact contains missing or unexpected files")
+          tag = metadata.get("tag")
+          tag_sha = metadata.get("tag_sha")
+          target = metadata.get("target_sha")
+          if (metadata.get("repository") != repo or metadata.get("event") != "workflow_dispatch"
+                  or target != run.get("head_sha") or not isinstance(target, str)
+                  or not re.fullmatch(r"[0-9a-f]{40}", target)
+                  or not isinstance(tag_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tag_sha)
+                  or not isinstance(tag, str)
+                  or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", tag)
+                  or type(metadata.get("dry_run")) is not bool):
+              raise SystemExit("release artifact metadata is malformed or not bound to the exact source run")
+          if (actor.get("login") != os.environ["REPOSITORY_OWNER"]
+                  or triggering_actor.get("login") != os.environ["REPOSITORY_OWNER"]):
+              raise SystemExit("release publication requires a repository-owner initiated source run and rerun")
+          if f"release-commit={target}" not in (bundle / "BUILD_INFO.txt").read_text(encoding="utf-8-sig"):
+              raise SystemExit("release BUILD_INFO does not match the exact build head")
+          sums = {}
+          for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8-sig").splitlines():
+              match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+              if not match or match[2] in sums:
+                  raise SystemExit("release SHA256SUMS is malformed or contains duplicate entries")
+              sums[match[2]] = match[1]
+          for name in ("cargo-fma-windows-x64.exe", "BUILD_INFO.txt"):
+              if sums.get(name) != hashlib.sha256((bundle / name).read_bytes()).hexdigest():
+                  raise SystemExit(f"release checksum mismatch for {name}")
+          if set(sums) != {"cargo-fma-windows-x64.exe", "BUILD_INFO.txt"}:
+              raise SystemExit("release checksum manifest contains unexpected entries")
+          remote_tag = subprocess.run(
+              ["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"],
+              capture_output=True, text=True,
+          )
+          if remote_tag.returncode != 0 or not remote_tag.stdout.strip():
+              raise SystemExit("release tag ref does not exist in the source repository")
+          subprocess.run(["git", "fetch", "--no-tags", "origin", f"+refs/tags/{tag}:refs/tags/{tag}"], check=True)
+          resolved_tag_sha = subprocess.check_output(
+              ["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True,
+          ).strip()
+          if resolved_tag_sha != tag_sha:
+              raise SystemExit("release tag ref no longer matches the tag commit bound into the artifact")
+          subprocess.run(["git", "merge-base", "--is-ancestor", tag_sha, target], check=True)
+          subprocess.run([
+              "git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main",
+          ], check=True)
+          subprocess.run(["git", "merge-base", "--is-ancestor", tag_sha, "origin/main"], check=True)
+          subprocess.run(["git", "merge-base", "--is-ancestor", target, "origin/main"], check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(f"RELEASE_DRY_RUN={'true' if metadata['dry_run'] else 'false'}\n")
+              stream.write(f"RELEASE_TAG={tag}\nRELEASE_TARGET_SHA={target}\n")
+          if metadata["dry_run"]:
+              print("release publisher: dry run; no publication requested")
+              sys.exit(0)
+          Path("release-assets").mkdir()
+          for name in expected_files - {"release-metadata.json"}:
+              shutil.copy2(bundle / name, Path("release-assets") / name)
+          PY
+      - name: Publish verified release artifact
+        if: env.RELEASE_DRY_RUN == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$REPO" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" -R "$REPO" --target "$RELEASE_TARGET_SHA" release-assets/* --title "$RELEASE_TAG" --generate-notes
+          fi

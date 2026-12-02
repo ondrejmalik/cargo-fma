@@ -1,0 +1,42 @@
+name: Architecture Spec
+description: Review a proposed cross-layer design or public API and schema change
+labels: ["proposal", "needs-human-review"]
+body:
+  - type: input
+    id: goal_id
+    attributes:
+      label: Goal Alignment (from GOALS.md)
+      placeholder: "G-01 (goal:v0.2-core-engine-filters)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: goals_check
+    attributes:
+      label: Goals, Non-Goals & Anti-Goals Audit
+      description: Confirm which G-* goal this advances and explicitly verify zero NG-* / AG-* violations.
+      value: |
+        - **Advances:** G-
+        - **Non-Goals Respected:** NG-01..NG-05
+        - **Anti-Goals Checked:** AG-01..AG-09
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Architecture & Module Boundaries
+      description: Modules affected, API boundary types, failure modes, and performance impact.
+    validations:
+      required: true
+
+  - type: textarea
+    id: decomposition
+    attributes:
+      label: Child Issue Decomposition
+      description: Break implementation into coherent, independently verifiable responsibilities with explicit dependencies.
+      value: |
+        1. Child task 1 (layer, contract, verification):
+        2. Child task 2 (layer, contract, verification):
+    validations:
+      required: true

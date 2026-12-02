@@ -1,0 +1,20 @@
+name: Stage Completion Human Review
+description: Complete the whole-stage audit after machine eligibility; only the repository owner can approve it.
+title: "[Stage Review] "
+labels: ["human-review", "stage-gate", "not claimable"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is a human review gate, not an implementation task. It cannot authorize merges or activate a milestone. Review the exact baseline-to-final-main range and preserve all historical decisions.
+
+        ## Current audit findings and dispositions
+        Not yet recorded.
+
+        ## Current historical exception dispositions
+        Not yet reconciled.
+
+        ## Performance and release dispositions
+        Not yet recorded.
+
+        The Stage Gate workflow appends the exact current baseline/main metadata and a bounded five-item checklist when this issue is linked from the active Roadmap. After all checklist items and all three disposition sections are complete, set the exact audited main SHA/range and change Audit State to `awaiting-approval`. The repository owner must then comment `/approve-stage <final-main-sha>` on this issue. Approval does not activate the next milestone or edit GOALS.md.

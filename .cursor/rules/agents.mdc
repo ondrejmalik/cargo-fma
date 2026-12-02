@@ -1,0 +1,5 @@
+---
+description: Follow the shared cargo-fma agent protocol
+alwaysApply: true
+---
+Read and follow the repository root `AGENTS.md`. For “Work on this” or a request without a specific task, run its default worker loop on the active GitHub Roadmap. Split large work into testable slices and keep readable Rust.
