@@ -25,8 +25,14 @@
     ".github/",
     "AGENTS.md",
     "GOALS.md",
-    "scripts/gh_ci/",
-    "scripts/ci.py"
+    "Jenkinsfile",
+    "rust-toolchain.toml",
+    "scripts/",
+    "tests/data/ratchet-baseline.json",
+    "Cargo.toml",
+    "docs/ARCHITECTURE_RULES.md",
+    "docs/GOVERNANCE.md",
+    "CONTRIBUTING.md"
   ],
   "freeze_milestone_scope": true,
   "requeue_behind_branch": true,

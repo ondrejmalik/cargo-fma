@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import parse_qs
 
 if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -45,8 +46,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         ".github/",
         "AGENTS.md",
         "GOALS.md",
-        "scripts/gh_ci/",
-        "scripts/ci.py",
+        "Jenkinsfile",
+        "rust-toolchain.toml",
+        "scripts/",
+        "tests/data/ratchet-baseline.json",
+        "Cargo.toml",
+        "docs/ARCHITECTURE_RULES.md",
+        "docs/GOVERNANCE.md",
+        "CONTRIBUTING.md",
     ],
     "freeze_milestone_scope": True,
     "requeue_behind_branch": True,
@@ -117,7 +124,96 @@ def api(repo: str, path: str, *, method: str = "GET", fields: dict[str, Any] | N
     return json.loads(raw) if raw.strip() else None
 
 
+def issue_pages(repo: str, query_string: str) -> list[dict[str, Any]]:
+    """List repository issues through GraphQL; filter labels and milestones locally.
+
+    REST issue collections can omit live issues that are visible individually.
+    Never let a malformed or incomplete GraphQL response mean an empty queue.
+    """
+    filters = parse_qs(query_string, keep_blank_values=True, strict_parsing=True)
+    if set(filters) - {"state", "labels", "milestone"} or any(len(v) != 1 for v in filters.values()):
+        raise ValueError(f"Unsupported issue collection filters: {query_string}")
+    state = filters.get("state", ["open"])[0]
+    if state not in {"open", "closed", "all"}:
+        raise ValueError(f"Unsupported issue state: {state}")
+    labels = set(filters["labels"][0].split(",")) if "labels" in filters else set()
+    if "" in labels:
+        raise ValueError("Empty issue label filter")
+    milestone = int(filters["milestone"][0]) if "milestone" in filters else None
+    owner, name = repo.split("/")
+    states = "OPEN,CLOSED" if state == "all" else state.upper()
+    query = (
+        "query($owner:String!,$name:String!,$cursor:String){"
+        "repository(owner:$owner,name:$name){"
+        f"issues(first:100,after:$cursor,states:[{states}],orderBy:{{field:CREATED_AT,direction:ASC}}){{"
+        "totalCount pageInfo{hasNextPage endCursor} "
+        "nodes{number title body state milestone{number title state} "
+        "labels(first:100){totalCount pageInfo{hasNextPage} nodes{name}}}}}}"
+    )
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_numbers: set[int] = set()
+    expected_count: int | None = None
+    result: list[dict[str, Any]] = []
+    while True:
+        cmd = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        if cursor is not None:
+            cmd.extend(["-f", f"cursor={cursor}"])
+        response = json.loads(gh(*cmd))
+        if response.get("errors"):
+            raise RuntimeError("GraphQL issue listing returned errors")
+        try:
+            connection = response["data"]["repository"]["issues"]
+            count = connection["totalCount"]
+            page = connection["pageInfo"]
+            nodes = connection["nodes"]
+            if type(count) is not int or count < 0 or not isinstance(nodes, list):
+                raise ValueError("invalid issue connection")
+            if expected_count is None:
+                expected_count = count
+            if count != expected_count or type(page["hasNextPage"]) is not bool:
+                raise ValueError("issue connection changed during pagination")
+            for node in nodes:
+                number = node["number"]
+                if type(number) is not int or number <= 0 or number in seen_numbers:
+                    raise ValueError("invalid or duplicate issue number")
+                seen_numbers.add(number)
+                node_state = node["state"].lower()
+                if node_state not in {"open", "closed"} or (state != "all" and node_state != state):
+                    raise ValueError("unexpected issue state")
+                label_connection = node["labels"]
+                names = [entry["name"] for entry in label_connection["nodes"]]
+                if (label_connection["pageInfo"]["hasNextPage"] is not False
+                        or label_connection["totalCount"] != len(names)
+                        or any(not isinstance(n, str) or not n for n in names)
+                        or len(set(names)) != len(names)):
+                    raise ValueError("incomplete issue labels")
+                ms = node["milestone"]
+                if ms is not None:
+                    ms = {"number": ms["number"], "title": ms["title"], "state": ms["state"].lower()}
+                    if type(ms["number"]) is not int or ms["state"] not in {"open", "closed"}:
+                        raise ValueError("invalid milestone")
+                if not isinstance(node["title"], str) or not isinstance(node["body"], str):
+                    raise ValueError("invalid issue text")
+                if labels <= set(names) and (milestone is None or (ms and ms["number"] == milestone)):
+                    result.append({"number": number, "title": node["title"], "body": node["body"],
+                                   "state": node_state, "milestone": ms,
+                                   "labels": [{"name": n} for n in names]})
+            if not page["hasNextPage"]:
+                if len(seen_numbers) != expected_count:
+                    raise ValueError("incomplete issue connection")
+                return result
+            cursor = page["endCursor"]
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors or not nodes:
+                raise ValueError("invalid pagination cursor")
+            seen_cursors.add(cursor)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise RuntimeError(f"Incomplete GraphQL issue listing: {error}") from error
+
+
 def pages(repo: str, path: str) -> list[dict[str, Any]]:
+    if path.lstrip("/").startswith("issues?"):
+        return issue_pages(repo, path.lstrip("/").split("?", 1)[1])
     sep = "&" if "?" in path else "?"
     raw = gh("api", "--paginate", "--slurp", f"repos/{repo}/{path.lstrip('/')}{sep}per_page=100")
     data = json.loads(raw) if raw.strip() else []

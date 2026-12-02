@@ -25,9 +25,14 @@ def claim_status(repo: str, item: dict[str, Any], role: str, cfg: dict[str, Any]
     if label not in cfg_mod.label_names(item):
         return "unclaimed"
     comments = cfg_mod.pages(repo, f"issues/{item['number']}/comments")
-    marker = cfg_mod.latest_claim_marker(comments, role)
-    if not marker:
-        return "**EXPIRED (legacy) — reclaimable**"
+    try:
+        marker = cfg_mod.latest_claim_marker(
+            [c for c in comments if (c.get("body") or "").startswith("🤖 Agent: ClaimBot | ")], role
+        )
+    except (ValueError, TypeError):
+        marker = None
+    if not marker or marker["expires"].tzinfo is None:
+        return "**UNPROVEN lease — owner release required**"
     if cfg_mod.utc_now() >= marker["expires"]:
         return f"**EXPIRED (`{marker['token'][:8]}`) — reclaimable**"
     return f"`{marker['token'][:8]}` until `{cfg_mod.fmt_iso(marker['expires'])[11:16]}Z`"

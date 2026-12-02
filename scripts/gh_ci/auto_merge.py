@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
 import re
 import sys
@@ -27,6 +28,13 @@ NON_BLOCKING_RE = re.compile(
 )
 EMPTY_NOTE_RE = re.compile(r"^(?:none|n/?a|-|\*|\.\.\.)\.?$", re.IGNORECASE)
 NOTES_HEADING = "## Verifier Non-Blocking Notes"
+CLAIMBOT_ID = 41898282
+GITHUB_ACTIONS_APP_ID = 15368
+CLAIMBOT_PREFIX = "🤖 Agent: ClaimBot | "
+CLAIM_HEAD_RE = re.compile(r"(?m)^<!-- agent-claim-head:([0-9a-f]{40}) -->$")
+COMMAND_RECEIPT_RE = re.compile(r"(?m)^<!-- agent-command-receipt:([1-9][0-9]*) -->$")
+RELEASE_RE = re.compile(r"^Released `(review|fix)` claim for `([^\x60]+)`\.")
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 def extract_non_blocking_notes(comments: list[dict[str, Any]]) -> list[str]:
@@ -112,14 +120,154 @@ def append_backlog_notes(
     cfg_mod.api(repo, f"issues/{tracker_num}", method="PATCH", fields={"body": new_body})
 
 
-def collect_author_sessions(pr_body: str, comments: list[dict[str, Any]]) -> set[str]:
-    sessions: set[str] = set()
-    for m in IMPL_SESSION_RE.finditer(pr_body or ""):
-        sessions.add(m.group(1).lower())
-    for comment in comments:
-        for m in FIX_SESSION_RE.finditer(comment.get("body") or ""):
-            sessions.add(m.group(1).lower())
-    return sessions
+def trusted_reviewer_ids() -> set[int]:
+    """The base-branch allowlist controls who can publish a verification."""
+    path = cfg_mod.ROOT / ".github" / "trusted-reviewers.txt"
+    ids: set[int] = set()
+    if not path.is_file():
+        return ids
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower() == "paused":
+            return set()
+        key = line.split()[0]
+        if not key.isascii() or not key.isdecimal():
+            return set()
+        ids.add(int(key))
+    return ids
+
+
+def immutable_comment_time(comment: dict[str, Any]) -> datetime | None:
+    """Reject edited or undated evidence; it could postdate a released lease."""
+    created = comment.get("created_at")
+    if not created or created != comment.get("updated_at"):
+        return None
+    try:
+        timestamp = cfg_mod.parse_iso(created)
+        return timestamp if timestamp.utcoffset() is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def is_claimbot(comment: dict[str, Any]) -> bool:
+    user = comment.get("user") or {}
+    return user.get("login") == "github-actions[bot]" and user.get("id") == CLAIMBOT_ID
+
+
+def claim_evidence(
+    comments: list[dict[str, Any]],
+    reviewer_ids: set[int],
+) -> tuple[set[str], list[dict[str, Any]], int]:
+    """Replay ClaimBot receipts in comment order and accept evidence only in its lease.
+
+    A later release or expiration does not invalidate evidence posted during a
+    live lease. A new fix grant does invalidate earlier review evidence.
+    """
+    active: dict[str, Any] | None = None
+    fix_sessions: set[str] = set()
+    verdicts: list[dict[str, Any]] = []
+    latest_fix = -1
+    for index, comment in enumerate(comments):
+        body = comment.get("body") or ""
+        timestamp = immutable_comment_time(comment)
+        if is_claimbot(comment) and body.startswith(CLAIMBOT_PREFIX):
+            message = body[len(CLAIMBOT_PREFIX):]
+            if not COMMAND_RECEIPT_RE.search(body):
+                continue
+            release = RELEASE_RE.match(message)
+            if message.startswith("Owner force-unclaimed ("):
+                active = None
+                continue
+            if release:
+                if active and (active["role"], active["token"]) == release.groups():
+                    active = None
+                continue
+            if not message.startswith(("Claim granted for `", "Renewed `")):
+                continue
+            # A new claim supersedes prior evidence of an active reservation.
+            active = None
+            marker = cfg_mod.CLAIM_MARKER_RE.search(body)
+            head = CLAIM_HEAD_RE.search(body)
+            if not marker or not head or timestamp is None:
+                continue
+            role, token, actor, expires_raw = marker.groups()
+            if role not in {"review", "fix"}:
+                continue
+            grant = f"Claim granted for `{token}` ({role}) to @{actor} until `{expires_raw}`"
+            renewal = f"Renewed `{role}` lease for `{token}` until `{expires_raw}`."
+            if not message.startswith((grant, renewal)):
+                continue
+            try:
+                expires = cfg_mod.parse_iso(expires_raw)
+                if expires.utcoffset() is None or expires <= timestamp:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            active = {
+                "role": role, "token": token, "actor": actor.lower(),
+                "head": head.group(1).lower(), "start": timestamp, "expires": expires,
+            }
+            if role == "fix":
+                fix_sessions.add(token.lower())
+                latest_fix = index
+            continue
+
+        user = comment.get("user") or {}
+        if (
+            not active or timestamp is None
+            or not active["start"] <= timestamp < active["expires"]
+            or comment.get("author_association") not in TRUSTED_ASSOCIATIONS
+            or (user.get("login") or "").lower() != active["actor"]
+        ):
+            continue
+        if active["role"] == "fix":
+            fix = FIX_SESSION_RE.search(body)
+            if fix and fix.group(1) == active["token"] and VERIFY_HEAD_RE.search(body):
+                fix_sessions.add(fix.group(1).lower())
+                latest_fix = index
+        elif user.get("id") in reviewer_ids:
+            session = VERIFY_SESSION_RE.search(body)
+            verdict = VERIFY_VERDICT_RE.search(body)
+            head = VERIFY_HEAD_RE.search(body)
+            if (
+                session and verdict and head
+                and session.group(1) == active["token"]
+                and head.group(1).lower() == active["head"]
+            ):
+                verdicts.append({"comment": comment, "index": index})
+    return fix_sessions, verdicts, latest_fix
+
+
+def verification_evidence(
+    pr_body: str,
+    comments: list[dict[str, Any]],
+    current_head: str,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    author_sessions = {m.group(1).lower() for m in IMPL_SESSION_RE.finditer(pr_body or "")}
+    if not author_sessions:
+        return False, "PR body missing `Session: <uuid>` (author identity required).", None
+
+    fix_sessions, verdicts, latest_fix = claim_evidence(comments, trusted_reviewer_ids())
+    author_sessions |= fix_sessions
+    if not verdicts:
+        return False, "No trusted verification backed by an active ClaimBot review lease.", None
+    latest = verdicts[-1]
+    comment = latest["comment"]
+    body = comment["body"]
+    verdict = VERIFY_VERDICT_RE.search(body)
+    head = VERIFY_HEAD_RE.search(body)
+    session = VERIFY_SESSION_RE.search(body)
+    if latest["index"] <= latest_fix:
+        return False, "A later fix claim invalidates previous verification.", None
+    if verdict.group(1).upper() != "PASS":
+        return False, "latest verification verdict is CHANGES_REQUESTED.", None
+    if head.group(1).lower() != current_head.lower():
+        return False, f"Verification PASS head `{head.group(1)[:12]}` does not match PR head `{current_head[:12]}`.", None
+    if session.group(1).lower() in author_sessions:
+        return False, f"self-verification rejected (`Session` matches author/fix session `{session.group(1)}`).", None
+    return True, f"PASS by independent session `{session.group(1)[:8]}`", comment
 
 
 def check_independent_pass(
@@ -127,28 +275,8 @@ def check_independent_pass(
     comments: list[dict[str, Any]],
     current_head: str,
 ) -> tuple[bool, str]:
-    author_sessions = collect_author_sessions(pr_body, comments)
-    if not author_sessions:
-        return False, "PR body missing `Session: <uuid>` (author identity required)."
-
-    for comment in reversed(comments):
-        body = comment.get("body") or ""
-        verdict_m = VERIFY_VERDICT_RE.search(body)
-        if not verdict_m:
-            continue
-        if verdict_m.group(1).upper() != "PASS":
-            return False, "latest verification verdict is CHANGES_REQUESTED."
-        head_m = VERIFY_HEAD_RE.search(body)
-        sess_m = VERIFY_SESSION_RE.search(body)
-        if not head_m or not sess_m:
-            return False, "Verification PASS comment missing `Head:` or `Session:`."
-        if head_m.group(1).lower() != current_head.lower():
-            return False, f"Verification PASS head `{head_m.group(1)[:12]}` does not match PR head `{current_head[:12]}`."
-        if sess_m.group(1).lower() in author_sessions:
-            return False, f"self-verification rejected (`Session` matches author/fix session `{sess_m.group(1)}`)."
-        return True, f"PASS by independent session `{sess_m.group(1)[:8]}`"
-
-    return False, "no `Verification: PASS` comment found."
+    ok, reason, _ = verification_evidence(pr_body, comments, current_head)
+    return ok, reason
 
 
 def requeue_for_fix(repo: str, pr_num: int, cfg: dict[str, Any], reason: str) -> None:
@@ -178,6 +306,13 @@ def required_checks_green(repo: str, head_sha: str, required: list[str]) -> tupl
     runs = data.get("check_runs", []) if isinstance(data, dict) else []
     latest_by_name: dict[str, dict[str, Any]] = {}
     for run in runs:
+        app = run.get("app") or {}
+        if (
+            run.get("head_sha") != head_sha
+            or app.get("id") != GITHUB_ACTIONS_APP_ID
+            or app.get("slug") != "github-actions"
+        ):
+            continue
         name = run.get("name", "")
         prev = latest_by_name.get(name)
         if not prev or int(run.get("id", 0)) > int(prev.get("id", 0)):
@@ -213,6 +348,8 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
     pr = cfg_mod.api(repo, f"pulls/{pr_num}")
     if pr.get("state") != "open" or pr.get("draft"):
         return "skip:closed-or-draft"
+    if pr["base"]["ref"] != "main":
+        return "skip:non-main-base"
 
     labels = cfg_mod.label_names(pr)
     if cfg["verified_label"] not in labels:
@@ -224,8 +361,13 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
     base_ref = pr["base"]["ref"]
 
     # 1. Protected paths gate
-    files = [f["filename"] for f in cfg_mod.pages(repo, f"pulls/{pr_num}/files")]
-    protected = [f for f in files if cfg_mod.is_protected_path(f, cfg["protected_paths"])]
+    files = {
+        path
+        for file in cfg_mod.pages(repo, f"pulls/{pr_num}/files")
+        for path in (file["filename"], file.get("previous_filename"))
+        if path
+    }
+    protected = sorted(f for f in files if cfg_mod.is_protected_path(f, cfg["protected_paths"]))
     if protected:
         if not dry_run:
             cfg_mod.api(repo, f"issues/{pr_num}/labels", method="POST", fields={"labels": [cfg["human_review_label"]]})
@@ -245,7 +387,7 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
 
     # 2. Independent verification gate
     comments = cfg_mod.pages(repo, f"issues/{pr_num}/comments")
-    ok_verify, verify_msg = check_independent_pass(pr.get("body") or "", comments, head_sha)
+    ok_verify, verify_msg, verified_comment = verification_evidence(pr.get("body") or "", comments, head_sha)
     if not ok_verify:
         if not dry_run:
             requeue_for_fix(repo, pr_num, cfg, verify_msg)
@@ -304,7 +446,7 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
                     closed_issues.add(issue_num)
             except RuntimeError:
                 pass
-        append_backlog_notes(repo, pr_num, pr.get("body") or "", extract_non_blocking_notes(comments), cfg)
+        append_backlog_notes(repo, pr_num, pr.get("body") or "", extract_non_blocking_notes([verified_comment]), cfg)
         roadmap_sync.sync_roadmap(
             repo,
             cfg,

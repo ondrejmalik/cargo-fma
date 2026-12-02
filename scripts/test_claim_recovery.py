@@ -26,6 +26,7 @@ class FakeGitHub:
                 "state": "open",
                 "title": "Roadmap: v0.2",
                 "body": "**Stage Gate:** `active`",
+                "milestone": {"number": 1, "state": "open"},
                 "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
             },
             10: {
@@ -33,6 +34,7 @@ class FakeGitHub:
                 "state": "open",
                 "title": "Win32 topology",
                 "body": "Touch Scope: `crates/zen2top-platform/src/win32/topology.rs`",
+                "milestone": {"number": 1},
                 "labels": [{"name": "ready"}, {"name": "scope:approved"}],
             },
             11: {
@@ -40,24 +42,46 @@ class FakeGitHub:
                 "state": "open",
                 "title": "Overlapping Win32 topology",
                 "body": "Touch Scope: `crates/zen2top-platform/src/win32/`",
+                "milestone": {"number": 1},
                 "labels": [{"name": "ready"}, {"name": "scope:approved"}],
             },
             20: {
                 "number": 20,
                 "state": "open",
                 "title": "PR for #10",
-                "body": "Closes #10",
+                "body": "Closes #10\nSession: impl-1111",
                 "pull_request": {},
                 "draft": False,
+                "head": {"sha": "a" * 40},
+                "base": {"ref": "main"},
                 "labels": [{"name": "needs-review"}],
             },
         }
         self.comments: dict[int, list[dict]] = {1: [], 10: [], 11: [], 20: []}
         self.open_prs: list[dict] = []
         self.pr_files: dict[int, list[dict]] = {}
+        self.next_id = 100
+        self.permissions = {"owner": "admin", "other": "write"}
+
+    def comment(self, number, body, actor="owner", association="OWNER"):
+        self.next_id += 1
+        timestamp = cfg_mod.fmt_iso(self.now)
+        entry = {
+            "id": self.next_id,
+            "user": {"login": actor},
+            "author_association": association,
+            "body": body,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
+        }
+        self.comments.setdefault(number, []).append(entry)
+        return entry
 
     def api(self, repo: str, path: str, *, method: str = "GET", fields=None):
         if method == "GET":
+            if path.startswith("collaborators/"):
+                return {"permission": self.permissions.get(path.split("/")[1], "read")}
             if path.startswith("issues/"):
                 return self.items[int(path.split("/")[1])]
             if path.startswith("pulls/"):
@@ -66,10 +90,7 @@ class FakeGitHub:
             parts = path.split("/")
             num = int(parts[1])
             if parts[2] == "comments":
-                self.comments.setdefault(num, []).append(
-                    {"id": len(self.comments[num]) + 1, "user": {"login": "github-actions[bot]"}, "body": fields["body"]}
-                )
-                return self.comments[num][-1]
+                return self.comment(num, fields["body"], actor="github-actions[bot]", association="NONE")
             if parts[2] == "labels":
                 for lbl in fields["labels"]:
                     if all(existing["name"] != lbl for existing in self.items[num]["labels"]):
@@ -84,6 +105,8 @@ class FakeGitHub:
         raise AssertionError(f"Unexpected API call: {method} {path}")
 
     def pages(self, repo: str, path: str):
+        if path.startswith("issues/comments?"):
+            return [c for comments in self.comments.values() for c in comments]
         if path.startswith("issues?"):
             if "roadmap" in path:
                 return [self.items[1]]
@@ -92,6 +115,9 @@ class FakeGitHub:
                     it for it in self.items.values()
                     if "pull_request" not in it and any(l["name"] == "in-progress" for l in it["labels"])
                 ]
+            if "stage-gate" in path:
+                return [it for it in self.items.values() if it["state"] == "open" and
+                        "stage-gate" in cfg_mod.label_names(it)]
             return list(self.items.values())
         if path == "pulls?state=open":
             return self.open_prs
@@ -109,6 +135,82 @@ class ClaimLeaseTests(unittest.TestCase):
              patch.object(cfg_mod, "utc_now", side_effect=lambda: gh.now):
             rc = claim_command.handle_event(REPO, num, actor, assoc, body, sync_after=False)
             self.assertEqual(rc, 0)
+
+    def _sweep(self, gh: FakeGitHub, api=None) -> None:
+        with patch.object(cfg_mod, "api", side_effect=api or gh.api), \
+             patch.object(cfg_mod, "pages", side_effect=gh.pages), \
+             patch.object(cfg_mod, "utc_now", side_effect=lambda: gh.now), \
+             patch.object(claim_command.roadmap_sync, "sync_roadmap"):
+            self.assertEqual(claim_command.sweep_commands(REPO), 0)
+
+    def test_sweep_recovers_label_write_before_receipt_and_deduplicates(self) -> None:
+        gh = FakeGitHub()
+        first = gh.comment(10, "🤖 Agent: /claim sess-aaaa")
+        second = gh.comment(11, "🤖 Agent: /claim sess-bbbb")
+
+        def fail_final_reply(repo, path, *, method="GET", fields=None):
+            if method == "POST" and "agent-command-receipt" in fields.get("body", ""):
+                raise RuntimeError("interrupted after label write")
+            return gh.api(repo, path, method=method, fields=fields)
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self._sweep(gh, fail_final_reply)
+        self.assertIn("in-progress", cfg_mod.label_names(gh.items[10]))
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[11]))
+        self._sweep(gh)
+        self.assertIn(f"agent-command-receipt:{first['id']}", gh.comments[10][-1]["body"])
+        self.assertIn("Claim granted", gh.comments[10][-1]["body"])
+        self.assertIn(f"agent-command-receipt:{second['id']}", gh.comments[11][-1]["body"])
+        self.assertIn("Touch Scope overlaps", gh.comments[11][-1]["body"])
+        count = sum(map(len, gh.comments.values()))
+        self._sweep(gh)
+        self.assertEqual(sum(map(len, gh.comments.values())), count)
+
+    def test_deleted_pending_command_does_not_leave_provisional_label(self) -> None:
+        gh = FakeGitHub()
+        command = gh.comment(10, "🤖 Agent: /claim sess-aaaa")
+
+        def fail_final_reply(repo, path, *, method="GET", fields=None):
+            if method == "POST" and "agent-command-receipt" in fields.get("body", ""):
+                raise RuntimeError("interrupted")
+            return gh.api(repo, path, method=method, fields=fields)
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self._sweep(gh, fail_final_reply)
+        gh.comments[10].remove(command)
+        self._sweep(gh)
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[10]))
+        self.assertIn("Pending command cancelled", gh.comments[10][-1]["body"])
+        self.assertIn(f"agent-command-receipt:{command['id']}", gh.comments[10][-1]["body"])
+
+    def test_stage_scope_permission_and_review_eligibility_fail_closed(self) -> None:
+        for mutation in (
+            lambda gh: gh.items[1].update(body="missing gate"),
+            lambda gh: gh.items[10].update(milestone={"number": 2}),
+            lambda gh: gh.items[10].update(labels=[{"name": "ready"}]),
+            lambda gh: gh.items[10].update(body="missing scope"),
+            lambda gh: gh.items[10]["labels"].append({"name": "in-progress"}),
+        ):
+            gh = FakeGitHub()
+            mutation(gh)
+            self._run(gh, 10, "🤖 Agent: /claim sess-aaaa")
+            self.assertIn("Claim denied", gh.comments[10][-1]["body"])
+        gh = FakeGitHub()
+        command = gh.comment(10, "🤖 Agent: /claim sess-aaaa")
+        gh.permissions["owner"] = "read"
+        self._sweep(gh)
+        self.assertIn(f"agent-command-receipt:{command['id']}", gh.comments[10][-1]["body"])
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[10]))
+        gh.permissions["owner"] = "admin"
+        self._sweep(gh)
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[10]))
+        self._run(gh, 20, "🤖 Agent: /claim-review impl-1111")
+        self.assertIn("independent", gh.comments[20][-1]["body"])
+        self._run(gh, 20, "🤖 Agent: /claim-review rev-1111")
+        self.assertIn("agent-claim-head:" + "a" * 40, gh.comments[20][-1]["body"])
+        gh.items[20]["head"]["sha"] = "b" * 40
+        self._run(gh, 20, "🤖 Agent: /claim-review rev-1111")
+        self.assertIn("head changed", gh.comments[20][-1]["body"])
 
     def test_grant_reject_active_and_lazy_takeover_after_expiry(self) -> None:
         gh = FakeGitHub()
@@ -172,14 +274,16 @@ class ClaimLeaseTests(unittest.TestCase):
             "state": "open",
             "title": "Dependent issue",
             "body": "Touch Scope: `crates/zen2top-platform/src/other.rs`\nDepends On: #10",
+            "milestone": {"number": 1},
             "labels": [{"name": "ready"}, {"name": "scope:approved"}],
         }
         gh.comments[12] = []
         self._run(gh, 12, "🤖 Agent: /claim sess-dep1")
-        self.assertIn("blocked by open dependency #10", gh.comments[12][-1]["body"])
+        self.assertIn("dependency #10", gh.comments[12][-1]["body"])
         self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[12]))
 
         gh.items[10]["state"] = "closed"
+        gh.items[10]["state_reason"] = "completed"
         self._run(gh, 12, "🤖 Agent: /claim sess-dep1")
         self.assertIn("Claim granted for `sess-dep1`", gh.comments[12][-1]["body"])
 

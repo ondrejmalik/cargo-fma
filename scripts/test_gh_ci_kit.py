@@ -17,6 +17,7 @@ from scripts.gh_ci import auto_merge, config as cfg_mod, issue_lint, roadmap_syn
 REPO = "owner/repo"
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
+OWNER_ID = 113083306
 
 
 class AutoMergeTests(unittest.TestCase):
@@ -36,9 +37,27 @@ class AutoMergeTests(unittest.TestCase):
         pr.update(overrides)
         return pr
 
-    def _pass_comment(self, head: str = HEAD, session: str = "verif-2222"):
+    def _grant(self, role="review", head=HEAD, session="verif-2222",
+               actor="owner", minute=0):
+        created = f"2026-12-02T12:{minute:02d}:00Z"
+        expires = "2026-12-02T13:00:00Z"
         return {
-            "user": {"login": "owner"},
+            "user": {"login": "github-actions[bot]", "id": 41898282},
+            "created_at": created, "updated_at": created,
+            "body": (
+                f"🤖 Agent: ClaimBot | Claim granted for `{session}` ({role}) to @{actor} until `{expires}`.\n\n"
+                f"<!-- agent-claim:role={role} token={session} actor={actor} expires={expires} -->\n"
+                f"<!-- agent-claim-head:{head} -->\n"
+                "<!-- agent-command-receipt:100 -->"
+            ),
+        }
+
+    def _pass_comment(self, head: str = HEAD, session: str = "verif-2222", minute=1):
+        created = f"2026-12-02T12:{minute:02d}:00Z"
+        return {
+            "user": {"login": "owner", "id": OWNER_ID},
+            "author_association": "OWNER",
+            "created_at": created, "updated_at": created,
             "body": (
                 "🤖 Agent: Peer Verifier | Gemini via CLI: looks good.\n"
                 "Verification: PASS\n"
@@ -47,16 +66,25 @@ class AutoMergeTests(unittest.TestCase):
             ),
         }
 
+    def _review_comments(self, head=HEAD, session="verif-2222"):
+        return [self._grant(head=head, session=session), self._pass_comment(head, session)]
+
+    def _check(self, name, **overrides):
+        return {
+            "id": 1 if name == "verify" else 2, "name": name,
+            "status": "completed", "conclusion": "success", "head_sha": HEAD,
+            "app": {"id": 15368, "slug": "github-actions"}, **overrides,
+        }
+
     def test_self_verification_is_rejected(self) -> None:
         ok, msg = auto_merge.check_independent_pass(
-            "Session: same-uuid", [self._pass_comment(session="same-uuid")], HEAD
+            "Session: same-uuid", self._review_comments(session="same-uuid"), HEAD
         )
         self.assertFalse(ok)
         self.assertIn("self-verification rejected", msg)
 
     def test_sync_marker_cannot_carry_verification_to_new_head(self) -> None:
-        comments = [
-            self._pass_comment(head=HEAD, session="verif-2222"),
+        comments = self._review_comments() + [
             {
                 "user": {"login": "github-actions[bot]"},
                 "body": f"Updated.\n<!-- auto-merge-sync:verified_head={HEAD} updated_head={NEW_HEAD} -->",
@@ -65,8 +93,95 @@ class AutoMergeTests(unittest.TestCase):
         ok, _ = auto_merge.check_independent_pass("Session: impl-1111", comments, NEW_HEAD)
         self.assertFalse(ok)
         self.assertTrue(auto_merge.check_independent_pass(
-            "Session: impl-1111", comments + [self._pass_comment(head=NEW_HEAD)], NEW_HEAD
+            "Session: impl-1111", comments + [
+                self._grant(head=NEW_HEAD, minute=2), self._pass_comment(head=NEW_HEAD, minute=3)
+            ], NEW_HEAD
         )[0])
+
+    def test_verdict_requires_matching_trusted_review_grant(self):
+        grant, verdict = self._review_comments()
+        for comments in (
+            [verdict],
+            [dict(grant, user={"login": "github-actions[bot]", "id": 99}), verdict],
+            [self._grant(role="fix"), verdict],
+            [self._grant(actor="someone-else"), verdict],
+            [self._grant(session="wrong-uuid"), verdict],
+            [self._grant(head=NEW_HEAD), verdict],
+            [dict(grant, body=grant["body"].split("<!-- agent-command-receipt:")[0]), verdict],
+            [grant, dict(verdict, author_association="NONE")],
+            [grant, dict(verdict, user={"login": "owner", "id": 999})],
+            [grant, dict(verdict, updated_at="2026-12-02T12:02:00Z")],
+            [grant, dict(verdict, created_at="2026-12-02T13:00:00Z",
+                         updated_at="2026-12-02T13:00:00Z")],
+            [verdict, grant],
+        ):
+            with self.subTest(comments=comments):
+                self.assertFalse(auto_merge.check_independent_pass("Session: impl-1111", comments, HEAD)[0])
+
+    def test_release_and_takeover_invalidate_only_future_verdicts(self):
+        grant, verdict = self._review_comments()
+        release = {
+            "user": {"login": "github-actions[bot]", "id": 41898282},
+            "body": "🤖 Agent: ClaimBot | Released `review` claim for `verif-2222`.\n\n<!-- agent-command-receipt:101 -->",
+        }
+        self.assertTrue(auto_merge.check_independent_pass("Session: impl-1111", [grant, verdict, release], HEAD)[0])
+        self.assertFalse(auto_merge.check_independent_pass("Session: impl-1111", [grant, release, verdict], HEAD)[0])
+        self.assertFalse(auto_merge.check_independent_pass(
+            "Session: impl-1111", [grant, self._grant(session="new-review"), verdict], HEAD
+        )[0])
+
+    def test_untrusted_comments_cannot_invalidate_or_supply_verification(self):
+        comments = self._review_comments()
+        foreign = dict(self._pass_comment(), author_association="NONE")
+        foreign["body"] = foreign["body"].replace("PASS", "CHANGES_REQUESTED") + "\nFix session: verif-2222"
+        comments.append(foreign)
+        self.assertTrue(auto_merge.check_independent_pass("Session: impl-1111", comments, HEAD)[0])
+        ok, _, selected = auto_merge.verification_evidence("Session: impl-1111", comments, HEAD)
+        self.assertTrue(ok)
+        self.assertEqual(selected, comments[1])
+
+    def test_fix_grant_reserves_session_and_invalidates_earlier_pass(self):
+        comments = self._review_comments()
+        comments.append(self._grant(role="fix", session="fix-3333", minute=2))
+        fix = self._pass_comment(NEW_HEAD, "fix-3333", minute=3)
+        fix["body"] = f"Fix session: fix-3333\nHead: {NEW_HEAD}"
+        comments.append(fix)
+        self.assertFalse(auto_merge.check_independent_pass("Session: impl-1111", comments, HEAD)[0])
+        comments.extend([self._grant(head=NEW_HEAD, session="fix-3333", minute=4),
+                         self._pass_comment(NEW_HEAD, "fix-3333", minute=5)])
+        self.assertIn("self-verification rejected", auto_merge.check_independent_pass(
+            "Session: impl-1111", comments, NEW_HEAD
+        )[1])
+        comments.extend([self._grant(head=NEW_HEAD, session="fresh-review", minute=6),
+                         self._pass_comment(NEW_HEAD, "fresh-review", minute=7)])
+        self.assertTrue(auto_merge.check_independent_pass("Session: impl-1111", comments, NEW_HEAD)[0])
+
+    def test_codeowners_paths_all_protected_and_renames_pause(self):
+        cfg = cfg_mod.load_config()
+        for line in (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").splitlines():
+            if line and not line.startswith("#"):
+                path = line.split()[0].lstrip("/")
+                if path.endswith("/"):
+                    path += "example"
+                self.assertTrue(cfg_mod.is_protected_path(path, cfg["protected_paths"]), path)
+        with patch.object(cfg_mod, "api", return_value=self._base_pr()), \
+             patch.object(cfg_mod, "pages", return_value=[{"filename": "other.toml", "previous_filename": "Cargo.toml"}]):
+            self.assertEqual(auto_merge.process_pr(REPO, 42, cfg, dry_run=True), "paused:protected(Cargo.toml)")
+
+    def test_check_runs_require_trusted_producer_and_current_head(self):
+        for invalid in (
+            self._check("verify", app={"id": 999, "slug": "github-actions"}),
+            self._check("verify", app={"id": 15368, "slug": "other"}),
+            self._check("verify", head_sha=NEW_HEAD),
+        ):
+            with patch.object(cfg_mod, "api", return_value={"check_runs": [invalid, self._check("pr-check")]}):
+                self.assertFalse(auto_merge.required_checks_green(REPO, HEAD, ["verify", "pr-check"])[0])
+
+    def test_non_main_pr_never_enters_merge_gates(self):
+        with patch.object(cfg_mod, "api", return_value=self._base_pr(base={"ref": "release"})), \
+             patch.object(cfg_mod, "pages") as pages:
+            self.assertEqual(auto_merge.process_pr(REPO, 42, cfg_mod.load_config()), "skip:non-main-base")
+            pages.assert_not_called()
 
     def test_protected_path_pauses_with_needs_human(self) -> None:
         pr = self._base_pr()
@@ -106,7 +221,7 @@ class AutoMergeTests(unittest.TestCase):
             if path == "pulls/42/files":
                 return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
             if path == "issues/42/comments":
-                return [self._pass_comment()]
+                return self._review_comments()
             return []
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
@@ -137,7 +252,7 @@ class AutoMergeTests(unittest.TestCase):
         def fake_pages(repo, path):
             if path == "pulls/42/files":
                 return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
-            return [self._pass_comment()]
+            return self._review_comments()
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
              patch.object(cfg_mod, "pages", side_effect=fake_pages), \
@@ -156,8 +271,8 @@ class AutoMergeTests(unittest.TestCase):
         for check_runs, workflow_runs, expected in (
             ([], [], "requeued:ci"),
             ([], [{"id": 2, "name": "checks", "status": "in_progress"}], "wait:ci"),
-            ([{"id": 1, "name": "verify", "status": "queued"}], [], "wait:ci"),
-            ([{"id": 1, "name": "verify", "status": "completed", "conclusion": "failure"}],
+            ([self._check("verify", status="queued", conclusion=None)], [], "wait:ci"),
+            ([self._check("verify", conclusion="failure")],
              [{"id": 3, "name": "checks", "status": "completed"},
               {"id": 2, "name": "checks", "status": "in_progress"}], "requeued:ci"),
         ):
@@ -176,7 +291,7 @@ class AutoMergeTests(unittest.TestCase):
                 def fake_pages(repo, path):
                     if path == "pulls/42/files":
                         return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
-                    return [self._pass_comment()]
+                    return self._review_comments()
 
                 with patch.object(cfg_mod, "api", side_effect=fake_api), \
                      patch.object(cfg_mod, "pages", side_effect=fake_pages), \
@@ -201,8 +316,8 @@ class AutoMergeTests(unittest.TestCase):
                 return {}
             if path.startswith("commits/"):
                 return {"check_runs": [
-                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
-                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
+                    self._check("verify"),
+                    self._check("pr-check"),
                 ]}
             if path.startswith("compare/"):
                 return {"behind_by": 0}
@@ -212,7 +327,7 @@ class AutoMergeTests(unittest.TestCase):
             if path == "pulls/42/files":
                 return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
             if path == "issues/42/comments":
-                return [self._pass_comment()]
+                return self._review_comments()
             return []
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
@@ -238,8 +353,8 @@ class AutoMergeTests(unittest.TestCase):
                 return {"number": 10, "state": "closed"}
             if path.startswith("commits/"):
                 return {"check_runs": [
-                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
-                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
+                    self._check("verify"),
+                    self._check("pr-check"),
                 ]}
             if path.startswith("compare/"):
                 return {"behind_by": 0}
@@ -249,7 +364,7 @@ class AutoMergeTests(unittest.TestCase):
             if path == "pulls/42/files":
                 return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
             if path == "issues/42/comments":
-                return [self._pass_comment()]
+                return self._review_comments()
             return []
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
