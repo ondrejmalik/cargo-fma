@@ -1,3 +1,15 @@
+#[expect(
+    dead_code,
+    reason = "G-03 implements the analysis pipeline; G-04 wires it"
+)]
+mod analyze;
+#[expect(dead_code, reason = "G-02 implements the binary loader; G-04 wires it")]
+mod loader;
+#[expect(dead_code, reason = "G-02 through G-04 consume the shared audit model")]
+mod model;
+#[expect(dead_code, reason = "G-04 implements and wires report rendering")]
+mod render;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
