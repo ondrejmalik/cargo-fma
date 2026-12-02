@@ -16,7 +16,7 @@ Unlike Clang (`-ffp-contract=fast`), `rustc` preserves strict IEEE-754 floating-
 | `cargo fma fast` | Injects `-C target-cpu=<cpu> -C llvm-args=-fp-contract=fast` via `CARGO_ENCODED_RUSTFLAGS` | Backend `SelectionDAG` fusion of adjacent `fmul + fadd/fsub` across all crates (never silently dropped by `--target` or `.cargo/config.toml`). |
 | `cargo fma contract` | Forces Fat LTO + wraps the linker, rewrites merged pre-LTO bitcode to add IR `contract` on every `fadd`/`fsub`/`fmul`/`fdiv`, re-runs `opt -passes=lto<O3>` + `llc -O3`, and links natively | Middle-end + backend FMA contraction across inlined boundaries without reordering reductions. |
 | `cargo fma nuclear` | Same transparent Fat-LTO bitcode pipeline, injecting **`reassoc contract`** (or full `fast` with `--fast-math`) | Full FMA contraction **plus** reassociated/vectorized 128-bit (`xmm`) & 256-bit (`ymm`) FMA reduction loops (e.g., dot products, sums, noise/DSP). |
-| `cargo fma audit <bin>` | Streams `llvm-objdump` over any `.exe`/ELF/`.o` | Prints Legacy SSE, VEX 128-bit and 256-bit, all EVEX-encoded AVX-512 instructions, FMA3 scalar/128b/256b counts, **Packed:Scalar FMA ratio**, and remaining unfused `vmul+vadd` pairs. |
+| `cargo fma audit <bin>` | Streams `llvm-objdump` over any `.exe`/ELF/`.o` | Breaks down SIMD instructions by width (`Scalar`, `128b`, `256b`, `512b`, `opmask`), semantic class (`fp_arith`/`packed_fp`, `int`, `logic`, `mov`), orthogonal operand location (`reg_only` vs `mem_op`), encoding (`Legacy SSE`, `VEX`, `EVEX`), FMA3 counts & **Packed:Scalar FMA ratio**, and register-dependency-verified adjacent unfused `mul -> add/sub` pairs. |
 
 ## How `nuclear` & `contract` Work (Without Hardcoding Linker Flags)
 
@@ -77,6 +77,35 @@ cargo fma audit target/release/my_app.exe
 | `--keep-debug` | Skip `opt --strip-debug` before IR disassembly (slower & larger intermediates, preserves DWARF/CodeView debug info) |
 | `--keep-temps` | Keep intermediate `.ll` / `.bc` files for inspection |
 | `--audit <PATH>` | Run `cargo fma audit <PATH>` automatically once the build succeeds |
+
+## Understanding `cargo fma audit` Output
+
+Each SIMD width row reports three orthogonal axes separated by `|` (`Semantics | Operands | Encoding`), each summing to that width's total:
+
+```text
+=== cargo-fma audit: target/release/my_app (0.1s) ===
+  Total instructions : 2528
+  Scalar FP (ss/sd)  : 312 (12.342%) [fp_arith=200, mov=112 | reg=180, mem=132 | leg=0, vex=312, evex=0]
+  128-bit (xmm)      : 412 (16.297%) [packed_fp=0 (0.0000%), int=0, logic=52, mov=360 | reg=95, mem=317 | leg=0, vex=412, evex=0]
+  256-bit (ymm)      : 61 (2.413%) [packed_fp=0 (0.0000%), int=0, logic=10, mov=51 | reg=12, mem=49 | vex=61, evex=0]
+  512-bit (zmm)      : 0 (0.000%) [packed_fp=0 (0.0000%), int=0, logic=0, mov=0 | reg=0, mem=0 | evex=0]
+  Opmask (k0-k7)     : 0 (0.000%)
+  Encoding summary   : legacy_sse=0 (0.0000%), vex=785 (31.052%), evex=0 (0.0000%)
+  SIMD operands      : reg_only=287 (11.353%), mem_op=498 (19.699%)
+  FMA3 TOTAL         : 0 (0.0000%) [scalar=0, 128b=0, 256b=0, 512b=0]
+  Packed:Scalar FMA  : 0:0
+  Adjacent unfused   : scalar=92, 128b=0, 256b=0, 512b=0 (reg-dep mul->add/sub)
+  vzeroupper         : 2 | vhadd/vhsub: 0
+```
+
+- **Semantics (`fp_arith` / `packed_fp`, `int`, `logic`, `mov`):**
+  - `fp_arith` (scalar) / `packed_fp` (128b/256b/512b): floating-point arithmetic, FMA, compares, and conversions — explicitly separated so non-arithmetic vector ops never inflate packed FP counts.
+  - `int`: packed integer arithmetic, shifts, compares, and crypto (`vpadd*`, `vpmul*`, `vaes*`, etc.).
+  - `logic`: bitwise logic ops (`vandps`, `vxorps`, `vorps`, `vandnps`, `vpxor`, `vpand`, `vpor`, `vpternlog*`, `vptest`, etc.), keeping register-zeroing (`vxorps`) and bit-masking (`vandps`) out of both `packed_fp` and memory-move counts.
+  - `mov`: data movement, broadcasts, shuffles, permutes, blends, inserts/extracts, and gathers/scatters.
+- **Operands (`reg` vs `mem`, summarized in `SIMD operands`):** tracked orthogonally to semantics. Register-only ops (`vxorps xmm1, xmm1, xmm1`, `vmovaps xmm0, xmm1`) count as `reg_only`, while arithmetic or logic ops with a memory operand (`vaddps ymm0, ymm1, [rax]`, `vandps xmm0, xmm0, [rip + ...]`) count as both their semantic class *and* `mem_op`.
+- **Encoding (`leg`, `vex`, `evex`):** byte-level instruction encoding (Legacy SSE, VEX, EVEX/AVX-512), also summarized in `Encoding summary`.
+- **Adjacent unfused (`reg-dep mul->add/sub`):** counts adjacent floating-point `mul` → `add`/`sub` pairs only when width and precision match **and** the `add`/`sub` actually reads the `mul` destination register as an arithmetic source (ignoring independent ops, write-only VEX destination overwrites, and symbol boundaries).
 
 ## Real-World Example
 

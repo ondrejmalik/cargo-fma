@@ -54,5 +54,12 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then BIN="${BIN}.exe"; fi
           cargo fma fast --audit "$BIN"
           "$BIN"
-          cargo fma nuclear --audit "$BIN"
+          AUDIT_OUT="$(cargo fma nuclear --audit "$BIN")"
+          printf '%s\n' "$AUDIT_OUT"
           "$BIN"
+          printf '%s\n' "$AUDIT_OUT" | grep -q 'Scalar FP (ss/sd).*\[fp_arith=.*, mov=.* | reg=.*, mem=.* |'
+          printf '%s\n' "$AUDIT_OUT" | grep -q '128-bit (xmm).*\[packed_fp=.*, int=.*, logic=.*, mov=.* | reg=.*, mem=.* |'
+          printf '%s\n' "$AUDIT_OUT" | grep -q '256-bit (ymm).*\[packed_fp=.*, int=.*, logic=.*, mov=.* | reg=.*, mem=.* |'
+          printf '%s\n' "$AUDIT_OUT" | grep -q 'SIMD operands      : reg_only=.*, mem_op='
+          printf '%s\n' "$AUDIT_OUT" | grep -q 'Adjacent unfused   :.*(reg-dep mul->add/sub)'
+          printf '%s\n' "$AUDIT_OUT" | grep -Eq 'FMA3 TOTAL         : [1-9][0-9]* '
