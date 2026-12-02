@@ -99,10 +99,29 @@ def verify_smoke_project(binary: Path) -> None:
             )
         if not bin_abs.is_file():
             raise SystemExit(f"headless_e2e: expected built binary at {bin_abs}")
+        if "via iced-x86 | " not in r_fast.stdout:
+            raise SystemExit(f"headless_e2e: fast audit missing iced-x86 header:\n{r_fast.stdout}")
 
         run_fast = subprocess.run([str(bin_abs)], cwd=proj, capture_output=True, text=True, timeout=30)
         if run_fast.returncode != 0 or run_fast.stdout.strip() != "1600":
             raise SystemExit(f"headless_e2e: fast smoke binary output unexpected: {run_fast.stdout!r}")
+
+        # Contract shares the Fat-LTO linker wrapper; verify its audit handoff too.
+        # Cargo does not fingerprint wrapper environment flags, so contract and
+        # nuclear must not share build artifacts or one can reuse the other's IR.
+        contract_env = env.copy()
+        contract_env["CARGO_TARGET_DIR"] = str(proj / "contract-target")
+        contract_bin = Path("contract-target/release") / bin_rel.name
+        r_contract = subprocess.run(
+            [str(binary), "contract", "--audit", str(contract_bin)],
+            cwd=proj, env=contract_env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=180,
+        )
+        if r_contract.returncode != 0 or "via iced-x86 | " not in r_contract.stdout:
+            raise SystemExit(f"headless_e2e: contract audit failed:\n{r_contract.stdout}\n{r_contract.stderr}")
+        run_contract = subprocess.run([str(proj / contract_bin)], cwd=proj, capture_output=True, text=True, timeout=30)
+        if run_contract.returncode != 0 or run_contract.stdout.strip() != "1600":
+            raise SystemExit(f"headless_e2e: contract smoke binary output unexpected: {run_contract.stdout!r}")
 
         # 2. `cargo-fma nuclear --audit <bin>`
         r_nuc = subprocess.run(
@@ -128,7 +147,10 @@ def verify_smoke_project(binary: Path) -> None:
         audit_out = r_nuc.stdout
         if not re.search(r"FMA3 TOTAL\s*:\s*[1-9][0-9]*\s", audit_out):
             raise SystemExit(f"headless_e2e: nuclear audit reported 0 FMA3 instructions:\n{audit_out}")
-        for required_label in ("Scalar FP (ss/sd)", "128-bit (xmm)", "256-bit (ymm)"):
+        for required_label in (
+            "via iced-x86 | ", "Scalar FP (ss/sd)", "128-bit (xmm)", "256-bit (ymm)",
+            "True FP Compute", "ISA Generations", "Unfused (win=8)", "Spills & Hazards",
+        ):
             if required_label not in audit_out:
                 raise SystemExit(f"headless_e2e: nuclear audit missing `{required_label}`:\n{audit_out}")
 
@@ -145,6 +167,57 @@ def verify_smoke_project(binary: Path) -> None:
         )
         if r_aud.returncode != 0 or not re.search(r"FMA3 TOTAL\s*:\s*[1-9][0-9]*\s", r_aud.stdout):
             raise SystemExit(f"headless_e2e: standalone audit failed:\n{r_aud.stdout}\n{r_aud.stderr}")
+
+        r_filter = subprocess.run(
+            [str(binary), "audit", str(bin_abs), "--fp", "--arith", "--no-zero",
+             "--matrix", "width,op", "--fma-window", "4"],
+            cwd=proj, env=env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60,
+        )
+        if r_filter.returncode != 0:
+            raise SystemExit(f"headless_e2e: filtered audit failed:\n{r_filter.stdout}\n{r_filter.stderr}")
+        for label in ("via iced-x86 | ", "Active filter", "% of filt", "% of all",
+                      "2D Cross-Tab Matrix (width,op)", "Unfused (win=4)"):
+            if label not in r_filter.stdout:
+                raise SystemExit(f"headless_e2e: filtered audit missing {label}:\n{r_filter.stdout}")
+        matched = re.search(r"-> matched (\d+)", r_filter.stdout)
+        matrix = r_filter.stdout.split("2D Cross-Tab Matrix", 1)[1]
+        rows = [line.split("|") for line in matrix.splitlines() if "|" in line and "TOTAL" not in line]
+        if not matched or int(matched[1]) <= 0 or not rows:
+            raise SystemExit(f"headless_e2e: empty filtered arithmetic matrix:\n{r_filter.stdout}")
+        if any(sum(map(int, row[1].split())) != int(row[2]) for row in rows) or sum(int(row[2]) for row in rows) != int(matched[1]):
+            raise SystemExit(f"headless_e2e: inconsistent filtered matrix totals:\n{r_filter.stdout}")
+
+
+def verify_jit_audit(binary: Path) -> None:
+    # Machine bytes represent a four-lane FP32 FMA and a scalar add. No JIT
+    # runtime or external disassembler is needed to audit the saved listing.
+    with tempfile.TemporaryDirectory(prefix="cargo-fma-jit-") as tmp:
+        listing = Path(tmp) / "jit.asm"
+        listing.write_text(
+            "; Assembly listing for method Game.Transform:Update() (FullOpts)\n"
+            "; Emitting BLENDED_CODE for generic X64 + VEX on Windows\n"
+            "G_M000_IG02: ;; offset=0x0000\n"
+            "       C4E279A8C1 vfmadd213ps xmm0, xmm0, xmm1\n"
+            "       C5FA58C1 vaddss xmm0, xmm0, xmm1\n"
+            "       C3 ret\n"
+            "; Total bytes of code 10\n"
+            "; Assembly listing for method Other.Type:Update() (FullOpts)\n"
+            "       C3 ret\n"
+            "; Total bytes of code 1\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["PATH"] = ""
+        result = subprocess.run(
+            [str(binary.resolve()), "audit", str(listing), "--sym", "Update",
+             "--crate", "Game", "--fp", "--matrix", "width,enc"],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        for label in ("via iced-x86 | RyuJIT", "Selected functions : 1", "matched 2",
+                      "Packed:Scalar = 1:1 (1.00:1) | lane-weighted ops=5", "2D Cross-Tab Matrix (width,enc)"):
+            if result.returncode != 0 or label not in result.stdout:
+                raise SystemExit(f"headless_e2e: JIT audit missing {label}:\n{result.stdout}\n{result.stderr}")
 
 
 def main() -> int:
@@ -171,7 +244,8 @@ def main() -> int:
     else:
         raise SystemExit("headless_e2e: rustc/cargo required on PATH")
 
-    print("headless_e2e: PASS (--version, --help, error handling, fast + nuclear + standalone audit with FMA3 > 0).")
+    verify_jit_audit(binary)
+    print("headless_e2e: PASS (fast + contract + nuclear, FMA3 > 0, filters/matrix, standalone native and RyuJIT audit).")
     return 0
 
 
