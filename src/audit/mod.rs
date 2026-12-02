@@ -1,6 +1,6 @@
-#[expect(
-    dead_code,
-    reason = "G-03 implements the analysis pipeline; G-04 wires it"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "G-04 wires the analysis pipeline")
 )]
 mod analyze;
 #[expect(dead_code, reason = "G-02 implements the binary loader; G-04 wires it")]
