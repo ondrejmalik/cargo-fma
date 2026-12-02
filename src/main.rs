@@ -3,7 +3,7 @@ mod ir;
 mod linker;
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 fn print_help() {
@@ -29,6 +29,17 @@ OPTIONS (for fast / contract / nuclear):
     --audit <PATH>       Automatically run `cargo fma audit <PATH>` after a successful build
     -V, --version        Show version
     -h, --help           Show this help
+
+AUDIT OPTIONS:
+    --scalar --128 --256 --512 --mask --packed
+    --fp --int --logic --zero --shuffle --mov --cvt --arith --compute --no-zero --no-mov
+    --reg --mem --load --store --spill
+    --leg --vex --evex --isa <v1|v2|v3|v4|ext> (repeatable)
+    --matrix <width|op|mem|enc>,<width|op|mem|enc>
+    --fma-window <N>     Maximum mul-to-add/sub instruction distance (default: 8)
+    --sym <REGEX>        Select functions by symbol
+    --crate <PREFIX>     Select functions by namespace prefix
+    Filters OR within an axis and AND across axes.
 
 EXAMPLES:
     cargo fma fast -- --bin my_app
@@ -249,7 +260,7 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
     }
 
     if let Some(bin) = audit_path {
-        audit::run_audit(&sysroot, &host, &bin)?;
+        audit::run_default(&bin)?;
     }
 
     Ok(())
@@ -284,12 +295,14 @@ fn main() -> ExitCode {
         "contract" => run_build(BuildMode::Contract, rest),
         "nuclear" => run_build(BuildMode::Nuclear, rest),
         "audit" => {
-            if rest.is_empty() {
-                Err("usage: cargo fma audit <binary_or_object_path>".into())
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+            {
+                print_help();
+                Ok(())
             } else {
-                rustc_sysroot_and_host().and_then(|(sysroot, host)| {
-                    audit::run_audit(&sysroot, &host, Path::new(&rest[0]))
-                })
+                audit::run_cli(rest)
             }
         }
         other => Err(format!(
