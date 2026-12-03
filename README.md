@@ -3,7 +3,7 @@
 [![CI](https://github.com/ondrejmalik/cargo-fma/actions/workflows/ci.yml/badge.svg)](https://github.com/ondrejmalik/cargo-fma/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-A zero-dependency Cargo subcommand (in the spirit of [`cargo-pgo`](https://github.com/Kobzol/cargo-pgo)) that enables **global FMA3 contraction and LLVM IR-level fast-math (`contract` / `reassoc contract`)** across an entire Rust crate graph — including dependencies — **without modifying source code**, plus a built-in ISA/FMA3 binary auditor.
+A lightweight Cargo subcommand (in the spirit of [`cargo-pgo`](https://github.com/Kobzol/cargo-pgo)) that enables **global FMA3 contraction and LLVM IR-level fast-math (`contract` / `reassoc contract`)** across an entire Rust crate graph — including dependencies — **without modifying source code**, plus a built-in ISA/FMA3 binary auditor.
 
 ## Why?
 
@@ -16,7 +16,7 @@ Unlike Clang (`-ffp-contract=fast`), `rustc` preserves strict IEEE-754 floating-
 | `cargo fma fast` | Injects `-C target-cpu=<cpu> -C llvm-args=-fp-contract=fast` via `CARGO_ENCODED_RUSTFLAGS` | Backend `SelectionDAG` fusion of adjacent `fmul + fadd/fsub` across all crates (never silently dropped by `--target` or `.cargo/config.toml`). |
 | `cargo fma contract` | Forces Fat LTO + wraps the linker, rewrites merged pre-LTO bitcode to add IR `contract` on every `fadd`/`fsub`/`fmul`/`fdiv`, re-runs `opt -passes=lto<O3>` + `llc -O3`, and links natively | Middle-end + backend FMA contraction across inlined boundaries without reordering reductions. |
 | `cargo fma nuclear` | Same transparent Fat-LTO bitcode pipeline, injecting **`reassoc contract`** (or full `fast` with `--fast-math`) | Full FMA contraction **plus** reassociated/vectorized 128-bit (`xmm`) & 256-bit (`ymm`) FMA reduction loops (e.g., dot products, sums, noise/DSP). |
-| `cargo fma audit <bin>` | Streams `llvm-objdump` over any `.exe`/ELF/`.o` | Breaks down SIMD instructions by width (`Scalar`, `128b`, `256b`, `512b`, `opmask`), semantic class (`fp_arith`/`packed_fp`, `int`, `logic`, `mov`), orthogonal operand location (`reg_only` vs `mem_op`), encoding (`Legacy SSE`, `VEX`, `EVEX`), FMA3 counts & **Packed:Scalar FMA ratio**, and register-dependency-verified adjacent unfused `mul -> add/sub` pairs. |
+| `cargo fma audit <bin>` | Pure-Rust static analysis using `iced-x86`, `object` and symbol/debug readers | Exact instruction decoding, composable SIMD/ISA filters, FMA and unfused-pair counts, per-function pressure, cross-binary matching and CI gates. No target execution or external disassembler required. |
 
 ## How `nuclear` & `contract` Work (Without Hardcoding Linker Flags)
 
@@ -31,10 +31,12 @@ Zero C++ LLVM plugin ABI issues, zero version mismatches with `rustc`'s LLVM, an
 ## Requirements
 
 - Rust toolchain (`rustc` / `cargo`)
-- For `contract`, `nuclear`, and `audit`, install rustup's matching `llvm-tools` component once:
+- For `contract` and `nuclear`, install rustup's matching `llvm-tools` component once:
   ```bash
   rustup component add llvm-tools
   ```
+
+- Plain `audit` requires no LLVM executables or PDB. Optional `--mca` needs `llvm-mca` (Rust sysroot, PATH, or `--llvm-mca <PATH>`); optional assembly interoperability uses `cargo-show-asm` with file disassembly support.
 
 ## Installation
 
@@ -77,35 +79,75 @@ cargo fma audit target/release/my_app.exe
 | `--keep-debug` | Skip `opt --strip-debug` before IR disassembly (slower & larger intermediates, preserves DWARF/CodeView debug info) |
 | `--keep-temps` | Keep intermediate `.ll` / `.bc` files for inspection |
 | `--audit <PATH>` | Run `cargo fma audit <PATH>` automatically once the build succeeds |
+| `--audit-top <N>` | Pass `--top N` to the post-build auditor (positive integer; requires `--audit`) |
+| `--audit-mca` | Pass `--mca` to the post-build auditor (requires `--audit`; defaults to top 5 if no count is supplied) |
 
-## Understanding `cargo fma audit` Output
+## Static binary audit
 
-Each SIMD width row reports three orthogonal axes separated by `|` (`Semantics | Operands | Encoding`), each summing to that width's total:
+Audit x86-64 PE/ELF executables, COFF objects (including the wrapper's `.fma.o`), and saved .NET RyuJIT assembly listings containing machine bytes. The pure-Rust decoder works without symbols; stripped functions have synthetic addresses/names. It never runs the target. It counts instructions in the binary, not dynamic executions or measured CPU cycles.
 
-```text
-=== cargo-fma audit: target/release/my_app (0.1s) ===
-  Total instructions : 2528
-  Scalar FP (ss/sd)  : 312 (12.342%) [fp_arith=200, mov=112 | reg=180, mem=132 | leg=0, vex=312, evex=0]
-  128-bit (xmm)      : 412 (16.297%) [packed_fp=0 (0.0000%), int=0, logic=52, mov=360 | reg=95, mem=317 | leg=0, vex=412, evex=0]
-  256-bit (ymm)      : 61 (2.413%) [packed_fp=0 (0.0000%), int=0, logic=10, mov=51 | reg=12, mem=49 | vex=61, evex=0]
-  512-bit (zmm)      : 0 (0.000%) [packed_fp=0 (0.0000%), int=0, logic=0, mov=0 | reg=0, mem=0 | evex=0]
-  Opmask (k0-k7)     : 0 (0.000%)
-  Encoding summary   : legacy_sse=0 (0.0000%), vex=785 (31.052%), evex=0 (0.0000%)
-  SIMD operands      : reg_only=287 (11.353%), mem_op=498 (19.699%)
-  FMA3 TOTAL         : 0 (0.0000%) [scalar=0, 128b=0, 256b=0, 512b=0]
-  Packed:Scalar FMA  : 0:0
-  Adjacent unfused   : scalar=92, 128b=0, 256b=0, 512b=0 (reg-dep mul->add/sub)
-  vzeroupper         : 2 | vhadd/vhsub: 0
+```bash
+cargo fma audit target/release/my_app.exe
+cargo fma audit jit.asm --128 --fp --matrix width,op
+cargo fma nuclear --audit target/release/my_app.exe --audit-top 5 --audit-mca -- --bin my_app
 ```
 
-- **Semantics (`fp_arith` / `packed_fp`, `int`, `logic`, `mov`):**
-  - `fp_arith` (scalar) / `packed_fp` (128b/256b/512b): floating-point arithmetic, FMA, compares, and conversions — explicitly separated so non-arithmetic vector ops never inflate packed FP counts.
-  - `int`: packed integer arithmetic, shifts, compares, and crypto (`vpadd*`, `vpmul*`, `vaes*`, etc.).
-  - `logic`: bitwise logic ops (`vandps`, `vxorps`, `vorps`, `vandnps`, `vpxor`, `vpand`, `vpor`, `vpternlog*`, `vptest`, etc.), keeping register-zeroing (`vxorps`) and bit-masking (`vandps`) out of both `packed_fp` and memory-move counts.
-  - `mov`: data movement, broadcasts, shuffles, permutes, blends, inserts/extracts, and gathers/scatters.
-- **Operands (`reg` vs `mem`, summarized in `SIMD operands`):** tracked orthogonally to semantics. Register-only ops (`vxorps xmm1, xmm1, xmm1`, `vmovaps xmm0, xmm1`) count as `reg_only`, while arithmetic or logic ops with a memory operand (`vaddps ymm0, ymm1, [rax]`, `vandps xmm0, xmm0, [rip + ...]`) count as both their semantic class *and* `mem_op`.
-- **Encoding (`leg`, `vex`, `evex`):** byte-level instruction encoding (Legacy SSE, VEX, EVEX/AVX-512), also summarized in `Encoding summary`.
-- **Adjacent unfused (`reg-dep mul->add/sub`):** counts adjacent floating-point `mul` → `add`/`sub` pairs only when width and precision match **and** the `add`/`sub` actually reads the `mul` destination register as an arithmetic source (ignoring independent ops, write-only VEX destination overwrites, and symbol boundaries).
+### Composable filters and views
+
+The four-dimensional SIMD tensor keeps exact joint counts; flags OR within an axis and AND across axes. An ISA filter additionally restricts the instruction generation. For example, `--128 --256 --fp --reg --vex` selects 128- or 256-bit floating-point arithmetic with register-only operands and VEX encoding.
+
+| Axis | Flags |
+|---|---|
+| Width | `--scalar --128 --256 --512 --mask --packed` |
+| Operation | `--fp --int --logic --zero --shuffle --mov --cvt --arith --compute --no-zero --no-mov` |
+| Operand | `--reg --mem --load --store --spill` |
+| Encoding | `--leg --vex --evex` |
+| ISA generation | Repeat `--isa v1\|v2\|v3\|v4\|ext` as needed (one value per flag). |
+
+The text report shows counts and both filtered and whole-scope percentages, scalar/packed true FP arithmetic, lane-weighted operations, FMA3 by width, packed:scalar FMA, adjacent and dependency-aware windowed unfused pairs, spills and SSE/AVX transition hazards. Zero idioms, shuffles, moves and conversions are separate from true FP arithmetic. Width is not lane count: 128-bit FP32 has four lanes, FP64 two. The whole-binary ISA generation histogram includes non-SIMD instructions; runtime-dispatch pockets are inferred, not proof of executed paths.
+
+```bash
+cargo fma audit app.exe --128 --256 --fp --no-zero --matrix width,op --fma-window 8
+cargo fma audit app.exe --isa v3 --isa v4 --matrix enc,mem
+cargo fma audit app.exe --sym 'transform|dot' --crate my_crate --top 10 --sort packed-fp --pressure --by-crate
+```
+
+`--matrix` takes two distinct axes from `width,op,mem,enc`. `--sym` is a regular expression and `--crate` a namespace prefix. `--sort` supports `insns, filtered, packed-fp, fma, unfused, spills, pressure, vex, legacy, hazards` (one key). Per-function and namespace columns count whole selected functions, independently of SIMD/ISA filters. `--pressure` uses static CFG/liveness analysis for peak vector/GPR registers, loop pressure, ABI nonvolatile use and direct/folded spills; it is not runtime register occupancy.
+
+### Symbols, assembly and microarchitecture
+
+Native symbols and PDBs take precedence over inferred names. Use `--pdb <PATH>` for an explicit PDB, or on Windows `--dbghelp [PATH]` for optional DbgHelp proxy resolution (inferred names marked `~`). `--dbghelp-no-map` disables image mapping; `--dbghelp-fuzzy` permits fuzzy matching. Unresolved functions remain inspectable by RVA.
+
+```bash
+cargo fma audit app.exe --dbghelp --top 5 --pressure
+cargo fma audit app.exe --top 5 --mca --mcpu znver2
+cargo fma audit app.exe --mca-detail 0x1234 --mcpu znver2
+cargo fma audit app.exe --inspect '#1' --top 5 --print-asm-cmds
+cargo fma audit app.exe --inspect 0x1234 --fma-obj app.fma.o
+cargo fma audit app.exe --top 5 --print-asm-cmds --fast-mode-hint
+cargo asm --file app.fma.o --intel -- my_crate::dot
+```
+
+The built-in `llvm-mca` runner models selected loops (or bounded function regions), reporting IPC, reciprocal throughput and bottlenecks for the selected scheduling model (default `znver2`); `--mca-detail` adds a timeline. These are static model estimates, not measured performance. Missing/failed tools are reported rather than inventing results. `--inspect` (alias `--asm`) accepts rank, exact RVA or symbol. Option A uses `cargo asm --file` when a suitable object/binary and authoritative symbol are available; otherwise the annotated `iced-x86` disassembly shows the actual instructions, loop/block structure and FMA/spill/hazard tags. `--fma-obj` overrides object selection. Use `--keep-temps` to retain intermediate build objects.
+
+### Diff, JSON and CI gates
+
+Build separate output directories to avoid overwriting the baseline or reusing Fat-LTO artifacts. Preserve symbols with release debug info and `--keep-debug` when needed. Use the platform's executable suffix.
+
+```bash
+cargo fma fast -- --target-dir target/fast
+cargo fma nuclear -- --target-dir target/nuclear
+cargo fma audit --diff target/fast/release/my_app.exe target/nuclear/release/my_app.exe --top 5
+cargo fma audit --diff base.exe new.exe --top 5 --sort fma-delta --json
+cargo fma audit new.exe --top 5 --pressure --by-crate --matrix width,op --json
+cargo fma audit new.exe --json --fail-on-unfused 20 --fail-on-hazards 0
+```
+
+Diff values are candidate minus baseline. Match tiers are authoritative name (`T1:name`), string/import anchors (`T2:anchor`), and CFG shape plus FP constants (`T3:cfg+const`); the latter two are heuristic, and unmatched functions are reported rather than forced into pairs. The text view reports binary-wide and per-function deltas, including FMA, unfused, spill, packed FP and optional comparable MCA IPC. Delta sort keys: `fma-delta, unfused-delta, packed-fp-delta, spill-delta, insn-delta, pressure-delta`. `--top` limits diff text rows, not JSON pairs. Diff is binary-wide, not a filtered comparison.
+
+`--json` writes a structured report to stdout (single-binary schema version 1 includes metadata, total/filtered counts, tensor axes and counts, ISA histogram, FMA3, unfused and hazard counts, and ranked functions with pressure/MCA fields; unavailable optional metrics are null). Diff JSON contains baseline/candidate metadata, signed summary deltas, all matched pairs and unmatched functions. JSON takes precedence over `--matrix` and `--by-crate` text views: it exposes the tensor and ranked function records, not rendered tables. `--by-crate` still requests pressure analysis. Single-binary JSON defaults to five top functions.
+
+Both gates are inclusive budgets for binary-wide windowed unfused pairs or SSE/AVX hazards: exit 0 when the count is at most MAX, nonzero on violation, with observed count and budget on stderr. In diff mode gates check the candidate, not the signed delta. JSON is still emitted when a threshold fails, so CI can retain the report. Choose budgets from a representative baseline rather than assuming zero is always reasonable.
 
 ## Real-World Example
 

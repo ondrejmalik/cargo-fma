@@ -27,6 +27,8 @@ OPTIONS (for fast / contract / nuclear):
     --keep-debug         Do not run `opt --strip-debug` before IR rewrite (slower, larger temps)
     --keep-temps         Keep intermediate .ll/.bc files for inspection
     --audit <PATH>       Automatically run `cargo fma audit <PATH>` after a successful build
+    --audit-top <N>      Rank the top N functions in the post-build audit (requires --audit)
+    --audit-mca          Model the post-build audit's top functions with llvm-mca (requires --audit)
     -V, --version        Show version
     -h, --help           Show this help
 
@@ -61,6 +63,7 @@ AUDIT OPTIONS:
                         Diff default: fma-delta; --top limits text rows, not JSON pairs.
     --json              Export structured audit or diff metrics to stdout
                         Single-binary JSON includes top 5 functions unless --top is supplied.
+                        JSON takes precedence over matrix and crate text views.
     --fail-on-unfused <MAX> Fail if binary-wide windowed unfused FMA exceeds MAX
     --fail-on-hazards <MAX> Fail if binary-wide SSE/AVX hazards exceed MAX
                         Diff gates check the candidate, not the signed delta.
@@ -130,6 +133,8 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
     let mut strip_debug = true;
     let mut keep_temps = false;
     let mut audit_path: Option<PathBuf> = None;
+    let mut audit_top: Option<usize> = None;
+    let mut audit_mca = false;
     let mut cargo_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -158,6 +163,20 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
                 i += 1;
                 audit_path = Some(PathBuf::from(args.get(i).ok_or("--audit requires a path")?));
             }
+            "--audit-top" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--audit-top requires a positive integer")?;
+                audit_top = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--audit-top requires a positive integer")?,
+                );
+            }
+            "--audit-mca" => audit_mca = true,
             "-h" | "--help" => {
                 print_help();
                 return Ok(());
@@ -168,6 +187,10 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
             }
         }
         i += 1;
+    }
+
+    if audit_path.is_none() && (audit_top.is_some() || audit_mca) {
+        return Err("--audit-top and --audit-mca require --audit <PATH>".into());
     }
 
     // Check if user already passed --release or --profile in cargo_args
@@ -287,7 +310,20 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
     }
 
     if let Some(bin) = audit_path {
-        audit::run_default(&bin)?;
+        if audit_top.is_none() && !audit_mca {
+            audit::run_default(&bin)?;
+        } else {
+            let mut args = Vec::new();
+            if let Some(top) = audit_top {
+                args.extend(["--top".to_owned(), top.to_string()]);
+            }
+            if audit_mca {
+                args.push("--mca".to_owned());
+            }
+            // Treat the audit target as a literal path, even if it starts with '-'.
+            args.extend(["--".to_owned(), bin.to_string_lossy().into_owned()]);
+            audit::run_cli(&args)?;
+        }
     }
 
     Ok(())

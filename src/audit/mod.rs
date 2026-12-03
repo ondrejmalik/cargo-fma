@@ -343,14 +343,11 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     {
         return Err("--diff is a binary-wide comparison; filters, matrix, crate rollups, assembly hints and explicit PDB paths are not supported in diff mode".into());
     }
-    if output.json
-        && (config.matrix.is_some()
-            || config.by_crate
-            || config.print_asm_cmds
-            || config.fast_mode_hint
-            || config.fma_obj.is_some())
-    {
-        return Err("--json exports structured metrics; text-only matrix, crate rollup and assembly views cannot be combined with it".into());
+    // JSON takes precedence over matrix and crate text views, as in the
+    // prototype. Keep their validated options (by-crate requests pressure),
+    // but do not append text tables to the structured report.
+    if output.json && (config.print_asm_cmds || config.fast_mode_hint || config.fma_obj.is_some()) {
+        return Err("--json exports structured metrics; text-only assembly views cannot be combined with it".into());
     }
     if output.json && !config.diff && config.top.is_none() {
         config.top = Some(5);
@@ -657,6 +654,12 @@ mod tests {
         assert_eq!(config.top, Some(3));
         assert_eq!(options.max_unfused, Some(0));
         assert_eq!(options.max_hazards, Some(5));
+        let (_, config, options) =
+            parse("x --top 5 --pressure --by-crate --matrix width,op --json").unwrap();
+        assert!(options.json && config.pressure && config.by_crate);
+        assert_eq!(config.matrix, Some((MatrixAxis::Width, MatrixAxis::Op)));
+        assert_eq!(config.top, Some(5));
+        assert!(config.needs_pressure_analysis());
         for flags in [
             "--diff",
             "--diff base",
@@ -670,6 +673,12 @@ mod tests {
             "x --fail-on-unfused",
             "x --fail-on-unfused 0 --fail-on-unfused 1",
             "x --json --inspect #1",
+            "x --json --matrix width,width",
+            "x --json --print-asm-cmds",
+            "x --json --fast-mode-hint",
+            "x --json --fma-obj x.fma.o",
+            "--diff a b --json --matrix width,op",
+            "--diff a b --json --by-crate",
             "--diff a b --fp",
             "x --mca-detail #1 --fail-on-hazards 0",
         ] {
