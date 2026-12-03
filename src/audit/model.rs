@@ -325,6 +325,25 @@ impl SimdAggregate {
             .record(width, op, mem, enc);
     }
 
+    pub(super) fn reclassify_xmm_save(&mut self, enc: Encoding, isa: IsaGen, store: bool) {
+        let dest = if store {
+            MemMode::MemStore
+        } else {
+            MemMode::MemLoad
+        };
+        let adjust = |tensor: &mut SimdTensor| {
+            let cells = &mut tensor.0[SimdWidth::W128 as usize][OpClass::Move as usize];
+            cells[MemMode::StackSpill as usize][enc as usize] -= 1;
+            cells[dest as usize][enc as usize] += 1;
+        };
+        adjust(&mut self.tensor);
+        adjust(
+            self.by_isa[isa as usize]
+                .as_deref_mut()
+                .expect("recorded XMM save"),
+        );
+    }
+
     pub fn tensor(&self) -> &SimdTensor {
         &self.tensor
     }
