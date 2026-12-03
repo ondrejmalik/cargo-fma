@@ -1,8 +1,12 @@
 use super::model::{
-    AnalysisStats, AuditConfig, AuditReport, BinaryFormat, Encoding, FilterSpec, FpPrecision,
-    IsaGen, MatrixAxis, MemMode, OpClass, SimdAggregate, SimdWidth,
+    AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, Encoding, FilterSpec,
+    FpPrecision, FunctionReport, IsaGen, MatrixAxis, MemMode, OpClass, RegisterPressure,
+    SimdAggregate, SimdWidth, SortKey, SymbolOrigin,
 };
 use regex::Regex;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const WIDTHS: [&str; 5] = [
@@ -169,67 +173,257 @@ fn render_matrix(
     Ok(())
 }
 
-fn demangled(name: &str) -> String {
-    if let Ok(value) = rustc_demangle::try_demangle(name) {
-        format!("{value:#}")
-    } else if let Ok(value) =
-        msvc_demangler::demangle(name, msvc_demangler::DemangleFlags::NAME_ONLY)
-    {
-        value
-    } else if let Ok(symbol) = cpp_demangle::Symbol::new(name.as_bytes()) {
-        symbol
-            .demangle(&cpp_demangle::DemangleOptions::default())
-            .unwrap_or_else(|_| name.to_owned())
-    } else {
-        name.to_owned()
+struct FunctionFilter<'a> {
+    regex: Option<Regex>,
+    namespace_prefix: Option<&'a str>,
+}
+
+impl<'a> FunctionFilter<'a> {
+    fn new(config: &'a AuditConfig) -> Result<Self, String> {
+        Ok(Self {
+            regex: config
+                .sym
+                .as_deref()
+                .map(Regex::new)
+                .transpose()
+                .map_err(|e| format!("invalid --sym regex: {e}"))?,
+            namespace_prefix: config.crate_prefix.as_deref(),
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.regex.is_some() || self.namespace_prefix.is_some()
+    }
+
+    fn matches(&self, function: &FunctionReport) -> bool {
+        if self
+            .namespace_prefix
+            .is_some_and(|p| !function.crate_or_ns.starts_with(p))
+        {
+            return false;
+        }
+        self.regex.as_ref().is_none_or(|r| {
+            let matches_name = |name: &str| {
+                r.is_match(name)
+                    || (function.symbol_origin == SymbolOrigin::DbgHelp
+                        && name.strip_prefix('~').is_some_and(|n| r.is_match(n)))
+            };
+            matches_name(&function.full_name)
+                || matches_name(&function.short_name)
+                || r.is_match(&function.raw_name)
+        })
+    }
+
+    fn functions<'b>(
+        &'b self,
+        report: &'b AuditReport,
+    ) -> impl Iterator<Item = &'b FunctionReport> {
+        report.functions.iter().filter(|f| self.matches(f))
     }
 }
 
 fn selected_stats(
     report: &AuditReport,
-    config: &AuditConfig,
-) -> Result<Option<(AnalysisStats, usize)>, String> {
-    if config.sym.is_none() && config.crate_prefix.is_none() {
-        return Ok(None);
+    selection: &FunctionFilter<'_>,
+) -> Option<(AnalysisStats, usize)> {
+    if !selection.is_active() {
+        return None;
     }
-    let regex = config
-        .sym
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .map_err(|e| format!("invalid --sym regex: {e}"))?;
     let mut stats = AnalysisStats::default();
     let mut count = 0;
-    for function in &report.functions {
-        let name = demangled(&function.full_name);
-        let namespace = if function.crate_or_ns.is_empty() {
-            name.split("::")
-                .next()
-                .unwrap_or(&name)
-                .split('.')
-                .next()
-                .unwrap_or(&name)
-        } else {
-            &function.crate_or_ns
-        };
-        if regex
-            .as_ref()
-            .is_some_and(|r| !r.is_match(&name) && !r.is_match(&function.raw_name))
-            || config
-                .crate_prefix
-                .as_ref()
-                .is_some_and(|p| !namespace.starts_with(p))
-        {
-            continue;
-        }
+    for function in selection.functions(report) {
         stats.merge(&function.stats);
         count += 1;
     }
-    Ok(Some((stats, count)))
+    Some((stats, count))
+}
+
+fn encoding_count(stats: &AnalysisStats, encoding: Encoding) -> u64 {
+    stats
+        .simd
+        .sum(&FilterSpec::default().with_encoding(encoding))
+}
+
+fn spill_count(pressure: &RegisterPressure) -> u128 {
+    u128::from(pressure.direct_spills) + u128::from(pressure.folded_spills)
+}
+
+fn effective_sort(config: &AuditConfig) -> SortKey {
+    config.sort.unwrap_or(if config.filter.is_active() {
+        SortKey::Filtered
+    } else {
+        SortKey::PackedFp
+    })
+}
+
+fn sort_score(function: &FunctionReport, key: SortKey, filter: &FilterSpec) -> Option<u128> {
+    let s = &function.stats;
+    let n = u128::from;
+    // Keep the prototype's weighting, and keep unavailable pressure below
+    // every measured score (including zero).
+    Some(match key {
+        SortKey::Insns => n(s.total_instructions()),
+        SortKey::Filtered => n(s.filtered_instructions(filter)),
+        SortKey::PackedFp => {
+            n(s.fp_precision.packed()) * 1000
+                + n(s.fp_precision.scalar())
+                + n(s.unfused.windowed[0])
+                + n(s.unfused.windowed[1])
+        }
+        SortKey::Fma => n(s.fma.total()),
+        SortKey::Unfused => n(s.unfused.windowed_total()),
+        SortKey::Spills => spill_count(function.pressure.as_ref()?),
+        SortKey::Pressure => {
+            let p = function.pressure.as_ref()?;
+            u128::from(p.loop_peak_vec) * 100 + spill_count(p)
+        }
+        SortKey::Vex => n(encoding_count(s, Encoding::Vex)),
+        SortKey::Legacy => n(encoding_count(s, Encoding::Legacy)),
+        SortKey::Hazards => {
+            n(s.hazards.sse_avx_hazards) * 50 + n(s.hazards.horiz_ops) * 10 + n(s.hazards.div_sqrt)
+        }
+        // Delta keys are reserved for the future diff view, not --top.
+        _ => return None,
+    })
+}
+
+fn trunc_mid(name: &str, max: usize) -> Cow<'_, str> {
+    let len = name.chars().count();
+    if len <= max {
+        return Cow::Borrowed(name);
+    }
+    let keep = (max - 3) / 2;
+    let end_keep = max - 3 - keep;
+    let first = name.char_indices().nth(keep).map_or(name.len(), |(i, _)| i);
+    let last = name
+        .char_indices()
+        .nth(len - end_keep)
+        .map_or(name.len(), |(i, _)| i);
+    Cow::Owned(format!("{}...{}", &name[..first], &name[last..]))
+}
+
+fn render_pressure(out: &mut String, pressure: Option<&RegisterPressure>, abi: CallAbi) {
+    if let Some(p) = pressure {
+        // The analyzed register count does not establish a hardware register
+        // capacity. Only Win64's nonvolatile XMM6-XMM15 denominator is known.
+        let vec = format!("{}({})", p.peak_vec, p.loop_peak_vec);
+        let spills = format!("{}({})", p.direct_spills, p.folded_spills);
+        let nv = match abi {
+            CallAbi::Win64 => format!("{}/10", p.nv_xmm_used),
+            CallAbi::SysV => p.nv_xmm_used.to_string(),
+            CallAbi::Unknown => "N/A".into(),
+        };
+        let _ = write!(out, " | {vec:>9} | {spills:>9} | {nv:>6}");
+    } else {
+        let _ = write!(out, " | {:>9} | {:>9} | {:>6}", "N/A", "N/A", "N/A");
+    }
+}
+
+fn render_top(
+    out: &mut String,
+    report: &AuditReport,
+    config: &AuditConfig,
+    selection: &FunctionFilter<'_>,
+    limit: usize,
+) {
+    let key = effective_sort(config);
+    let mut ranked: Vec<_> = selection
+        .functions(report)
+        .map(|f| (sort_score(f, key, &config.filter), f))
+        .collect();
+    // A stable sort preserves discovery order for equal scores.
+    ranked.sort_by_key(|(score, _)| Reverse(*score));
+    let count = limit.min(ranked.len());
+    let _ = writeln!(out, "\n  Top {count} Functions:");
+    let mut header =
+        "  #   Function                           |  Insns |  PkdFP | Unfus".to_owned();
+    if config.pressure {
+        header.push_str(" | VecPk(Lp) | Spills(F) | NV-XMM");
+    }
+    let _ = writeln!(out, "{header}\n  {}", "-".repeat(header.len() - 2));
+    for (i, (_, function)) in ranked.into_iter().take(count).enumerate() {
+        let s = &function.stats;
+        let name = trunc_mid(&function.short_name, 34);
+        let _ = write!(
+            out,
+            "  #{:<3} {:<34} | {:>6} | {:>6} | {:>5}",
+            i + 1,
+            name,
+            s.total_instructions(),
+            s.fp_precision.packed(),
+            s.unfused.windowed_total()
+        );
+        if config.pressure {
+            render_pressure(out, function.pressure.as_ref(), report.abi);
+        }
+        out.push('\n');
+    }
+}
+
+#[derive(Default)]
+struct CrateTotals {
+    insns: u128,
+    packed_fp: u128,
+    vex: u128,
+    legacy: u128,
+    spills: u128,
+    missing_pressure: bool,
+}
+
+fn render_by_crate(out: &mut String, report: &AuditReport, selection: &FunctionFilter<'_>) {
+    let mut by_crate = BTreeMap::<&str, CrateTotals>::new();
+    for function in selection.functions(report) {
+        let name = if function.crate_or_ns.is_empty() {
+            "(unknown)"
+        } else {
+            &function.crate_or_ns
+        };
+        let row = by_crate.entry(name).or_default();
+        let s = &function.stats;
+        row.insns += u128::from(s.total_instructions());
+        row.packed_fp += u128::from(s.fp_precision.packed());
+        row.vex += u128::from(encoding_count(s, Encoding::Vex));
+        row.legacy += u128::from(encoding_count(s, Encoding::Legacy));
+        if let Some(p) = &function.pressure {
+            row.spills += spill_count(p);
+        } else {
+            row.missing_pressure = true;
+        }
+    }
+    let mut rows: Vec<_> = by_crate.into_iter().collect();
+    rows.sort_by_key(|(_, row)| Reverse((row.packed_fp, row.insns)));
+    let _ = writeln!(
+        out,
+        "\n  Per-Crate / Namespace Rollup:\n  Crate / NS       |   Insns | PackedFP |     VEX |  Legacy | Spills\n  -----------------+---------+----------+---------+---------+-------"
+    );
+    for (name, row) in rows {
+        let spills = if row.missing_pressure {
+            "N/A".to_owned()
+        } else {
+            row.spills.to_string()
+        };
+        let _ = writeln!(
+            out,
+            "  {name:<16} | {:>7} | {:>8} | {:>7} | {:>7} | {spills:>6}",
+            row.insns, row.packed_fp, row.vex, row.legacy
+        );
+    }
+}
+
+fn spill_totals<'a>(functions: impl Iterator<Item = &'a FunctionReport>) -> Option<(u128, u128)> {
+    let mut direct = 0;
+    let mut folded = 0;
+    for function in functions {
+        let p = function.pressure.as_ref()?;
+        direct += u128::from(p.direct_spills);
+        folded += u128::from(p.folded_spills);
+    }
+    Some((direct, folded))
 }
 
 pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Result<String, String> {
-    let selected = selected_stats(report, config)?;
+    let selection = FunctionFilter::new(config)?;
+    let selected = selected_stats(report, &selection);
     let (stats, functions) = selected
         .as_ref()
         .map_or((&report.stats, report.functions.len()), |(s, n)| (s, *n));
@@ -386,13 +580,26 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
         u.windowed[2],
         u.windowed[3]
     );
-    let spills = stats
-        .simd
-        .sum(&FilterSpec::default().with_mem(MemMode::StackSpill));
     let h = &stats.hazards;
+    let _ = write!(out, "  Spills & Hazards   : ");
+    if config.needs_pressure_analysis() {
+        match spill_totals(selection.functions(report)) {
+            Some((direct, folded)) => {
+                let _ = write!(out, "spills={direct} direct + {folded} folded");
+            }
+            None => {
+                let _ = write!(out, "spills=N/A");
+            }
+        }
+    } else {
+        let spills = stats
+            .simd
+            .sum(&FilterSpec::default().with_mem(MemMode::StackSpill));
+        let _ = write!(out, "spills={spills} (SIMD stack accesses)");
+    }
     let _ = writeln!(
         out,
-        "  Spills & Hazards   : spills={spills} (SIMD stack accesses) | SSE<->AVX={} | vzeroupper={} | vhadd={} | div/sqrt={} | gather/scatter={} | gpr<->vec={} | fp<->int={}",
+        " | SSE<->AVX={} | vzeroupper={} | vhadd={} | div/sqrt={} | gather/scatter={} | gpr<->vec={} | fp<->int={}",
         h.sse_avx_hazards,
         h.vzeroupper,
         h.horiz_ops,
@@ -404,12 +611,25 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
     if let Some((a, b)) = config.matrix {
         render_matrix(&mut out, &stats.simd, f, a, b, active)?;
     }
+    let top = config.top.or(config.pressure.then_some(5));
+    if (top.is_some() || config.by_crate) && f.is_active() {
+        let _ = writeln!(
+            out,
+            "\n  Per-function and namespace columns count whole selected functions (independent of SIMD/ISA filters)."
+        );
+    }
+    if config.by_crate {
+        render_by_crate(&mut out, report, &selection);
+    }
+    if let Some(limit) = top {
+        render_top(&mut out, report, config, &selection, limit);
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{FunctionReport, SimdInstruction};
+    use super::super::model::SimdInstruction;
     use super::*;
 
     fn fixture() -> AuditReport {
@@ -536,6 +756,8 @@ mod tests {
         r.functions = vec![FunctionReport {
             raw_name: "Game.Transform:Update".into(),
             full_name: "Game.Transform:Update".into(),
+            short_name: "Game.Transform:Update".into(),
+            crate_or_ns: "Game".into(),
             stats: r.stats.clone(),
             ..FunctionReport::default()
         }];
@@ -550,5 +772,319 @@ mod tests {
             ..c
         };
         assert!(render_report(&r, &c).unwrap().contains("matched 0"));
+    }
+
+    fn function(
+        name: &str,
+        namespace: &str,
+        total: u64,
+        packed: u64,
+        scalar: u64,
+        encoding: Encoding,
+        isa: IsaGen,
+    ) -> FunctionReport {
+        let mut f = FunctionReport {
+            raw_name: name.into(),
+            full_name: name.into(),
+            short_name: name.into(),
+            crate_or_ns: namespace.into(),
+            symbol_origin: SymbolOrigin::Native,
+            ..FunctionReport::default()
+        };
+        for (width, count) in [(SimdWidth::W128, packed), (SimdWidth::Scalar, scalar)] {
+            for _ in 0..count {
+                f.stats.record_instruction(
+                    isa,
+                    Some(SimdInstruction {
+                        width,
+                        op: OpClass::FpArith,
+                        mem: MemMode::RegOnly,
+                        enc: encoding,
+                        precision: Some(FpPrecision::F32),
+                    }),
+                );
+            }
+        }
+        for _ in packed + scalar..total {
+            f.stats.record_instruction(IsaGen::V1, None);
+        }
+        f
+    }
+
+    fn report_from(functions: Vec<FunctionReport>) -> AuditReport {
+        let mut report = AuditReport {
+            abi: CallAbi::Win64,
+            functions,
+            ..AuditReport::default()
+        };
+        for f in &report.functions {
+            report.stats.merge(&f.stats);
+        }
+        report
+    }
+
+    fn ranking_fixture() -> AuditReport {
+        let mut a = function("alpha", "A", 20, 2, 3, Encoding::Vex, IsaGen::V3);
+        a.stats.fma.scalar = 1;
+        a.stats.unfused.windowed = [1, 2, 0, 0];
+        a.stats.hazards.sse_avx_hazards = 1;
+        a.pressure = Some(RegisterPressure {
+            peak_vec: 6,
+            loop_peak_vec: 5,
+            direct_spills: 2,
+            folded_spills: 3,
+            nv_xmm_used: 2,
+            ..RegisterPressure::default()
+        });
+        let mut b = function("beta", "B", 15, 3, 0, Encoding::Legacy, IsaGen::V2);
+        b.stats.fma.w128 = 2;
+        b.stats.unfused.windowed = [0, 0, 0, 6];
+        b.stats.hazards.horiz_ops = 6;
+        b.pressure = Some(RegisterPressure {
+            peak_vec: 9,
+            loop_peak_vec: 8,
+            direct_spills: 1,
+            ..RegisterPressure::default()
+        });
+        let mut c = function("gamma", "C", 10, 0, 4, Encoding::Legacy, IsaGen::V1);
+        c.stats.unfused.windowed = [0, 0, 4, 0];
+        c.stats.hazards.sse_avx_hazards = 1;
+        c.stats.hazards.horiz_ops = 1;
+        c.stats.hazards.div_sqrt = 1;
+        c.pressure = Some(RegisterPressure {
+            peak_vec: 3,
+            loop_peak_vec: 1,
+            direct_spills: 9,
+            folded_spills: 5,
+            ..RegisterPressure::default()
+        });
+        report_from(vec![a, b, c])
+    }
+
+    fn ranked_names(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter_map(|line| {
+                let (rank, name) = line.trim_start().strip_prefix('#')?.split_once(' ')?;
+                rank.parse::<usize>().ok()?;
+                Some(name.split_once('|')?.0.trim())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_sort_keys_rank_by_their_respective_metrics() {
+        let report = ranking_fixture();
+        let isa_v1 = FilterSpec::default().with_isa(IsaGen::V1);
+        for (key, expected) in [
+            (SortKey::Insns, ["alpha", "beta", "gamma"]),
+            // ISA-only matching includes the scalar, non-SIMD instructions.
+            (SortKey::Filtered, ["alpha", "beta", "gamma"]),
+            (SortKey::PackedFp, ["beta", "alpha", "gamma"]),
+            (SortKey::Fma, ["beta", "alpha", "gamma"]),
+            (SortKey::Unfused, ["beta", "gamma", "alpha"]),
+            (SortKey::Spills, ["gamma", "alpha", "beta"]),
+            (SortKey::Pressure, ["beta", "alpha", "gamma"]),
+            (SortKey::Vex, ["alpha", "beta", "gamma"]),
+            (SortKey::Legacy, ["gamma", "beta", "alpha"]),
+            (SortKey::Hazards, ["gamma", "beta", "alpha"]),
+        ] {
+            let config = AuditConfig {
+                top: Some(3),
+                sort: Some(key),
+                filter: isa_v1,
+                ..AuditConfig::default()
+            };
+            let out = render_report(&report, &config).unwrap();
+            assert_eq!(ranked_names(&out), expected, "{key:?}: {out}");
+        }
+        // Explicit filtered without a SIMD or ISA constraint counts all
+        // instructions, rather than only entries in the SIMD tensor.
+        let config = AuditConfig {
+            top: Some(2),
+            sort: Some(SortKey::Filtered),
+            ..AuditConfig::default()
+        };
+        assert_eq!(
+            ranked_names(&render_report(&report, &config).unwrap()),
+            ["alpha", "beta"]
+        );
+        // The default ordering changes only for active instruction filters.
+        let config = AuditConfig {
+            sort: None,
+            ..config
+        };
+        assert_eq!(
+            ranked_names(&render_report(&report, &config).unwrap()),
+            ["beta", "alpha"]
+        );
+        let config = AuditConfig {
+            filter: isa_v1,
+            ..config
+        };
+        assert_eq!(
+            ranked_names(&render_report(&report, &config).unwrap()),
+            ["alpha", "beta"]
+        );
+        let config = AuditConfig {
+            filter: FilterSpec::default().packed(),
+            ..config
+        };
+        assert_eq!(
+            ranked_names(&render_report(&report, &config).unwrap()),
+            ["beta", "alpha"]
+        );
+    }
+
+    #[test]
+    fn pressure_only_shows_five_rows_and_keeps_unknown_metrics_distinct() {
+        let mut report = ranking_fixture();
+        report.functions[0].pressure = None;
+        report.functions.extend((0..4).map(|i| {
+            let mut f = FunctionReport {
+                short_name: format!("empty{i}"),
+                ..FunctionReport::default()
+            };
+            f.pressure = Some(RegisterPressure::default());
+            f
+        }));
+        let config = AuditConfig {
+            pressure: true,
+            ..AuditConfig::default()
+        };
+        let out = render_report(&report, &config).unwrap();
+        assert!(out.contains("Top 5 Functions"));
+        assert_eq!(ranked_names(&out).len(), 5);
+        assert!(out.contains("VecPk(Lp) | Spills(F) | NV-XMM"));
+        let cells = |name| {
+            out.lines()
+                .find(|l| l.trim_start().starts_with('#') && l.contains(name))
+                .unwrap()
+                .split('|')
+                .map(str::trim)
+                .skip(4)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells("beta"), ["9(8)", "1(0)", "0/10"]);
+        assert_eq!(cells("gamma"), ["3(1)", "9(5)", "0/10"]);
+        assert_eq!(cells("alpha"), ["N/A", "N/A", "N/A"]);
+        assert!(out.contains("spills=N/A"));
+
+        let config = AuditConfig {
+            top: Some(7),
+            sort: Some(SortKey::Spills),
+            ..config
+        };
+        assert_eq!(
+            ranked_names(&render_report(&report, &config).unwrap()).last(),
+            Some(&"alpha")
+        );
+        let mut out = String::new();
+        render_pressure(
+            &mut out,
+            report.functions[1].pressure.as_ref(),
+            CallAbi::Unknown,
+        );
+        assert!(out.ends_with("   N/A"));
+        out.clear();
+        render_pressure(
+            &mut out,
+            report.functions[1].pressure.as_ref(),
+            CallAbi::SysV,
+        );
+        assert!(out.ends_with("     0"));
+    }
+
+    #[test]
+    fn namespace_rollup_aggregates_whole_functions_and_orders_ties() {
+        let mut report = ranking_fixture();
+        let mut second_a = function("alpha2", "A", 5, 1, 0, Encoding::Legacy, IsaGen::V2);
+        second_a.pressure = Some(RegisterPressure {
+            direct_spills: 2,
+            folded_spills: 1,
+            ..RegisterPressure::default()
+        });
+        report.stats.merge(&second_a.stats);
+        report.functions.push(second_a);
+        report.functions[2].pressure = None;
+        let config = AuditConfig {
+            by_crate: true,
+            filter: FilterSpec::default().with_isa(IsaGen::V2),
+            ..AuditConfig::default()
+        };
+        let out = render_report(&report, &config).unwrap();
+        let table = out.split_once("Per-Crate / Namespace Rollup:").unwrap().1;
+        let rows: Vec<Vec<_>> = table
+            .lines()
+            .skip(3)
+            .map(|line| line.split('|').map(str::trim).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                vec!["A", "25", "3", "5", "1", "8"],
+                vec!["B", "15", "3", "0", "3", "1"],
+                vec!["C", "10", "0", "0", "4", "N/A"],
+            ]
+        );
+        assert!(!out.contains("Top "));
+    }
+
+    #[test]
+    fn resolved_names_filter_every_view_and_inferred_prefix_survives_truncation() {
+        let mut report = ranking_fixture();
+        let inferred = &mut report.functions[0];
+        inferred.raw_name = "_opaque_mangled".into();
+        inferred.full_name = "~Game::éééééééééééééééééééééééééééééé::Transform::Update()".into();
+        inferred.short_name = "~Game::éééééééééééééééééééééééééééééé::Transform::Update".into();
+        inferred.crate_or_ns = "Game".into();
+        inferred.symbol_origin = SymbolOrigin::DbgHelp;
+        report.functions[1].crate_or_ns = "Game".into();
+        let config = AuditConfig {
+            top: Some(10),
+            by_crate: true,
+            pressure: true,
+            crate_prefix: Some("Gam".into()),
+            ..AuditConfig::default()
+        };
+        for pattern in [
+            "^Game::.*Update$",
+            "^Game::.*Update\\(\\)$",
+            "_opaque_mangled",
+        ] {
+            let config = AuditConfig {
+                sym: Some(pattern.into()),
+                ..config.clone()
+            };
+            let out = render_report(&report, &config).unwrap();
+            assert!(out.contains("matched 20 (44.444% of binary)"));
+            assert!(out.contains("Selected functions : 1 (20 instructions"));
+            assert!(out.contains("spills=2 direct + 3 folded"));
+            assert!(out.contains("Top 1 Functions"));
+            let names = ranked_names(&out);
+            assert_eq!(names.len(), 1);
+            assert_eq!(names[0].chars().count(), 34);
+            assert!(names[0].starts_with("~Game::"));
+            assert!(names[0].contains("..."));
+            assert!(names[0].ends_with("::Update"));
+            let row = out
+                .lines()
+                .find(|line| line.starts_with("  Game "))
+                .unwrap();
+            assert_eq!(
+                row.split('|').map(str::trim).collect::<Vec<_>>(),
+                ["Game", "20", "2", "5", "0", "5"]
+            );
+            assert!(!out.contains("beta"));
+            assert!(!out.contains("gamma"));
+        }
+        let config = AuditConfig {
+            sym: Some("^Game::".into()),
+            crate_prefix: Some("B".into()),
+            ..config
+        };
+        let out = render_report(&report, &config).unwrap();
+        assert!(out.contains("matched 0"));
+        assert!(out.contains("Top 0 Functions"));
+        assert!(ranked_names(&out).is_empty());
     }
 }
