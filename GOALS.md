@@ -2,24 +2,21 @@
 
 > Every PR must advance an active Goal (`G-*`) and never violate an Anti-Goal (`AG-*`). Changes to `GOALS.md` pause for human merge (`needs-human`). Full technical spec: [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md). Reference prototype & design: [prototype.html](prototype.html) and [brainstorming.md](brainstorming.md).
 
-## Active Milestone: `v0.3-pressure-symbols`
+## Active Milestone: `v0.4-mca-inspect`
 
-- **Exit Criteria:** All `G-05`..`G-07` merged, `python scripts/ci.py all` green on Windows and Linux, intra-function CFG & natural loop backward `u64` register-pressure analysis with Win64/SysV callee-save exclusion and direct vs. folded stack spills, pluggable 4-tier symbol resolver (`Native > Pdb > Windows --dbghelp proxy > Synthetic`, preserving `RyuJit`) + universal Rust/MSVC/Itanium demangling, and per-function `--top N` / `--sort` / `--pressure` / `--by-crate` views.
-- **Active Label:** `goal:v0.3-pressure-symbols`
+- **Exit Criteria:** All `G-08`..`G-10` merged, `python scripts/ci.py all` green on Windows and Linux, built-in `llvm-mca` runner (innermost natural loop extraction, `GasFormatter` + `0(%rip)` sanitizer, batched `-json` summary mode, and `-bottleneck-analysis -timeline` detail mode), Option A `cargo-show-asm` (`cargo asm --file`) bridge + `--print-asm-cmds` / `--fast-mode-hint` + annotated `iced-x86` Intel disassembler fallback, and full CLI/render integration (`--mca`, `--mca-detail`, `--mcpu`, `--llvm-mca`, `--inspect`/`--asm`, `--fma-obj`, `--print-asm-cmds`).
+- **Active Label:** `goal:v0.4-mca-inspect`
 
-### Active Goals (`G-05`..`G-07`)
-- **`G-05` — Intra-Function CFG, Natural Loops, Backward Register Pressure & Direct/Folded Spills (`product`):** Build intra-function `BasicBlock` CFG and natural loops, detect Win64/SysV prologue/epilogue callee-saves (`nv_gpr_used`, `nv_xmm_used`), run fixed-point backward `u64` bitmask liveness (`peak_vec`, `loop_peak_vec`, `peak_gpr`, `loop_peak_gpr`, `peak_mask`), and separate direct vs. folded stack spills (`#6`).
-- **`G-06` — Pluggable 4-Tier Symbol Resolver & Universal Demangling (`product`):** Implement `src/audit/symbols.rs` resolving `Native > Pdb > DbgHelp > Synthetic` (preserving `RyuJit`), pure-Rust `pdb` CodeView RSDS auto-locate + `--pdb`, Windows `--dbghelp [PATH]` (`CWD -> bin dir -> PATH -> System32`, `LoadLibraryExW` mapped image reads, `--dbghelp-no-map`, `--dbghelp-fuzzy`, RAII guards, `~` prefix), and universal Rust/MSVC/Itanium demangling (`#7`).
-- **`G-07` — Per-Function `--top N`, `--sort`, `--pressure` & `--by-crate` Views (`product`):** Wire symbol resolution, register pressure, and CLI options (`--top`, `--sort`, `--pressure`, `--by-crate`, `--pdb`, `--dbghelp*`) into `AuditConfig`, `src/audit/{mod,render}.rs`, and `src/main.rs` (`#8`).
+### Active Goals (`G-08`..`G-10`)
+- **`G-08` — Built-in `llvm-mca` Runner (`product`):** Implement `src/audit/mca.rs` with tool discovery (`--llvm-mca` -> `ir::find_llvm_tool` -> `PATH`), innermost natural loop extraction, `GasFormatter` + `0(%rip)` sanitizer, batched `-json` summary mode, and `-bottleneck-analysis -timeline` detail mode (`#9`).
+- **`G-09` — Option A `cargo-show-asm` Bridge & Annotated `iced-x86` Fallback (`product`):** Implement `src/audit/inspect.rs` for `cargo asm --file` on `Native`/`Pdb` symbols, `--print-asm-cmds` / `--fast-mode-hint`, and automatic annotated `iced-x86` Intel disassembler fallback for stripped/`DbgHelp`/`Synthetic`/`RyuJit` functions (`#10`).
+- **`G-10` — CLI & Renderer Integration for MCA & Inspect (`product`):** Wire `--mca`, `--mca-detail`, `--mcpu`, `--llvm-mca`, `--inspect`/`--asm`, `--fma-obj`, `--print-asm-cmds`, and `--fast-mode-hint` into `AuditConfig`, `src/audit/{mod,render}.rs`, and `src/main.rs` (`#11`).
 
 ## Completed & Pre-Seeded Milestones
 - **Completed:**
   - `v0.1-baseline`: `cargo fma fast`, `contract`, `nuclear` Fat-LTO IR rewrite & transparent linker wrapper, and legacy `llvm-objdump` auditor.
   - `v0.2-core-engine-filters` (`G-01`..`G-04`, `#2`–`#5`, `#24`): Pure-Rust `iced-x86` + `object` + `gimli` engine replacing `llvm-objdump`, 4D `SimdTensor` + per-ISA `SimdAggregate`, composable filter algebra, multi-format loader (PE64/ELF/COFF/RyuJIT), ISA generation histogram + runtime dispatch heuristic, windowed unfused FMA & SSE↔AVX hazards, dual-denominator summary + 2D `--matrix` view, and graceful native inline `.text` data handling.
-- **Pre-Seeded (`planned`) — `v0.4-mca-inspect` (`G-08`..`G-10`, `#9`–`#11`):**
-  - `G-08` (`#9`): Built-in `llvm-mca` runner with innermost natural loop extraction, `GasFormatter` + `0(%rip)` sanitizer, batched `-json` summary mode, and `-bottleneck-analysis -timeline` detail mode.
-  - `G-09` (`#10`): Option A `cargo-show-asm` (`cargo asm --file`) bridge for `Native`/`Pdb` symbols, `--print-asm-cmds` / `--fast-mode-hint`, and automatic annotated `iced-x86` Intel disassembler fallback for stripped/`DbgHelp`/`Synthetic`/RyuJIT functions.
-  - `G-10` (`#11`): Wire `--mca`, `--mca-detail`, `--mcpu`, `--llvm-mca`, `--inspect`/`--asm`, `--fma-obj`, and `--print-asm-cmds` into CLI and `--top` table rendering.
+  - `v0.3-pressure-symbols` (`G-05`..`G-07`, `#6`–`#8`, `#30`, `#34`): Intra-function CFG & natural loop backward `u64` register-pressure analysis with Win64/SysV callee-save exclusion (including `movdqa`/`RBP`/`__chkstk` prologues) and direct vs. folded stack spills, pluggable 4-tier symbol resolver (`Native > Pdb > Windows --dbghelp proxy > Synthetic`, preserving `RyuJit`) + universal Rust/MSVC/Itanium/.NET demangling and namespace rollup, and per-function `--top N` / `--sort` / `--pressure` / `--by-crate` views.
 - **Pre-Seeded (`planned`) — `v0.5-diff-ci-gates` (`G-11`..`G-13`, `#12`–`#14`):**
   - `G-11` (`#12`): 3-tier stripped-safe cross-binary function matcher (`[T1:name]` -> `[T2:anchor]` `.rdata`/IAT Jaccard -> `[T3:cfg+const]` FP constant pool + CFG shape) and `--diff <BASE> <NEW>` binary + per-function delta engine.
   - `G-12` (`#13`): Structured `--json` schema export (tensor, ISA gens, functions, pressure, MCA, diffs) and CI threshold gates (`--fail-on-unfused <MAX>`, `--fail-on-hazards <MAX>`).
