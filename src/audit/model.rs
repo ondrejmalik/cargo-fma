@@ -254,14 +254,15 @@ impl SimdTensor {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        for (lhs, rhs) in self
+        // The fixed-size arrays are contiguous. Expose one slice to the
+        // optimizer instead of traversing three layers of flatten iterators.
+        let lhs = self
             .0
-            .iter_mut()
-            .flatten()
-            .flatten()
-            .flatten()
-            .zip(other.0.iter().flatten().flatten().flatten())
-        {
+            .as_flattened_mut()
+            .as_flattened_mut()
+            .as_flattened_mut();
+        let rhs = other.0.as_flattened().as_flattened().as_flattened();
+        for (lhs, rhs) in lhs.iter_mut().zip(rhs) {
             *lhs += rhs;
         }
     }
