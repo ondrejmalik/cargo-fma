@@ -39,6 +39,15 @@ AUDIT OPTIONS:
     --fma-window <N>     Maximum mul-to-add/sub instruction distance (default: 8)
     --sym <REGEX>        Select functions by symbol
     --crate <PREFIX>     Select functions by namespace prefix
+    --top <N>            Rank and display the top N functions
+    --sort <KEY>         insns|filtered|packed-fp|fma|unfused|spills|pressure|vex|legacy|hazards
+                        Default: filtered with SIMD/ISA filters, otherwise packed-fp
+    --pressure           Show register pressure and spills (implies --top 5 if omitted)
+    --by-crate           Aggregate by resolved crate or namespace
+    --pdb <PATH>         Use an explicit PDB file
+    --dbghelp [PATH]     Resolve remaining symbols with Windows DbgHelp (optional DLL path)
+    --dbghelp-no-map     Disable image mapping in DbgHelp
+    --dbghelp-fuzzy      Permit fuzzy DbgHelp symbol matching
     Filters OR within an axis and AND across axes.
 
 EXAMPLES:
