@@ -302,11 +302,37 @@ impl SimdTensor {
     }
 }
 
-/// Keep joint counts without eagerly allocating five extra dense tensors for
-/// every small function. Each ISA bucket is allocated only when first observed.
+// Keep the fixed-size dense tensor and its JSON schema, but share the all-zero
+// value for scalar-only functions. This avoids copying/allocating 3,360 bytes
+// in every function report. Nonempty tensors remain contiguous dense arrays.
+static EMPTY_TENSOR: SimdTensor = SimdTensor([[[[0; 3]; 4]; 7]; 5]);
+
+fn serialize_tensor<S: serde::Serializer>(
+    value: &Option<Box<SimdTensor>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .as_deref()
+        .unwrap_or(&EMPTY_TENSOR)
+        .serialize(serializer)
+}
+
+fn deserialize_tensor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<SimdTensor>>, D::Error> {
+    let value = Box::<SimdTensor>::deserialize(deserializer)?;
+    Ok((*value != EMPTY_TENSOR).then_some(value))
+}
+
+/// Keep joint counts without eagerly allocating dense tensors for every
+/// small function. The aggregate and ISA buckets are allocated on first use.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SimdAggregate {
-    tensor: SimdTensor,
+    #[serde(
+        serialize_with = "serialize_tensor",
+        deserialize_with = "deserialize_tensor"
+    )]
+    tensor: Option<Box<SimdTensor>>,
     by_isa: [Option<Box<SimdTensor>>; 5],
 }
 
@@ -319,14 +345,16 @@ impl SimdAggregate {
         enc: Encoding,
         isa: IsaGen,
     ) {
-        self.tensor.record(width, op, mem, enc);
+        self.tensor
+            .get_or_insert_with(Default::default)
+            .record(width, op, mem, enc);
         self.by_isa[isa as usize]
             .get_or_insert_with(Default::default)
             .record(width, op, mem, enc);
     }
 
     pub fn tensor(&self) -> &SimdTensor {
-        &self.tensor
+        self.tensor.as_deref().unwrap_or(&EMPTY_TENSOR)
     }
 
     pub fn isa_tensor(&self, isa: IsaGen) -> Option<&SimdTensor> {
@@ -334,7 +362,13 @@ impl SimdAggregate {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.tensor.merge(&other.tensor);
+        if let Some(rhs) = &other.tensor {
+            if let Some(lhs) = &mut self.tensor {
+                lhs.merge(rhs);
+            } else {
+                self.tensor = Some(rhs.clone());
+            }
+        }
         for (lhs, rhs) in self.by_isa.iter_mut().zip(&other.by_isa) {
             if let Some(rhs) = rhs {
                 if let Some(lhs) = lhs {
@@ -348,7 +382,9 @@ impl SimdAggregate {
 
     pub fn sum(&self, filter: &FilterSpec) -> u64 {
         if filter.isa_gens == 0 {
-            self.tensor.sum_four_axes(filter)
+            self.tensor
+                .as_deref()
+                .map_or(0, |tensor| tensor.sum_four_axes(filter))
         } else {
             IsaGen::ALL
                 .into_iter()
@@ -1124,6 +1160,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_aggregate_retains_dense_json_and_merges_on_first_use() {
+        let empty = SimdAggregate::default();
+        let json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            json["tensor"],
+            serde_json::to_value(SimdTensor::default()).unwrap()
+        );
+        assert!(empty.tensor.is_none());
+        assert_eq!(
+            serde_json::from_value::<SimdAggregate>(json).unwrap(),
+            empty
+        );
+        let mut one = SimdAggregate::default();
+        one.record(
+            SimdWidth::W128,
+            OpClass::Move,
+            MemMode::MemLoad,
+            Encoding::Legacy,
+            IsaGen::V1,
+        );
+        let mut combined = empty.clone();
+        combined.merge(&one);
+        combined.merge(&empty);
+        assert_eq!(combined, one);
+        assert_eq!(
+            serde_json::from_value::<SimdAggregate>(serde_json::to_value(&combined).unwrap())
+                .unwrap(),
+            one
+        );
     }
 
     #[test]
