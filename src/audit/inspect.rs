@@ -274,6 +274,11 @@ fn inspect_with_bridge(
     bridge: impl FnOnce(&Path, &FunctionReport, &InspectOptions<'_>) -> Result<String, String>,
 ) -> Result<String, String> {
     let path = artifact(binary, opts.fma_obj)?;
+    if opts.mca
+        && let Some(tool) = opts.audit.llvm_mca.as_deref()
+    {
+        crate::audit::mca::discover_llvm_mca(Some(tool))?;
+    }
     let mut out = format!(
         "=== cargo-fma audit --inspect: {} (rva=0x{:06x} | origin={:?}) ===\n",
         binary.display(),
@@ -296,6 +301,9 @@ fn inspect_with_bridge(
                     out.push_str(
                         "  MCA flags forwarded; use --mca-detail for built-in MCA results.\n",
                     );
+                    if opts.audit.llvm_mca.is_some() {
+                        out.push_str("  Use --mca-detail to run the explicit --llvm-mca tool.\n");
+                    }
                 }
                 out.push_str(&assembly);
                 return Ok(out);
@@ -307,6 +315,11 @@ fn inspect_with_bridge(
                 );
             }
         }
+    }
+    if opts.mca {
+        return Err(format!(
+            "{out}Annotated inspection cannot run llvm-mca. Replace --inspect with --mca-detail using the same selector and remove --mca."
+        ));
     }
     let _ = writeln!(
         out,
@@ -776,6 +789,14 @@ mod tests {
         .unwrap();
         assert!(output.contains("origin=Pdb") && output.contains("actual external assembly"));
         assert!(output.contains("MCA flags forwarded") && !output.contains("Option A Fallback"));
+        let error = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+            Err("cargo asm requires disasm feature".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("cargo asm requires disasm feature"));
+        assert!(error.contains("cargo install cargo-show-asm --features disasm"));
+        assert!(error.contains("--mca-detail"));
+        let opts = InspectOptions { mca: false, ..opts };
         let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
             Err("cargo asm requires disasm feature".into())
         })
@@ -842,15 +863,12 @@ fn instruction_annotations(
     fma_window: usize,
 ) -> Vec<InstructionAnnotation> {
     use super::{
-        AnalysisStats, Encoding, IsaGen, MemMode, OpClass, SimdInstruction, SimdWidth,
-        basic_blocks, callee_save_sites, classify_op, explicit_stack_access, fp_precision,
-        instruction_encoding, instruction_isa, is_div_sqrt, is_fma, is_gpr_vec_transfer,
-        is_internal_target, is_padding, mark_loops, memory_mode, record_fma, scalar_stack_op,
-        simd_width, wide_avx,
+        AnalysisStats, IsaGen, MemMode, OpClass, SimdInstruction, SimdWidth, basic_blocks,
+        callee_save_sites, classify_op, explicit_stack_access, fp_precision, instruction_encoding,
+        instruction_isa, is_div_sqrt, is_fma3, is_gpr_vec_transfer, is_internal_target, is_padding,
+        mark_loops, memory_mode, record_fma, scalar_stack_op, simd_width, wide_avx,
     };
-    use iced_x86::{
-        CpuidFeature, EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpKind,
-    };
+    use iced_x86::{EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpKind};
 
     let mut annotations = vec![InstructionAnnotation::default(); instructions.len()];
     let mut blocks = basic_blocks(instructions, true);
@@ -922,21 +940,7 @@ fn instruction_annotations(
                 tags.push("UNFUSED-FMA");
             }
 
-            // Classical VEX FMA3 requires FMA; EVEX three-operand FMA
-            // variants may instead require an AVX-512 feature. Do not label
-            // four-register FMA4 or the special four-vector AVX-512 forms.
-            if is_fma(instr.mnemonic())
-                && (instr.cpuid_features().contains(&CpuidFeature::FMA)
-                    || (enc == Encoding::Evex
-                        && instr.op_count() == 3
-                        && !matches!(
-                            instr.mnemonic(),
-                            Mnemonic::V4fmaddps
-                                | Mnemonic::V4fmaddss
-                                | Mnemonic::V4fnmaddps
-                                | Mnemonic::V4fnmaddss
-                        )))
-            {
+            if is_fma3(instr) {
                 tags.push("FMA3");
             }
             if class == OpClass::ZeroIdiom {
@@ -1125,6 +1129,23 @@ mod annotation_tests {
         assert!(a[9].tags.contains(&"DIV/SQRT"));
         let narrow = annotations(&code, CallAbi::SysV, 1);
         assert!(!narrow[3].tags.contains(&"UNFUSED-FMA"));
+    }
+
+    #[test]
+    fn fma3_annotations_distinguish_vex_and_evex_from_fma4_and_4fmaps() {
+        let code = [
+            0xc4, 0xe2, 0x75, 0xa8, 0xc2, // vfmadd213ps ymm
+            0xc4, 0xe3, 0xf1, 0x68, 0xc3, 0x20, // vfmaddps xmm (FMA4)
+            0x62, 0xf2, 0x75, 0x48, 0xb8, 0xc2, // vfmadd231ps zmm
+            0x62, 0xf6, 0x76, 0x48, 0x56, 0xc2, // vfmaddcph zmm
+            0x62, 0xf2, 0x5f, 0x48, 0x9a, 0x00, // v4fmaddps zmm
+            0xc3,
+        ];
+        let tagged: Vec<_> = annotations(&code, CallAbi::SysV, 8)
+            .iter()
+            .map(|annotation| annotation.tags.contains(&"FMA3"))
+            .collect();
+        assert_eq!(tagged, [true, false, true, true, false, false]);
     }
 
     #[test]

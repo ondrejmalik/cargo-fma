@@ -130,6 +130,8 @@ cargo asm --file app.fma.o --intel -- my_crate::dot
 
 The built-in `llvm-mca` runner models selected loops (or bounded function regions), reporting IPC, reciprocal throughput and bottlenecks for the selected scheduling model (default `znver2`); `--mca-detail` adds a timeline. These are static model estimates, not measured performance. Missing/failed tools are reported rather than inventing results. `--inspect` (alias `--asm`) accepts rank, exact RVA or symbol. Option A uses `cargo asm --file` when a suitable object/binary and authoritative symbol are available; otherwise the annotated `iced-x86` disassembly shows the actual instructions, loop/block structure and FMA/spill/hazard tags. `--fma-obj` overrides object selection. Use `--keep-temps` to retain intermediate build objects.
 
+For annotated inspection with MCA, replace `--inspect` with `--mca-detail` using the same selector and remove `--mca`. Summary MCA requires a resolvable `llvm-mca` even when the selection has no modelable region.
+
 ### Diff, JSON and CI gates
 
 Build separate output directories to avoid overwriting the baseline or reusing Fat-LTO artifacts. Preserve symbols with release debug info and `--keep-debug` when needed. Use the platform's executable suffix.
@@ -145,9 +147,15 @@ cargo fma audit new.exe --json --fail-on-unfused 20 --fail-on-hazards 0
 
 Diff values are candidate minus baseline. Match tiers are authoritative name (`T1:name`), string/import anchors (`T2:anchor`), and CFG shape plus FP constants (`T3:cfg+const`); the latter two are heuristic, and unmatched functions are reported rather than forced into pairs. The text view reports binary-wide and per-function deltas, including FMA, unfused, spill, packed FP and optional comparable MCA IPC. Delta sort keys: `fma-delta, unfused-delta, packed-fp-delta, spill-delta, insn-delta, pressure-delta`. `--top` limits diff text rows, not JSON pairs. Diff is binary-wide, not a filtered comparison.
 
+Tier 1 uses Native and PDB symbols. RyuJIT methods may appear as unmatched even when their names agree.
+
+The FMA3 headline and binary diff count three-operand FMA forms. JSON reports their counts in `stats.fma.fma3_by_width` in scalar, 128-bit, 256-bit, and 512-bit order. The existing aggregate FMA fields and per-function FMA deltas include all counted FMA forms.
+
 `--json` writes a structured report to stdout (single-binary schema version 1 includes metadata, total/filtered counts, tensor axes and counts, ISA histogram, FMA3, unfused and hazard counts, and ranked functions with pressure/MCA fields; unavailable optional metrics are null). Diff JSON contains baseline/candidate metadata, signed summary deltas, all matched pairs and unmatched functions. JSON takes precedence over `--matrix` and `--by-crate` text views: it exposes the tensor and ranked function records, not rendered tables. `--by-crate` still requests pressure analysis. Single-binary JSON defaults to five top functions.
 
 Both gates are inclusive budgets for binary-wide windowed unfused pairs or SSE/AVX hazards: exit 0 when the count is at most MAX, nonzero on violation, with observed count and budget on stderr. In diff mode gates check the candidate, not the signed delta. JSON is still emitted when a threshold fails, so CI can retain the report. Choose budgets from a representative baseline rather than assuming zero is always reasonable.
+
+When either threshold gate is enabled, every method in the audited RyuJIT listing (the candidate in diff mode) must have a validated `; Total bytes of code` footer. Footerless listings remain usable for exploratory audits and as diff baselines.
 
 ## Real-World Example
 

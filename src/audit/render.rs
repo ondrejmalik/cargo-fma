@@ -619,15 +619,16 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
         }
     );
     let fm = &stats.fma;
+    let [scalar, w128, w256, w512] = fm.fma3_by_width;
     let _ = writeln!(
         out,
         "  FMA3 TOTAL         : {} ({:.3}%) [scalar={}, 128b={}, 256b={}, 512b={}]",
-        fm.total(),
-        pct(fm.total(), scope_total),
-        fm.scalar,
-        fm.w128,
-        fm.w256,
-        fm.w512
+        fm.fma3_total(),
+        pct(fm.fma3_total(), scope_total),
+        scalar,
+        w128,
+        w256,
+        w512
     );
     let u = &stats.unfused;
     let _ = writeln!(
