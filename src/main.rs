@@ -56,6 +56,14 @@ AUDIT OPTIONS:
     --fma-obj <PATH>    Override assembly bridge object selection
     --print-asm-cmds    Print copyable commands for displayed functions
     --fast-mode-hint    Include fast-mode source/assembly commands
+    --diff <BASE> <NEW>  Compare two binaries (candidate minus baseline, binary-wide)
+    --sort <KEY>        Diff keys: fma-delta|unfused-delta|packed-fp-delta|spill-delta|insn-delta|pressure-delta
+                        Diff default: fma-delta; --top limits text rows, not JSON pairs.
+    --json              Export structured audit or diff metrics to stdout
+                        Single-binary JSON includes top 5 functions unless --top is supplied.
+    --fail-on-unfused <MAX> Fail if binary-wide windowed unfused FMA exceeds MAX
+    --fail-on-hazards <MAX> Fail if binary-wide SSE/AVX hazards exceed MAX
+                        Diff gates check the candidate, not the signed delta.
     Filters OR within an axis and AND across axes.
 
 EXAMPLES:
@@ -63,6 +71,8 @@ EXAMPLES:
     cargo fma nuclear --cpu native -- --profile release --bin my_app
     cargo fma nuclear --profile extreme -- -p horizon-client --bin horizon-client
     cargo fma audit target/release/my_app.exe
+    cargo fma audit --diff base.exe new.exe --top 10 --sort fma-delta
+    cargo fma audit new.exe --json --fail-on-unfused 0 --fail-on-hazards 0
 "#
     );
 }

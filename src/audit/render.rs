@@ -1,3 +1,4 @@
+use super::model::diff::{CountDelta, DiffReport};
 use super::model::{
     AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, DbgHelpConfig, Encoding,
     FilterSpec, FpPrecision, FunctionReport, IsaGen, MatrixAxis, MemMode, OpClass,
@@ -282,7 +283,7 @@ fn sort_score(function: &FunctionReport, key: SortKey, filter: &FilterSpec) -> O
         SortKey::Hazards => {
             n(s.hazards.sse_avx_hazards) * 50 + n(s.hazards.horiz_ops) * 10 + n(s.hazards.div_sqrt)
         }
-        // Delta keys are reserved for the future diff view, not --top.
+        // Delta keys apply only to the cross-binary view.
         _ => return None,
     })
 }
@@ -687,10 +688,280 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
     Ok(out)
 }
 
+#[derive(serde::Serialize)]
+struct JsonTopFunction<'a> {
+    #[serde(flatten)]
+    function: &'a FunctionReport,
+    total_instructions: u64,
+    filtered_instructions: u64,
+}
+
+#[derive(serde::Serialize)]
+struct JsonAudit<'a> {
+    schema_version: u32,
+    binary: &'a std::path::Path,
+    format: BinaryFormat,
+    abi: CallAbi,
+    image_base: u64,
+    image_size: u64,
+    text_bytes: u64,
+    decode_ms: f64,
+    total_instructions: u64,
+    scope_instructions: u64,
+    filtered_instructions: u64,
+    selected_functions: usize,
+    filter: FilterSpec,
+    fma_window: usize,
+    stats: &'a AnalysisStats,
+    selected_stats: Option<&'a AnalysisStats>,
+    fma3_total: u64,
+    unfused_adjacent_total: u64,
+    unfused_windowed_total: u64,
+    tensor_axes: [&'static [&'static str]; 4],
+    isa_labels: &'static [&'static str],
+    top_functions: Vec<JsonTopFunction<'a>>,
+}
+
+pub(super) fn render_json(report: &AuditReport, config: &AuditConfig) -> Result<String, String> {
+    let selection = FunctionFilter::new(config)?;
+    let selected = selected_stats(report, &selection);
+    let (stats, functions) = selected
+        .as_ref()
+        .map_or((&report.stats, report.functions.len()), |(s, n)| (s, *n));
+    let top_functions = rank_selected(report, config, &selection)
+        .into_iter()
+        .take(config.effective_top().unwrap_or(5))
+        .map(|function| JsonTopFunction {
+            function,
+            total_instructions: function.stats.total_instructions(),
+            filtered_instructions: function.stats.filtered_instructions(&config.filter),
+        })
+        .collect();
+    let document = JsonAudit {
+        schema_version: 1,
+        binary: &report.binary,
+        format: report.format,
+        abi: report.abi,
+        image_base: report.image_base,
+        image_size: report.image_size,
+        text_bytes: report.text_bytes,
+        decode_ms: report.decode_ms,
+        total_instructions: report.stats.total_instructions(),
+        scope_instructions: stats.total_instructions(),
+        filtered_instructions: stats.filtered_instructions(&config.filter),
+        selected_functions: functions,
+        filter: config.filter,
+        fma_window: config.fma_window,
+        stats: &report.stats,
+        selected_stats: selected.as_ref().map(|(stats, _)| stats),
+        fma3_total: report.stats.fma.fma3_total(),
+        unfused_adjacent_total: report.stats.unfused.adjacent_total(),
+        unfused_windowed_total: report.stats.unfused.windowed_total(),
+        tensor_axes: [&WIDTH_KEYS, &OPS, &MEM, &ENC],
+        isa_labels: &ISA,
+        top_functions,
+    };
+    serde_json::to_string_pretty(&document)
+        .map(|mut json| {
+            json.push('\n');
+            json
+        })
+        .map_err(|e| format!("JSON serialization failed: {e}"))
+}
+
+fn signed_count(delta: CountDelta) -> String {
+    format!(
+        "{:+} ({} -> {})",
+        delta.delta, delta.baseline, delta.candidate
+    )
+}
+
+fn optional_count(delta: Option<CountDelta>) -> String {
+    delta.map_or_else(|| "N/A".into(), |d| format!("{:+}", d.delta))
+}
+
+pub(super) fn render_diff(report: &DiffReport, config: &AuditConfig) -> Result<String, String> {
+    let mut out = String::new();
+    let d = &report.summary;
+    let _ = writeln!(
+        out,
+        "=== cargo-fma audit --diff: {} -> {} ({:.2}ms via iced-x86) ===",
+        report.baseline.binary.display(),
+        report.candidate.binary.display(),
+        report.baseline.decode_ms + report.candidate.decode_ms
+    );
+    let percent = d
+        .text_percent
+        .map_or_else(|| "N/A".into(), |v| format!("{v:+.1}%"));
+    let _ = writeln!(
+        out,
+        "  Binary Delta       : insns {} | .text {} ({})",
+        signed_count(d.insns),
+        percent,
+        signed_count(d.text_bytes)
+    );
+    let shifts = IsaGen::ALL
+        .iter()
+        .enumerate()
+        .filter_map(|(i, generation)| {
+            d.isa
+                .get(generation)
+                .map(|delta| format!("{} {}", ISA[i], signed_count(*delta)))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(out, "  ISA Gen Shift      : {shifts}");
+    let _ = writeln!(
+        out,
+        "  FMA3 / Unfused     : FMA3 {} | Windowed Unfused {}",
+        signed_count(d.fma),
+        signed_count(d.unfused)
+    );
+    let spills = d.spills.map_or_else(|| "N/A".into(), signed_count);
+    let _ = writeln!(
+        out,
+        "  Spills & Hazards   : Stack Spills {spills} | SSE<->AVX Hazards {}",
+        signed_count(d.hazards)
+    );
+    let _ = writeln!(out, "  Packed FP Arith    : {}", signed_count(d.packed_fp));
+    let _ = writeln!(
+        out,
+        "  Matches            : {} | Unmatched baseline={} candidate={}",
+        report.pairs.len(),
+        report.unmatched_baseline.len(),
+        report.unmatched_candidate.len()
+    );
+    let limit = config
+        .effective_top()
+        .unwrap_or(report.pairs.len())
+        .min(report.pairs.len());
+    let _ = writeln!(
+        out,
+        "\n  Top {limit} Matched Functions (3-Tier Stripped Matcher):"
+    );
+    let _ = writeln!(
+        out,
+        "  Function                          | Match          | ΔInsns |  ΔFMA | ΔUnfus | ΔSpill | ΔVecPk |  ΔIPC"
+    );
+    let _ = writeln!(
+        out,
+        "  ----------------------------------+----------------+--------+-------+--------+--------+--------+------"
+    );
+    for pair in report.pairs.iter().take(limit) {
+        let name = if pair.baseline.short_name == pair.candidate.short_name {
+            pair.candidate.short_name.clone()
+        } else {
+            format!(
+                "{} -> {}",
+                pair.baseline.short_name, pair.candidate.short_name
+            )
+        };
+        let name = trunc_mid(&name, 33);
+        let ipc = pair
+            .ipc
+            .map_or_else(|| "N/A".into(), |v| format!("{:+.2}", v.delta));
+        let _ = writeln!(
+            out,
+            "  {name:33} | {:14} | {:+6} | {:+5} | {:+6} | {:>6} | {:>6} | {ipc:>5}",
+            pair.tier.tag(),
+            pair.insns.delta,
+            pair.fma.delta,
+            pair.unfused.delta,
+            optional_count(pair.spills),
+            optional_count(pair.loop_peak_vec)
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::model::SimdInstruction;
     use super::*;
+
+    #[test]
+    fn structured_json_round_trips_stats_and_selected_functions() {
+        let mut report = fixture();
+        let function = FunctionReport {
+            short_name: "kernel".into(),
+            full_name: "example::kernel".into(),
+            stats: report.stats.clone(),
+            pressure: Some(RegisterPressure {
+                loop_peak_vec: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        report.functions.push(function.clone());
+        let config = AuditConfig {
+            top: Some(1),
+            filter: FilterSpec::default().with_width(SimdWidth::W128),
+            sym: Some("kernel".into()),
+            ..Default::default()
+        };
+        let json = render_json(&report, &config).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(
+            parsed["total_instructions"],
+            report.stats.total_instructions()
+        );
+        assert_eq!(
+            parsed["filtered_instructions"],
+            function.stats.filtered_instructions(&config.filter)
+        );
+        assert_eq!(parsed["top_functions"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["top_functions"][0]["pressure"]["loop_peak_vec"], 3);
+        assert!(parsed["top_functions"][0]["mca"].is_null());
+        let stats: AnalysisStats = serde_json::from_value(parsed["stats"].clone()).unwrap();
+        assert_eq!(stats, report.stats);
+        assert_eq!(parsed["tensor_axes"][0][1], "128");
+    }
+
+    #[test]
+    fn diff_text_and_json_show_signed_deltas_and_unavailable_metrics() {
+        let mut base = AuditReport::default();
+        let mut function = FunctionReport {
+            short_name: "kernel".into(),
+            full_name: "kernel".into(),
+            symbol_origin: SymbolOrigin::Native,
+            ..Default::default()
+        };
+        function.stats.record_instruction(IsaGen::V1, None);
+        base.stats = function.stats.clone();
+        base.functions.push(function);
+        let mut candidate = base.clone();
+        candidate.functions[0]
+            .stats
+            .record_instruction(IsaGen::V3, None);
+        candidate.stats = candidate.functions[0].stats.clone();
+        let diff = DiffReport::compare(&base, &candidate);
+        assert_eq!(diff.pairs.len(), 1);
+        let config = AuditConfig {
+            top: Some(1),
+            diff: true,
+            ..Default::default()
+        };
+        let text = render_diff(&diff, &config).unwrap();
+        for expected in [
+            "Binary Delta",
+            "insns +1 (1 -> 2)",
+            "Top 1 Matched Functions",
+            "ΔInsns",
+            "ΔFMA",
+            "ΔUnfus",
+            "ΔSpill",
+            "ΔVecPk",
+            "ΔIPC",
+            "[T1:name]",
+            "N/A",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let json = serde_json::to_string(&diff).unwrap();
+        let decoded: DiffReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, diff);
+    }
 
     fn fixture() -> AuditReport {
         let mut r = AuditReport::default();

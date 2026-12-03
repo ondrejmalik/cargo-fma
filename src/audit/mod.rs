@@ -41,14 +41,41 @@ fn sort_key(value: &str) -> Result<SortKey, String> {
         "vex" => Ok(SortKey::Vex),
         "legacy" => Ok(SortKey::Legacy),
         "hazards" => Ok(SortKey::Hazards),
+        "fma-delta" => Ok(SortKey::FmaDelta),
+        "unfused-delta" => Ok(SortKey::UnfusedDelta),
+        "packed-fp-delta" => Ok(SortKey::PackedFpDelta),
+        "spill-delta" => Ok(SortKey::SpillDelta),
+        "insn-delta" => Ok(SortKey::InsnDelta),
+        "pressure-delta" => Ok(SortKey::PressureDelta),
         _ => Err(format!(
-            "invalid audit sort key: {value}; expected insns, filtered, packed-fp, fma, unfused, spills, pressure, vex, legacy, or hazards"
+            "invalid audit sort key: {value}; see --help for ordinary and diff sort keys"
         )),
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
+#[derive(Default)]
+struct OutputOptions {
+    baseline: Option<PathBuf>,
+    json: bool,
+    max_unfused: Option<u64>,
+    max_hazards: Option<u64>,
+}
+
+fn is_delta_sort(key: SortKey) -> bool {
+    matches!(
+        key,
+        SortKey::FmaDelta
+            | SortKey::UnfusedDelta
+            | SortKey::PackedFpDelta
+            | SortKey::SpillDelta
+            | SortKey::InsnDelta
+            | SortKey::PressureDelta
+    )
+}
+
+fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), String> {
     let mut config = AuditConfig::default();
+    let mut output = OutputOptions::default();
     let mut path = None;
     // A non-option immediately after a leading --dbghelp is the binary
     // unless a second positional path establishes it as the proxy DLL.
@@ -135,6 +162,44 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
             }
             "--fast-mode-hint" => {
                 config.fast_mode_hint = true;
+                f
+            }
+            "--json" => {
+                output.json = true;
+                f
+            }
+            "--diff" => {
+                if output.baseline.is_some() || (path.is_some() && !ambiguous_dbghelp) {
+                    return Err("--diff requires exactly two paths and no positional binary".into());
+                }
+                if ambiguous_dbghelp {
+                    config.dbghelp = path.take().map(DbgHelpConfig::Explicit);
+                    ambiguous_dbghelp = false;
+                }
+                let mut next_path = || {
+                    args.next()
+                        .filter(|v| !v.starts_with('-') && !v.is_empty())
+                        .map(PathBuf::from)
+                        .ok_or("--diff requires BASE and NEW paths")
+                };
+                output.baseline = Some(next_path()?);
+                path = Some(next_path()?);
+                config.diff = true;
+                f
+            }
+            "--fail-on-unfused" | "--fail-on-hazards" => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| format!("{arg} requires a nonnegative integer MAX"))?;
+                let threshold = if arg == "--fail-on-unfused" {
+                    &mut output.max_unfused
+                } else {
+                    &mut output.max_hazards
+                };
+                if threshold.replace(value).is_some() {
+                    return Err(format!("{arg} may be specified only once"));
+                }
                 f
             }
             "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort"
@@ -247,19 +312,68 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
     if config.inspect.is_some() && config.mca_detail.is_some() {
         return Err("--inspect and --mca-detail select different output modes".into());
     }
+    if config
+        .sort
+        .is_some_and(|key| is_delta_sort(key) != config.diff)
+    {
+        return Err("use delta sort keys only with --diff, and ordinary sort keys only for single-binary audits".into());
+    }
+    let detail = config.inspect.is_some() || config.mca_detail.is_some();
+    if detail
+        && (config.diff
+            || output.json
+            || output.max_unfused.is_some()
+            || output.max_hazards.is_some())
+    {
+        return Err(
+            "inspection/detail modes cannot be combined with --diff, --json or threshold gates"
+                .into(),
+        );
+    }
+    if config.diff
+        && (config.filter.is_active()
+            || config.sym.is_some()
+            || config.crate_prefix.is_some()
+            || config.matrix.is_some()
+            || config.by_crate
+            || config.print_asm_cmds
+            || config.fast_mode_hint
+            || config.fma_obj.is_some()
+            || config.pdb.is_some())
+    {
+        return Err("--diff is a binary-wide comparison; filters, matrix, crate rollups, assembly hints and explicit PDB paths are not supported in diff mode".into());
+    }
+    if output.json
+        && (config.matrix.is_some()
+            || config.by_crate
+            || config.print_asm_cmds
+            || config.fast_mode_hint
+            || config.fma_obj.is_some())
+    {
+        return Err("--json exports structured metrics; text-only matrix, crate rollup and assembly views cannot be combined with it".into());
+    }
+    if output.json && !config.diff && config.top.is_none() {
+        config.top = Some(5);
+    }
     Ok((
         path.ok_or("usage: cargo fma audit <binary_or_object_path> [OPTIONS]")?,
         config,
+        output,
     ))
 }
 
+#[cfg(test)]
+fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
+    parse_cli(args).map(|(path, config, _)| (path, config))
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let (path, config) = parse_args(args)?;
-    run_audit(&path, &config)
+    let (path, config, output) = parse_cli(args)?;
+    run_audit(&path, &config, &output)
 }
 
 pub fn run_default(path: &Path) -> Result<(), String> {
-    run_audit(path, &AuditConfig::default())
+    run_audit(path, &AuditConfig::default(), &OutputOptions::default())
 }
 
 fn symbol_options(config: &AuditConfig) -> SymbolOptions {
@@ -333,9 +447,24 @@ fn populate_mca(
 ) -> Result<(), String> {
     let ranked = render::ranked_functions(report, config)?;
     let limit = config.effective_top().unwrap_or(5);
+    let addresses: Vec<_> = ranked.into_iter().take(limit).map(|f| f.start_va).collect();
+    populate_mca_addresses(image, report, config, &addresses)
+}
+
+fn populate_mca_addresses(
+    image: &model::LoadedImage,
+    report: &mut model::AuditReport,
+    config: &AuditConfig,
+    selected: &[u64],
+) -> Result<(), String> {
     let mut regions = Vec::new();
     let mut addresses = Vec::new();
-    for function in ranked.into_iter().take(limit) {
+    for address in selected {
+        let function = report
+            .functions
+            .iter()
+            .find(|f| f.start_va == *address)
+            .ok_or_else(|| format!("function not found at {address:#x}"))?;
         let span = function_span(image, function)?;
         match mca::select_region(span) {
             Ok(region) => {
@@ -364,7 +493,36 @@ fn populate_mca(
     Ok(())
 }
 
-fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
+fn threshold_result(unfused: u64, hazards: u64, options: &OutputOptions) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for (flag, count, max) in [
+        ("--fail-on-unfused", unfused, options.max_unfused),
+        ("--fail-on-hazards", hazards, options.max_hazards),
+    ] {
+        if let Some(max) = max
+            && count > max
+        {
+            failures.push(format!("{flag}: observed {count}, maximum {max}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+// A failed threshold still has a complete report to print to stdout.
+type AuditOutput = (String, Result<(), String>);
+
+fn audit_output_with_options(
+    path: &Path,
+    config: &AuditConfig,
+    options: &OutputOptions,
+) -> Result<AuditOutput, String> {
+    if let Some(baseline) = options.baseline.as_deref() {
+        return diff_output(baseline, path, config, options);
+    }
     let (image, mut report) = load_report(path, config)?;
     if let Some(query) = config.inspect.as_deref().or(config.mca_detail.as_deref()) {
         let mut ranked = render::ranked_functions(&report, config)?;
@@ -377,26 +535,30 @@ fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
         }
         let function = inspect::resolve_query(&ranked, report.image_base, query)?;
         if config.inspect.is_some() {
-            return inspect::inspect_function(path, &image, function, &inspect_options(config));
+            return inspect::inspect_function(path, &image, function, &inspect_options(config))
+                .map(|s| (s, Ok(())));
         }
         let region = mca::select_region(function_span(&image, function)?)?;
         let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
         let detail = mca::run_detail(&tool, &config.mcpu, &region)?;
-        return Ok(format!(
-            "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===\n  {} (rva={:#x}) | {} at {:#x} ({} instructions)\n{detail}",
-            config.mcpu,
-            function.short_name,
-            function
-                .start_va
-                .checked_sub(report.image_base)
-                .ok_or("function VA precedes image base")?,
-            if region.is_loop {
-                "loop"
-            } else {
-                "straight-line region"
-            },
-            region.start_va,
-            region.instruction_count()
+        return Ok((
+            format!(
+                "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===\n  {} (rva={:#x}) | {} at {:#x} ({} instructions)\n{detail}",
+                config.mcpu,
+                function.short_name,
+                function
+                    .start_va
+                    .checked_sub(report.image_base)
+                    .ok_or("function VA precedes image base")?,
+                if region.is_loop {
+                    "loop"
+                } else {
+                    "straight-line region"
+                },
+                region.start_va,
+                region.instruction_count()
+            ),
+            Ok(()),
         ));
     }
     if config.mca {
@@ -405,12 +567,64 @@ fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
     // Preserve the ordinary audit's lifetime: decoded image bytes are no
     // longer needed when rendering the report.
     drop(image);
-    render::render_report(&report, config)
+    let gate = threshold_result(
+        report.stats.unfused.windowed_total(),
+        report.stats.hazards.sse_avx_hazards,
+        options,
+    );
+    let rendered = if options.json {
+        render::render_json(&report, config)?
+    } else {
+        render::render_report(&report, config)?
+    };
+    Ok((rendered, gate))
 }
 
-fn run_audit(path: &Path, config: &AuditConfig) -> Result<(), String> {
-    print!("{}", audit_output(path, config)?);
-    Ok(())
+fn diff_output(
+    baseline: &Path,
+    candidate: &Path,
+    config: &AuditConfig,
+    options: &OutputOptions,
+) -> Result<AuditOutput, String> {
+    use model::diff::DiffReport;
+    let (base_image, mut base) = load_report(baseline, config)?;
+    let (new_image, mut new) = load_report(candidate, config)?;
+    let sort = config.sort.unwrap_or(SortKey::FmaDelta);
+    let mut diff = DiffReport::compare(&base, &new);
+    diff.sort(sort)?;
+    if config.mca {
+        let pairs = diff.pairs.iter().take(config.effective_top().unwrap_or(5));
+        let old_addresses: Vec<_> = pairs.clone().map(|p| p.baseline.start_va).collect();
+        let new_addresses: Vec<_> = pairs.map(|p| p.candidate.start_va).collect();
+        populate_mca_addresses(&base_image, &mut base, config, &old_addresses)?;
+        populate_mca_addresses(&new_image, &mut new, config, &new_addresses)?;
+        diff = DiffReport::compare(&base, &new);
+        diff.sort(sort)?;
+    }
+    let gate = threshold_result(
+        diff.summary.unfused.candidate,
+        diff.summary.hazards.candidate,
+        options,
+    );
+    let rendered = if options.json {
+        serde_json::to_string_pretty(&diff)
+            .map_err(|e| format!("JSON serialization failed: {e}"))?
+            + "\n"
+    } else {
+        render::render_diff(&diff, config)?
+    };
+    Ok((rendered, gate))
+}
+
+#[cfg(test)]
+fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
+    audit_output_with_options(path, config, &OutputOptions::default()).map(|(s, _)| s)
+}
+
+fn run_audit(path: &Path, config: &AuditConfig, options: &OutputOptions) -> Result<(), String> {
+    let (rendered, gate) = audit_output_with_options(path, config, options)?;
+    print!("{rendered}");
+    gate
 }
 
 #[cfg(test)]
@@ -423,6 +637,140 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn diff_json_and_threshold_options() {
+        let parse = |flags: &str| {
+            parse_cli(
+                &flags
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (path, config, options) = parse("--sort spill-delta --diff base.exe new.exe --json --top 3 --fail-on-unfused 0 --fail-on-hazards 5").unwrap();
+        assert_eq!(path, Path::new("new.exe"));
+        assert_eq!(options.baseline.as_deref(), Some(Path::new("base.exe")));
+        assert!(config.diff && config.needs_pressure_analysis() && options.json);
+        assert_eq!(config.sort, Some(SortKey::SpillDelta));
+        assert_eq!(config.top, Some(3));
+        assert_eq!(options.max_unfused, Some(0));
+        assert_eq!(options.max_hazards, Some(5));
+        for flags in [
+            "--diff",
+            "--diff base",
+            "--diff base --json",
+            "x --diff a b",
+            "--diff a b c",
+            "--diff a b --diff c d",
+            "--diff a b --sort pressure",
+            "x --sort insn-delta",
+            "x --fail-on-hazards -1",
+            "x --fail-on-unfused",
+            "x --fail-on-unfused 0 --fail-on-unfused 1",
+            "x --json --inspect #1",
+            "--diff a b --fp",
+            "x --mca-detail #1 --fail-on-hazards 0",
+        ] {
+            assert!(parse(flags).is_err(), "{flags}");
+        }
+        assert!(
+            parse("x --json --sort pressure")
+                .unwrap()
+                .1
+                .needs_pressure_analysis()
+        );
+    }
+
+    #[test]
+    fn threshold_gates_are_inclusive_and_report_both_failures() {
+        let options = OutputOptions {
+            max_unfused: Some(2),
+            max_hazards: Some(3),
+            ..Default::default()
+        };
+        assert!(threshold_result(2, 3, &options).is_ok());
+        assert!(threshold_result(1, 0, &options).is_ok());
+        assert!(
+            threshold_result(3, 3, &options)
+                .unwrap_err()
+                .contains("--fail-on-unfused")
+        );
+        assert!(
+            threshold_result(2, 4, &options)
+                .unwrap_err()
+                .contains("--fail-on-hazards")
+        );
+        let both = threshold_result(3, 4, &options).unwrap_err();
+        assert!(both.contains("observed 3, maximum 2") && both.contains("observed 4, maximum 3"));
+        assert!(threshold_result(u64::MAX, u64::MAX, &OutputOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn gate_checks_candidate_binary_even_with_empty_function_selection() {
+        let path = std::env::temp_dir().join(format!(
+            "cargo-fma-gates-{}-{}.asm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Listing(PathBuf);
+        impl Drop for Listing {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let listing = Listing(path);
+        std::fs::write(
+            &listing.0,
+            concat!(
+                "; Assembly listing for method Test:Kernel() (FullOpts)\n",
+                "; Emitting BLENDED_CODE for generic X64 + VEX on Windows\n",
+                "0F59C1 mulps xmm0,xmm1\n",
+                "0F58C2 addps xmm0,xmm2\n",
+                "C5F458C2 vaddps ymm0,ymm1,ymm2\n",
+                "0F58C2 addps xmm0,xmm2\n",
+                "C3 ret\n",
+                "; Total bytes of code 14\n",
+            ),
+        )
+        .unwrap();
+        let config = AuditConfig {
+            sym: Some("no-such-method".into()),
+            ..Default::default()
+        };
+        let options = OutputOptions {
+            json: true,
+            max_unfused: Some(0),
+            max_hazards: Some(0),
+            ..Default::default()
+        };
+        let (output, gate) = audit_output_with_options(&listing.0, &config, &options).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(document["filtered_instructions"], 0);
+        assert_eq!(document["unfused_windowed_total"], 1);
+        assert_eq!(document["stats"]["hazards"]["sse_avx_hazards"], 2);
+        let error = gate.unwrap_err();
+        assert!(error.contains("--fail-on-unfused") && error.contains("--fail-on-hazards"));
+        // A self-diff has zero deltas but must still reject the candidate's
+        // absolute hazard and unfused counts.
+        let diff_config = AuditConfig {
+            diff: true,
+            ..Default::default()
+        };
+        let diff_options = OutputOptions {
+            baseline: Some(listing.0.clone()),
+            ..options
+        };
+        let (output, gate) =
+            audit_output_with_options(&listing.0, &diff_config, &diff_options).unwrap();
+        let report: model::diff::DiffReport = serde_json::from_str(&output).unwrap();
+        assert_eq!(report.summary.unfused.delta, 0);
+        assert_eq!(report.summary.hazards.delta, 0);
+        assert!(gate.is_err());
     }
 
     #[test]
