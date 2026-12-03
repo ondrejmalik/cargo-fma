@@ -1,0 +1,1075 @@
+//! Option A assembly viewer and static annotated fallback.
+//!
+//! Registered as a child of analyze so the opt-in inspector can reuse its
+//! exact instruction classifiers and CFG without changing the audit hot path.
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, MemorySize};
+use regex::Regex;
+
+use crate::audit::model::{AuditConfig, DbgHelpConfig, FunctionReport, LoadedImage, SymbolOrigin};
+
+/// Keep the bridge independent of the CLI fields introduced in the next issue.
+pub(in crate::audit) struct InspectOptions<'a> {
+    pub fma_obj: Option<&'a Path>,
+    pub mca: bool,
+    pub mcpu: &'a str,
+    pub fast_mode_hint: bool,
+    pub audit: &'a AuditConfig,
+}
+
+/// Resolve against precisely the filtered, sorted list supplied by the renderer.
+/// Exact names take precedence over a substring or regular expression.
+pub(in crate::audit) fn resolve_query<'a>(
+    ranked: &[&'a FunctionReport],
+    image_base: u64,
+    query: &str,
+) -> Result<&'a FunctionReport, String> {
+    let missing = || format!("no function matched '{query}'");
+    if let Some(rank) = query.strip_prefix('#') {
+        return rank
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| ranked.get(n).copied())
+            .ok_or_else(missing);
+    }
+    if let Some(hex) = query
+        .strip_prefix("0x")
+        .or_else(|| query.strip_prefix("0X"))
+    {
+        let rva =
+            u64::from_str_radix(hex, 16).map_err(|_| format!("invalid function RVA '{query}'"))?;
+        let va = image_base.checked_add(rva).ok_or_else(missing)?;
+        return ranked
+            .iter()
+            .copied()
+            .find(|f| f.start_va == va)
+            .ok_or_else(missing);
+    }
+    if query.trim_start_matches('~').is_empty() {
+        return Err(missing());
+    }
+    let names = |f: &'a FunctionReport| {
+        [
+            f.short_name.as_str(),
+            f.full_name.as_str(),
+            f.raw_name.as_str(),
+        ]
+    };
+    for exact in [true, false] {
+        if let Some(f) = ranked.iter().copied().find(|f| {
+            names(f).iter().any(|name| {
+                let name = name.trim_start_matches('~');
+                let query = query.trim_start_matches('~');
+                if exact {
+                    name == query
+                } else {
+                    name.contains(query)
+                }
+            })
+        }) {
+            return Ok(f);
+        }
+    }
+    let regex = Regex::new(query).map_err(|e| format!("invalid inspect regex '{query}': {e}"))?;
+    ranked
+        .iter()
+        .copied()
+        .find(|f| names(f).iter().any(|name| regex.is_match(name)))
+        .ok_or_else(missing)
+}
+
+fn native_symbol(function: &FunctionReport) -> bool {
+    matches!(
+        function.symbol_origin,
+        SymbolOrigin::Native | SymbolOrigin::Pdb
+    )
+}
+
+fn artifact(binary: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if !path.is_file() {
+            return Err(format!("assembly object not found: {}", path.display()));
+        }
+        return Ok(path.to_owned());
+    }
+    let sibling = binary.with_extension("fma.o");
+    Ok(if sibling.is_file() {
+        sibling
+    } else {
+        binary.to_owned()
+    })
+}
+
+fn bridge_args(
+    path: &Path,
+    function: &FunctionReport,
+    opts: &InspectOptions<'_>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        "asm".into(),
+        "--file".into(),
+        path.as_os_str().to_owned(),
+        "--intel".into(),
+    ];
+    if opts.mca {
+        // cargo-show-asm's -M value starts with a dash; '=' is required by its parser.
+        args.extend([
+            "--mca".into(),
+            format!("-M=-mcpu={}", opts.mcpu).into(),
+            "-M=-bottleneck-analysis".into(),
+        ]);
+    }
+    args.extend(["--".into(), function.short_name.clone().into()]);
+    args
+}
+
+// Quote for the native interactive shell (PowerShell on Windows, POSIX elsewhere).
+// The external process itself always receives OS strings directly, never shell text.
+fn quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:-=,".contains(&b))
+    {
+        return value.to_owned();
+    }
+    if cfg!(windows) {
+        format!("'{}'", value.replace('\'', "''"))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn command_line(args: &[std::ffi::OsString]) -> String {
+    let mut out = String::from("cargo");
+    for arg in args {
+        out.push(' ');
+        out.push_str(&quote(&arg.to_string_lossy()));
+    }
+    out
+}
+
+fn audit_command(binary: &Path, function: &FunctionReport, opts: &InspectOptions<'_>) -> String {
+    let mut args = vec!["fma".into(), "audit".into(), binary.as_os_str().to_owned()];
+    if let Some(pdb) = &opts.audit.pdb {
+        args.extend(["--pdb".into(), pdb.as_os_str().to_owned()]);
+    }
+    if let Some(dbghelp) = &opts.audit.dbghelp {
+        args.push("--dbghelp".into());
+        if let DbgHelpConfig::Explicit(path) = dbghelp {
+            args.push(path.as_os_str().to_owned());
+        }
+        if opts.audit.dbghelp_no_map {
+            args.push("--dbghelp-no-map".into());
+        }
+        if opts.audit.dbghelp_fuzzy {
+            args.push("--dbghelp-fuzzy".into());
+        }
+    }
+    if let Some(path) = opts.fma_obj {
+        args.extend(["--fma-obj".into(), path.as_os_str().to_owned()]);
+    }
+    args.extend([
+        "--inspect".into(),
+        function.short_name.trim_start_matches('~').into(),
+    ]);
+    command_line(&args)
+}
+
+fn fast_command(function: &FunctionReport, cpu: &str) -> String {
+    command_line(&[
+        "asm".into(),
+        "--release".into(),
+        format!("--target-cpu={cpu}").into(),
+        "-C=llvm-args=-fp-contract=fast".into(),
+        "--rust".into(),
+        "--intel".into(),
+        "--".into(),
+        function.short_name.clone().into(),
+    ])
+}
+
+/// The prototype prints commands for the first three displayed rows.
+pub(in crate::audit) fn print_asm_commands(
+    binary: &Path,
+    ranked: &[&FunctionReport],
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    let path = artifact(binary, opts.fma_obj)?;
+    let mut out = String::from("  Option A cargo-show-asm Commands (copy to run):\n");
+    for function in ranked.iter().take(3) {
+        let command = if native_symbol(function) {
+            command_line(&bridge_args(&path, function, opts))
+        } else {
+            audit_command(binary, function, opts)
+        };
+        let _ = writeln!(out, "    $ {command}");
+        if opts.fast_mode_hint && native_symbol(function) {
+            let _ = writeln!(out, "    $ {}", fast_command(function, opts.mcpu));
+        }
+    }
+    Ok(out)
+}
+
+/// Return an actual tool result, or a diagnostic explaining why we fall back.
+/// No target code is executed; only cargo-show-asm's static file mode is used.
+fn run_bridge(
+    path: &Path,
+    function: &FunctionReport,
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    let args = bridge_args(path, function, opts);
+    let output = Command::new("cargo")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("cargo asm could not start: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || stdout.trim().is_empty() {
+        let detail = stderr
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .or_else(|| stdout.lines().find(|line| !line.trim().is_empty()))
+            .unwrap_or("no assembly output");
+        return Err(format!("cargo asm ({}): {detail}", output.status));
+    }
+    let mut result = stdout.into_owned();
+    if !stderr.trim().is_empty() {
+        let _ = writeln!(result, "\n  cargo asm diagnostics:\n{stderr}");
+    }
+    Ok(result)
+}
+
+/// Inspect the selected function from the original audit image; the optional
+/// object is only passed to the symbol-aware external viewer. Its addresses
+/// cannot be assumed to match those of the linked binary.
+pub(in crate::audit) fn inspect_function(
+    binary: &Path,
+    image: &LoadedImage,
+    function: &FunctionReport,
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    inspect_with_bridge(binary, image, function, opts, run_bridge)
+}
+
+fn inspect_with_bridge(
+    binary: &Path,
+    image: &LoadedImage,
+    function: &FunctionReport,
+    opts: &InspectOptions<'_>,
+    bridge: impl FnOnce(&Path, &FunctionReport, &InspectOptions<'_>) -> Result<String, String>,
+) -> Result<String, String> {
+    let path = artifact(binary, opts.fma_obj)?;
+    let mut out = format!(
+        "=== cargo-fma audit --inspect: {} (rva=0x{:06x} | origin={:?}) ===\n",
+        binary.display(),
+        function
+            .start_va
+            .checked_sub(image.image_base)
+            .ok_or("function VA precedes image base")?,
+        function.symbol_origin,
+    );
+    if native_symbol(function) {
+        let _ = writeln!(
+            out,
+            "  [Option A] Spawning: {}",
+            command_line(&bridge_args(&path, function, opts))
+        );
+        match bridge(&path, function, opts) {
+            Ok(assembly) => {
+                if opts.mca {
+                    // Some cargo-show-asm versions accept but ignore MCA in file mode.
+                    out.push_str(
+                        "  MCA flags forwarded; use --mca-detail for built-in MCA results.\n",
+                    );
+                }
+                out.push_str(&assembly);
+                return Ok(out);
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    out,
+                    "  {error}\n  Hint: cargo install cargo-show-asm --features disasm"
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n"
+    );
+    out.push_str(&annotated_disassembly(
+        image,
+        function,
+        opts.audit.fma_window,
+    )?);
+    Ok(out)
+}
+
+fn string_hash(value: &str) -> u64 {
+    value.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn indexed_string(bytes: &[u8], hash: u64) -> Option<String> {
+    // Both ASCII and UTF-16LE index entries hash the logical UTF-8 bytes.
+    // Matching that hash prevents choosing an ASCII prefix of a wide literal.
+    // Bound the display, not the hash validation, and escape terminal controls.
+    let display = |value: &str| {
+        let truncated: String = value.chars().take(256).collect();
+        if truncated.len() < value.len() {
+            format!("# {truncated:?}...")
+        } else {
+            format!("# {value:?}")
+        }
+    };
+    if let Some(end) = bytes.iter().position(|&byte| byte == 0)
+        && let Ok(value) = std::str::from_utf8(&bytes[..end])
+        && !value.is_empty()
+        && string_hash(value) == hash
+    {
+        return Some(display(value));
+    }
+    let mut words = Vec::new();
+    for &pair in bytes.as_chunks::<2>().0 {
+        let word = u16::from_le_bytes(pair);
+        if word == 0 {
+            let value = String::from_utf16(&words).ok()?;
+            return (!value.is_empty() && string_hash(&value) == hash).then(|| display(&value));
+        }
+        words.push(word);
+    }
+    None
+}
+
+fn data_comment(image: &LoadedImage, instr: &Instruction) -> Option<String> {
+    if !instr.is_ip_rel_memory_operand() {
+        return None;
+    }
+    let va = instr.ip_rel_memory_address();
+    let (&base, section) = image.rdata_bytes.range(..=va).next_back()?;
+    let offset = usize::try_from(va.checked_sub(base)?).ok()?;
+    let bytes = section.get(offset..)?;
+    let size = instr.memory_size();
+    let width = match size.element_type() {
+        MemorySize::Float32 => 4,
+        MemorySize::Float64 => 8,
+        _ => {
+            return image
+                .rdata_strings
+                .get(&va)
+                .and_then(|&hash| indexed_string(bytes, hash));
+        }
+    };
+    let values = bytes.get(..size.size())?;
+    let count = values.len() / width;
+    if count == 0 {
+        return None;
+    }
+    let elements: Vec<_> = values
+        .chunks_exact(width)
+        .map(|part| {
+            if width == 4 {
+                format!(
+                    "{:?}",
+                    f32::from_le_bytes(part.try_into().expect("four-byte chunk"))
+                )
+            } else {
+                format!(
+                    "{:?}",
+                    f64::from_le_bytes(part.try_into().expect("eight-byte chunk"))
+                )
+            }
+        })
+        .collect();
+    let ty = if width == 4 { "f32" } else { "f64" };
+    Some(if count == 1 {
+        format!("# {ty} = {}", elements[0])
+    } else if elements.iter().all(|element| *element == elements[0]) {
+        format!("# {ty}x{count} = {}", elements[0])
+    } else {
+        format!("# {ty}x{count} = [{}]", elements.join(", "))
+    })
+}
+
+fn annotated_disassembly(
+    image: &LoadedImage,
+    function: &FunctionReport,
+    window: usize,
+) -> Result<String, String> {
+    let span = image
+        .functions
+        .iter()
+        .find(|span| span.start_va == function.start_va && span.end_va == function.end_va)
+        .ok_or_else(|| format!("function bytes unavailable at {:#x}", function.start_va))?;
+    let instructions: Vec<_> =
+        Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+    let annotations = instruction_annotations(&instructions, image, window);
+    let mut formatter = IntelFormatter::new();
+    let pressure = if let Some(pressure) = &function.pressure {
+        Some(pressure.clone())
+    } else {
+        // Inspect is opt-in; calculate pressure for this span only if the
+        // caller did not already request it in the whole-image audit.
+        super::Worker::new()
+            .analyze::<true>(image, span, window)?
+            .pressure
+    };
+    let mut out = format!(
+        "  {}: // {} insns",
+        function.short_name,
+        function.stats.total_instructions()
+    );
+    if let Some(p) = &pressure {
+        let _ = write!(
+            out,
+            " | Peak Vec={} (Loop {}) | Spills={} direct + {} folded",
+            p.peak_vec, p.loop_peak_vec, p.direct_spills, p.folded_spills
+        );
+    }
+    out.push('\n');
+    let mut text = String::new();
+    for (instr, annotation) in instructions.iter().zip(annotations) {
+        let offset = usize::try_from(
+            instr
+                .ip()
+                .checked_sub(span.start_va)
+                .ok_or("instruction VA precedes span")?,
+        )
+        .map_err(|_| "instruction offset overflow")?;
+        let bytes = span
+            .bytes
+            .get(
+                offset
+                    ..offset
+                        .checked_add(instr.len())
+                        .ok_or("instruction length overflow")?,
+            )
+            .ok_or("instruction bytes outside span")?;
+        if annotation.block_start {
+            let _ = writeln!(out, "  .L{:x}:", instr.ip());
+        }
+        let hex = bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.clear();
+        if instr.is_invalid() {
+            text.push_str("<invalid/inline data>");
+        } else {
+            formatter.format(instr, &mut text);
+        }
+        let _ = write!(out, "    0x{:016x}  {:<44} {:<46}", instr.ip(), hex, text);
+        if annotation.loop_depth != 0 {
+            let _ = write!(out, " [L{}]", annotation.loop_depth);
+        }
+        for tag in annotation.tags {
+            let _ = write!(out, " [{tag}]");
+        }
+        if let Some(comment) = data_comment(image, instr) {
+            let _ = write!(out, " {comment}");
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::model::FunctionSpan;
+
+    fn function(va: u64, name: &str, origin: SymbolOrigin) -> FunctionReport {
+        FunctionReport {
+            start_va: va,
+            end_va: va + 1,
+            short_name: name.into(),
+            full_name: name.into(),
+            raw_name: name.into(),
+            symbol_origin: origin,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queries_follow_ranking_and_image_base() {
+        let a = function(0x140001000, "math::transform", SymbolOrigin::Native);
+        let b = function(0x140002000, "~math::rotate", SymbolOrigin::DbgHelp);
+        let ranked = [&b, &a];
+        assert_eq!(
+            resolve_query(&ranked, 0x140000000, "#1").unwrap().start_va,
+            b.start_va
+        );
+        assert_eq!(
+            resolve_query(&ranked, 0x140000000, "0x1000")
+                .unwrap()
+                .start_va,
+            a.start_va
+        );
+        assert_eq!(
+            resolve_query(&ranked, 0x140000000, "transform")
+                .unwrap()
+                .start_va,
+            a.start_va
+        );
+        assert_eq!(
+            resolve_query(&ranked, 0x140000000, "math::rot.*")
+                .unwrap()
+                .start_va,
+            b.start_va
+        );
+        for bad in ["#0", "#3", "0x1001", "unknown", "", "~"] {
+            assert!(resolve_query(&ranked, 0x140000000, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn commands_keep_origins_flags_and_mca_parser_syntax() {
+        let a = function(1, "math::transform", SymbolOrigin::Pdb);
+        let b = function(2, "~math::rotate<T>", SymbolOrigin::DbgHelp);
+        let audit = AuditConfig {
+            dbghelp: Some(DbgHelpConfig::Auto),
+            dbghelp_fuzzy: true,
+            ..Default::default()
+        };
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: true,
+            mcpu: "znver2",
+            fast_mode_hint: true,
+            audit: &audit,
+        };
+        let commands = print_asm_commands(Path::new("a b.exe"), &[&a, &b], &opts).unwrap();
+        assert!(commands.contains("cargo asm --file 'a b.exe' --intel --mca -M=-mcpu=znver2 -M=-bottleneck-analysis -- math::transform"), "{commands}");
+        assert!(
+            commands.contains(
+                "cargo fma audit 'a b.exe' --dbghelp --dbghelp-fuzzy --inspect 'math::rotate<T>'"
+            ),
+            "{commands}"
+        );
+        assert!(commands.contains("cargo asm --release --target-cpu=znver2 -C=llvm-args=-fp-contract=fast --rust --intel -- math::transform"), "{commands}");
+        assert!(!commands.contains("~math"));
+    }
+
+    #[test]
+    fn annotated_fallback_shows_real_bytes_and_float_comment() {
+        // mulps xmm0, [rip + 0x19]; addps xmm1,xmm0; ret
+        let bytes = vec![0x0f, 0x59, 0x05, 0x19, 0, 0, 0, 0x0f, 0x58, 0xc8, 0xc3];
+        let mut image = LoadedImage::default();
+        image.functions.push(FunctionSpan {
+            start_va: 0x1000,
+            end_va: 0x100b,
+            bytes,
+            ..Default::default()
+        });
+        image
+            .rdata_bytes
+            .insert(0x1020, 0.5f32.to_le_bytes().repeat(4));
+        let mut f = function(0x1000, "sub_1000", SymbolOrigin::Synthetic);
+        f.end_va = 0x100b;
+        let out = annotated_disassembly(&image, &f, 8).unwrap();
+        assert!(
+            out.contains("0x0000000000001000") && out.contains("0f 59 05 19 00 00 00"),
+            "{out}"
+        );
+        assert!(
+            out.contains("mulps") && out.contains("[UNFUSED-FMA]") && out.contains("# f32x4 = 0.5"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn string_comments_use_original_data_not_hash() {
+        let instr = Decoder::with_ip(
+            64,
+            &[0x48, 0x8d, 0x05, 0x19, 0, 0, 0],
+            0x1000,
+            DecoderOptions::NONE,
+        )
+        .decode();
+        let mut image = LoadedImage::default();
+        image.rdata_strings.insert(0x1020, string_hash("transform"));
+        image.rdata_bytes.insert(0x1020, b"transform\0".to_vec());
+        assert_eq!(
+            data_comment(&image, &instr).as_deref(),
+            Some("# \"transform\"")
+        );
+        image.rdata_strings.insert(0x1020, string_hash("rotate"));
+        image.rdata_bytes.insert(
+            0x1020,
+            "rotate"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        );
+        assert_eq!(
+            data_comment(&image, &instr).as_deref(),
+            Some("# \"rotate\"")
+        );
+        image.rdata_strings.insert(0x1020, string_hash("日本語"));
+        image.rdata_bytes.insert(
+            0x1020,
+            "日本語"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        );
+        assert_eq!(
+            data_comment(&image, &instr).as_deref(),
+            Some("# \"日本語\"")
+        );
+    }
+
+    #[test]
+    fn bridge_success_and_failure_preserve_origin_and_fallback() {
+        let audit = AuditConfig::default();
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: true,
+            mcpu: "znver2",
+            fast_mode_hint: false,
+            audit: &audit,
+        };
+        let image = LoadedImage {
+            image_base: 0x1000,
+            functions: vec![FunctionSpan {
+                start_va: 0x1000,
+                end_va: 0x1001,
+                bytes: vec![0xc3],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut f = function(0x1000, "math::transform", SymbolOrigin::Pdb);
+        let binary = Path::new("example.exe");
+        let output = inspect_with_bridge(binary, &image, &f, &opts, |path, selected, _| {
+            assert_eq!(path, binary);
+            assert_eq!(selected.short_name, "math::transform");
+            Ok("actual external assembly\n".into())
+        })
+        .unwrap();
+        assert!(output.contains("origin=Pdb") && output.contains("actual external assembly"));
+        assert!(output.contains("MCA flags forwarded") && !output.contains("Option A Fallback"));
+        let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+            Err("cargo asm requires disasm feature".into())
+        })
+        .unwrap();
+        assert!(output.contains("cargo asm requires disasm feature"));
+        assert!(output.contains("cargo install cargo-show-asm --features disasm"));
+        assert!(
+            output.contains("Option A Fallback")
+                && output.contains("ret")
+                && output.contains("Peak Vec=0")
+        );
+        f.symbol_origin = SymbolOrigin::RyuJit;
+        // This path must not invoke cargo at all.
+        let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+            panic!("RyuJIT must use the built-in disassembler");
+        })
+        .unwrap();
+        assert!(output.contains("origin=RyuJit") && !output.contains("Spawning:"));
+        assert_eq!(inspect_function(binary, &image, &f, &opts).unwrap(), output);
+    }
+
+    #[test]
+    fn selects_only_the_matching_sibling_or_explicit_object() {
+        let dir = std::env::temp_dir().join(format!(
+            "cargo-fma-inspect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(dir);
+        let binary = scratch.0.join("program.exe");
+        let sibling = scratch.0.join("program.fma.o");
+        let unrelated = scratch.0.join("unrelated.fma.o");
+        std::fs::write(&unrelated, []).unwrap();
+        assert_eq!(artifact(&binary, None).unwrap(), binary);
+        std::fs::write(&sibling, []).unwrap();
+        assert_eq!(artifact(&binary, None).unwrap(), sibling);
+        assert_eq!(artifact(&binary, Some(&unrelated)).unwrap(), unrelated);
+        assert!(artifact(&binary, Some(&scratch.0.join("missing.o"))).is_err());
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InstructionAnnotation {
+    loop_depth: usize,
+    block_start: bool,
+    tags: Vec<&'static str>,
+}
+
+/// Cold analysis of the selected span, using the same classification and CFG
+/// primitives as the audit. No annotation state is retained by ordinary audits.
+fn instruction_annotations(
+    instructions: &[iced_x86::Instruction],
+    image: &super::LoadedImage,
+    fma_window: usize,
+) -> Vec<InstructionAnnotation> {
+    use super::{
+        AnalysisStats, Encoding, IsaGen, MemMode, OpClass, SimdInstruction, SimdWidth,
+        basic_blocks, callee_save_sites, classify_op, explicit_stack_access, fp_precision,
+        instruction_encoding, instruction_isa, is_div_sqrt, is_fma, is_gpr_vec_transfer,
+        is_internal_target, is_padding, mark_loops, memory_mode, record_fma, scalar_stack_op,
+        simd_width, wide_avx,
+    };
+    use iced_x86::{
+        CpuidFeature, EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpKind,
+    };
+
+    let mut annotations = vec![InstructionAnnotation::default(); instructions.len()];
+    let mut blocks = basic_blocks(instructions, true);
+    mark_loops(&mut blocks);
+    for block in &blocks {
+        annotations[block.start].block_start = true;
+        for annotation in &mut annotations[block.start..block.end] {
+            annotation.loop_depth = block.loop_depth;
+        }
+    }
+
+    let (save_sites, _, _, _) = callee_save_sites(instructions, &blocks, image.abi);
+    let mut factory = InstructionInfoFactory::new();
+    let mut mul_defs = [None; 32];
+    let mut stats = AnalysisStats::default();
+    for (index, instr) in instructions.iter().enumerate() {
+        let tags = &mut annotations[index].tags;
+        if instr.is_invalid() {
+            mul_defs.fill(None);
+            continue;
+        }
+        if instr.flow_control() != FlowControl::Next {
+            mul_defs.fill(None);
+        }
+        if is_padding(instr.mnemonic()) {
+            continue;
+        }
+
+        if instruction_isa(instr) == IsaGen::V3 {
+            tags.push("V3");
+        }
+        if instr.encoding() == EncodingKind::EVEX {
+            tags.push("EVEX");
+        }
+
+        let width = simd_width(instr);
+        let info = factory.info(instr);
+        let op = if let (Some(width), Some(enc)) = (width, instruction_encoding(instr)) {
+            let precision = fp_precision(instr.mnemonic());
+            let class = classify_op(instr, precision);
+            let simd = SimdInstruction {
+                width,
+                op: class,
+                mem: memory_mode(info),
+                enc,
+                precision,
+            };
+            // record_fma tracks both adjacency and windowed dependencies, with
+            // precise register alias, operand access and clobber semantics.
+            let before = (
+                stats.unfused.adjacent_total(),
+                stats.unfused.windowed_total(),
+            );
+            record_fma(
+                instr,
+                info,
+                &mut stats,
+                &mut mul_defs,
+                simd,
+                index,
+                fma_window,
+            );
+            if before
+                != (
+                    stats.unfused.adjacent_total(),
+                    stats.unfused.windowed_total(),
+                )
+            {
+                tags.push("UNFUSED-FMA");
+            }
+
+            // Classical VEX FMA3 requires FMA; EVEX three-operand FMA
+            // variants may instead require an AVX-512 feature. Do not label
+            // four-register FMA4 or the special four-vector AVX-512 forms.
+            if is_fma(instr.mnemonic())
+                && (instr.cpuid_features().contains(&CpuidFeature::FMA)
+                    || (enc == Encoding::Evex
+                        && instr.op_count() == 3
+                        && !matches!(
+                            instr.mnemonic(),
+                            Mnemonic::V4fmaddps
+                                | Mnemonic::V4fmaddss
+                                | Mnemonic::V4fnmaddps
+                                | Mnemonic::V4fnmaddss
+                        )))
+            {
+                tags.push("FMA3");
+            }
+            if class == OpClass::ZeroIdiom {
+                tags.push("ZERO-IDIOM");
+            }
+            if is_div_sqrt(instr.mnemonic()) {
+                tags.push("DIV/SQRT");
+            }
+            if is_gpr_vec_transfer(instr.mnemonic())
+                && (0..instr.op_count())
+                    .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_gpr())
+            {
+                tags.push("GPR<->VEC");
+            }
+            Some(class)
+        } else {
+            if width.is_some() || instr.is_save_restore_instruction() {
+                mul_defs.fill(None);
+            }
+            scalar_stack_op(instr)
+        };
+
+        if !save_sites[index]
+            && explicit_stack_access(instr)
+            && memory_mode(info) == MemMode::StackSpill
+        {
+            match op {
+                Some(OpClass::Move) => tags.push("SPILL"),
+                Some(OpClass::FpArith | OpClass::IntArith | OpClass::Logic | OpClass::CmpCvt) => {
+                    tags.push("FOLDED-SPILL");
+                }
+                _ => {}
+            }
+        }
+
+        match instr.mnemonic() {
+            Mnemonic::Vzeroupper => {
+                for def in &mut mul_defs {
+                    if def.is_some_and(|d| matches!(d.width, SimdWidth::W256 | SimdWidth::W512)) {
+                        *def = None;
+                    }
+                }
+            }
+            Mnemonic::Vzeroall => mul_defs.fill(None),
+            _ => {}
+        }
+    }
+
+    // Match avx_hazards: a block's last state-changing instruction determines
+    // its output, or it passes through its input. Seed all locally dirty
+    // blocks, including disconnected code, then join predecessor states by OR.
+    let clears_upper = |instr: &iced_x86::Instruction| {
+        instr.is_invalid() || matches!(instr.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall)
+    };
+    let mut incoming = vec![false; blocks.len()];
+    let mut work = Vec::new();
+    let transfers: Vec<_> = blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let transfer = instructions[block.start..block.end]
+                .iter()
+                .rev()
+                .find_map(|instr| {
+                    if clears_upper(instr) {
+                        Some(false)
+                    } else if wide_avx(instr) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                });
+            if transfer == Some(true) {
+                work.push(index);
+            }
+            transfer
+        })
+        .collect();
+    while let Some(index) = work.pop() {
+        for successor in blocks[index].successors.into_iter().flatten() {
+            if !incoming[successor] {
+                incoming[successor] = true;
+                if transfers[successor].is_none() {
+                    work.push(successor);
+                }
+            }
+        }
+    }
+
+    // Once the fixed point is known, tag each hazard site exactly once.
+    for (index, block) in blocks.iter().enumerate() {
+        let mut dirty = incoming[index];
+        for (instr, annotation) in instructions[block.start..block.end]
+            .iter()
+            .zip(&mut annotations[block.start..block.end])
+        {
+            if clears_upper(instr) {
+                dirty = false;
+                continue;
+            }
+            if dirty {
+                let legacy_sse = instr.encoding() == EncodingKind::Legacy
+                    && simd_width(instr).is_some_and(|width| width != SimdWidth::Mask);
+                let external_call = match instr.flow_control() {
+                    FlowControl::IndirectCall => true,
+                    FlowControl::Call => {
+                        let target = instr.near_branch_target();
+                        image.iat_thunks.contains_key(&target) || !is_internal_target(image, target)
+                    }
+                    _ => false,
+                };
+                if legacy_sse || external_call || instr.flow_control() == FlowControl::Return {
+                    annotation.tags.push("SSE-AVX-HAZARD");
+                }
+            }
+            dirty |= wide_avx(instr);
+        }
+    }
+    annotations
+}
+
+#[cfg(test)]
+mod annotation_tests {
+    use super::instruction_annotations;
+    use crate::audit::model::{CallAbi, LoadedImage};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    fn annotations(bytes: &[u8], abi: CallAbi, window: usize) -> Vec<super::InstructionAnnotation> {
+        let instructions: Vec<_> = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        instruction_annotations(
+            &instructions,
+            &LoadedImage {
+                abi,
+                ..LoadedImage::default()
+            },
+            window,
+        )
+    }
+
+    #[test]
+    fn loop_depth_and_block_starts_match_analyzer_cfg() {
+        // nop; outer: nop; inner: dec eax; jnz inner; dec ecx; jnz outer; ret
+        let code = [
+            0x90, 0x90, 0xff, 0xc8, 0x75, 0xfc, 0xff, 0xc9, 0x75, 0xf7, 0xc3,
+        ];
+        let a = annotations(&code, CallAbi::SysV, 8);
+        assert_eq!(
+            a.iter().map(|x| x.loop_depth).collect::<Vec<_>>(),
+            [0, 1, 2, 2, 1, 1, 0]
+        );
+        assert_eq!(
+            a.iter().map(|x| x.block_start).collect::<Vec<_>>(),
+            [true, true, true, false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn annotations_distinguish_fma_spill_zero_and_transfer() {
+        let code = [
+            0xc5, 0xfc, 0x58, 0xc1, // vaddps ymm0,ymm0,ymm1
+            0x0f, 0x59, 0x4c, 0x24, 0x20, // mulps xmm1,[rsp+32]
+            0x90, // nop
+            0x0f, 0x58, 0xca, // addps xmm1,xmm2
+            0x0f, 0x29, 0x4c, 0x24, 0x20, // movaps [rsp+32],xmm1
+            0xc5, 0xf8, 0x77, // vzeroupper
+            0xc5, 0xf8, 0x57, 0xc0, // vxorps xmm0,xmm0,xmm0
+            0xc4, 0xe2, 0x75, 0xa8, 0xc2, // vfmadd213ps ymm0,ymm1,ymm2
+            0xc5, 0xfd, 0xd7, 0xc1, // vpmovmskb eax,ymm1
+            0x0f, 0x5e, 0xc1, // divps xmm0,xmm1
+            0xc3,
+        ];
+        let a = annotations(&code, CallAbi::SysV, 8);
+        assert!(a[0].tags.contains(&"V3"));
+        assert!(a[1].tags.contains(&"FOLDED-SPILL"));
+        assert!(a[1].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(!a[1].tags.contains(&"UNFUSED-FMA"));
+        assert!(a[3].tags.contains(&"UNFUSED-FMA"));
+        assert!(a[4].tags.contains(&"SPILL"));
+        assert!(!a[4].tags.contains(&"FOLDED-SPILL"));
+        assert!(!a[5].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(a[6].tags.contains(&"ZERO-IDIOM"));
+        assert!(a[7].tags.contains(&"FMA3"));
+        assert!(a[8].tags.contains(&"GPR<->VEC"));
+        assert!(a[9].tags.contains(&"DIV/SQRT"));
+        let narrow = annotations(&code, CallAbi::SysV, 1);
+        assert!(!narrow[3].tags.contains(&"UNFUSED-FMA"));
+    }
+
+    #[test]
+    fn branch_join_hazard_clears_and_counts_each_site_once() {
+        // test eax,eax; jz join; vaddps ymm0,ymm0,ymm1;
+        // join: addps xmm0,xmm1; vzeroupper; addps xmm0,xmm1; ret
+        let code = [
+            0x85, 0xc0, 0x74, 0x04, 0xc5, 0xfc, 0x58, 0xc1, 0x0f, 0x58, 0xc1, 0xc5, 0xf8, 0x77,
+            0x0f, 0x58, 0xc1, 0xc3,
+        ];
+        let a = annotations(&code, CallAbi::SysV, 8);
+        let sites: Vec<_> = a
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| x.tags.contains(&"SSE-AVX-HAZARD").then_some(i))
+            .collect();
+        assert_eq!(sites, [3]);
+    }
+
+    #[test]
+    fn loop_backedge_propagates_dirty_state_to_earlier_instruction() {
+        // loop: addps xmm0,xmm1; vaddps ymm0,ymm0,ymm1; jnz loop; ret
+        let code = [0x0f, 0x58, 0xc1, 0xc5, 0xfc, 0x58, 0xc1, 0x75, 0xf7, 0xc3];
+        let a = annotations(&code, CallAbi::SysV, 8);
+        assert!(a[0].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(a[3].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(!a[1].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(!a[2].tags.contains(&"SSE-AVX-HAZARD"));
+        assert_eq!(a[0].loop_depth, 1);
+        assert_eq!(a[3].loop_depth, 0);
+    }
+
+    #[test]
+    fn matched_nonvolatile_save_and_restore_are_not_spills() {
+        // sub rsp,40; movaps [rsp+16],xmm6; add rsp,0;
+        // movaps xmm6,[rsp+16]; add rsp,40; ret
+        let code = [
+            0x48, 0x83, 0xec, 0x28, 0x0f, 0x29, 0x74, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x00, 0x0f,
+            0x28, 0x74, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ];
+        let win = annotations(&code, CallAbi::Win64, 8);
+        let sysv = annotations(&code, CallAbi::SysV, 8);
+        for i in [1, 3] {
+            assert!(!win[i].tags.contains(&"SPILL"));
+            assert!(sysv[i].tags.contains(&"SPILL"));
+        }
+    }
+
+    #[test]
+    fn evex_and_clobber_annotations_are_exact() {
+        // mulps xmm0,xmm1; xorps xmm0,xmm0; addps xmm0,xmm1;
+        // vaddps zmm0,zmm0,zmm1; ret
+        let code = [
+            0x0f, 0x59, 0xc1, 0x0f, 0x57, 0xc0, 0x0f, 0x58, 0xc1, 0x62, 0xf1, 0x7c, 0x48, 0x58,
+            0xc1, 0xc3,
+        ];
+        let a = annotations(&code, CallAbi::SysV, 8);
+        assert!(a[1].tags.contains(&"ZERO-IDIOM"));
+        assert!(!a[2].tags.contains(&"UNFUSED-FMA"));
+        assert!(a[3].tags.contains(&"EVEX"));
+        assert!(!a[3].tags.contains(&"V3"));
+        assert!(a[4].tags.contains(&"SSE-AVX-HAZARD"));
+    }
+}
