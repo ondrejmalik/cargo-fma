@@ -604,13 +604,24 @@ fn frame_setup(instr: &Instruction) -> bool {
                 && instr.memory_index() == Register::None))
 }
 
-fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, u64)> {
+fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, Register, i64)> {
     if !matches!(
         instr.mnemonic(),
-        Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Vmovaps | Mnemonic::Vmovups
+        Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+            | Mnemonic::Vmovdqa32
+            | Mnemonic::Vmovdqa64
+            | Mnemonic::Vmovdqu32
+            | Mnemonic::Vmovdqu64
     ) || instr.op_count() != 2
         || instr.has_op_mask()
-        || instr.memory_base() != Register::RSP
+        || !matches!(instr.memory_base(), Register::RSP | Register::RBP)
         || instr.memory_index() != Register::None
         || matches!(instr.segment_prefix(), Register::FS | Register::GS)
     {
@@ -622,7 +633,33 @@ fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, u64)> 
         && instr.op_kind(reg) == OpKind::Register
         && r.is_xmm()
         && (6..16).contains(&r.number()))
-    .then_some((r, instr.memory_displacement64()))
+    .then_some((r, instr.memory_base(), instr.memory_displacement64() as i64))
+}
+
+fn is_sub_rsp_rax(instr: &Instruction) -> bool {
+    instr.mnemonic() == Mnemonic::Sub
+        && instr.op_count() == 2
+        && instr.op0_kind() == OpKind::Register
+        && instr.op0_register() == Register::RSP
+        && instr.op1_kind() == OpKind::Register
+        && instr.op1_register() == Register::RAX
+}
+
+fn mov_rax_imm(instr: &Instruction) -> Option<i64> {
+    if instr.mnemonic() == Mnemonic::Mov
+        && instr.op_count() == 2
+        && instr.op0_kind() == OpKind::Register
+        && matches!(instr.op0_register(), Register::EAX | Register::RAX)
+        && matches!(
+            instr.op1_kind(),
+            OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+        )
+    {
+        let value = instr.immediate(1) as i64;
+        (value > 0).then_some(value)
+    } else {
+        None
+    }
 }
 
 /// A proven additive RSP change, including zero. None means no known
@@ -671,18 +708,35 @@ fn stack_adjust(instr: &Instruction) -> Option<i64> {
 struct StackState {
     sp: Option<i64>,
     bp: Option<i64>,
+    /// Immediate allocation size loaded into EAX/RAX for a Win64 `__chkstk` probe.
+    chkstk_size: Option<i64>,
+    /// True only on the single fallthrough instruction immediately after a direct `Call`.
+    after_chkstk_call: bool,
 }
 
 impl StackState {
     const ENTRY: Self = Self {
         sp: Some(0),
         bp: None,
+        chkstk_size: None,
+        after_chkstk_call: false,
     };
 
+    fn base_coord(self, base: Register) -> Option<i64> {
+        match base {
+            Register::RSP => self.sp,
+            Register::RBP => self.bp,
+            _ => None,
+        }
+    }
+
     fn join(self, other: Self) -> Self {
+        let same_probe = self.chkstk_size == other.chkstk_size;
         Self {
             sp: if self.sp == other.sp { self.sp } else { None },
             bp: if self.bp == other.bp { self.bp } else { None },
+            chkstk_size: if same_probe { self.chkstk_size } else { None },
+            after_chkstk_call: same_probe && self.after_chkstk_call && other.after_chkstk_call,
         }
     }
 
@@ -690,14 +744,40 @@ impl StackState {
         if instr.is_invalid() {
             self.sp = None;
             self.bp = None;
+            self.chkstk_size = None;
+            self.after_chkstk_call = false;
             return;
         }
         // A call's return address is balanced by the callee on the local
         // fallthrough edge. RBP is nonvolatile under both supported ABIs.
-        if matches!(
-            instr.flow_control(),
-            FlowControl::Call | FlowControl::IndirectCall
-        ) {
+        // Win64 `__chkstk` preserves RAX across the probe call so the
+        // immediately following `sub rsp, rax` subtracts the proven size.
+        match instr.flow_control() {
+            FlowControl::Call => {
+                self.after_chkstk_call = self.chkstk_size.is_some();
+                return;
+            }
+            FlowControl::IndirectCall => {
+                self.chkstk_size = None;
+                self.after_chkstk_call = false;
+                return;
+            }
+            _ => {}
+        }
+        let was_after_chkstk = self.after_chkstk_call;
+        self.after_chkstk_call = false;
+        if was_after_chkstk
+            && is_sub_rsp_rax(instr)
+            && let Some(size) = self.chkstk_size.take()
+        {
+            self.sp = self.sp.map(|sp| sp.wrapping_sub(size));
+            return;
+        }
+        if was_after_chkstk {
+            self.chkstk_size = None;
+        }
+        if let Some(size) = mov_rax_imm(instr) {
+            self.chkstk_size = Some(size);
             return;
         }
         if frame_setup(instr) {
@@ -740,6 +820,7 @@ impl StackState {
             match used.register().full_register() {
                 Register::RBP => self.bp = None,
                 Register::RSP if delta.is_none() => self.sp = None,
+                Register::RAX => self.chkstk_size = None,
                 _ => {}
             }
         }
@@ -794,37 +875,63 @@ fn callee_save_sites(
     let mut state = StackState::ENTRY;
     let mut factory = InstructionInfoFactory::new();
     let nv = callee_saved_gpr(abi);
-    for (i, instr) in instructions.iter().enumerate().take(entry.end) {
-        if instr.flow_control() != FlowControl::Next || instr.is_invalid() {
-            break;
-        }
-        frame |= frame_setup(instr);
-        if instr.mnemonic() == Mnemonic::Push
-            && instr.op0_kind() == OpKind::Register
-            && instr.op0_register().is_gpr64()
-        {
-            let bit = register_bit(instr.op0_register());
-            if bit & nv != 0
-                && candidates & bit == 0
-                && let Some(sp) = state.sp
-                && let Some(delta) = stack_adjust(instr)
+    let mut scan_prologue = |range: std::ops::Range<usize>,
+                             state: &mut StackState,
+                             factory: &mut InstructionInfoFactory| {
+        for i in range {
+            let instr = &instructions[i];
+            if instr.flow_control() != FlowControl::Next || instr.is_invalid() {
+                break;
+            }
+            frame |= frame_setup(instr);
+            if instr.mnemonic() == Mnemonic::Push
+                && instr.op0_kind() == OpKind::Register
+                && instr.op0_register().is_gpr64()
             {
-                saves.push((i, bit, sp.wrapping_add(delta)));
-                candidates |= bit;
+                let bit = register_bit(instr.op0_register());
+                if bit & nv != 0
+                    && candidates & bit == 0
+                    && let Some(sp) = state.sp
+                    && let Some(delta) = stack_adjust(instr)
+                {
+                    saves.push((i, bit, sp.wrapping_add(delta)));
+                    candidates |= bit;
+                }
+            }
+            if abi == CallAbi::Win64
+                && let Some((r, base, offset)) = xmm_save_restore(instr, true)
+            {
+                let bit = register_bit(r);
+                if candidates & bit == 0
+                    && let Some(coord) = state.base_coord(base)
+                {
+                    saves.push((i, bit, coord.wrapping_add(offset)));
+                    candidates |= bit;
+                }
+            }
+            state.step(instr, factory);
+        }
+    };
+    scan_prologue(entry.start..entry.end, &mut state, &mut factory);
+    // Win64 frames >= 4 KB emit `mov eax, imm; call __chkstk; sub rsp, rax`
+    // before setting up the frame pointer and saving nonvolatile XMM registers.
+    if abi == CallAbi::Win64 && entry.end > entry.start {
+        let last = &instructions[entry.end - 1];
+        if last.flow_control() == FlowControl::Call && !last.is_invalid() {
+            state.step(last, &mut factory);
+            if state.after_chkstk_call
+                && let Some(next_idx) = entry.successors[1]
+                && blocks[next_idx].predecessors.len() == 1
+                && blocks[next_idx].start < blocks[next_idx].end
+                && is_sub_rsp_rax(&instructions[blocks[next_idx].start])
+            {
+                scan_prologue(
+                    blocks[next_idx].start..blocks[next_idx].end,
+                    &mut state,
+                    &mut factory,
+                );
             }
         }
-        if abi == CallAbi::Win64
-            && let Some((r, offset)) = xmm_save_restore(instr, true)
-        {
-            let bit = register_bit(r);
-            if candidates & bit == 0
-                && let Some(sp) = state.sp
-            {
-                saves.push((i, bit, sp.wrapping_add(offset as i64)));
-                candidates |= bit;
-            }
-        }
-        state.step(instr, &mut factory);
     }
     if saves.is_empty() {
         return (excluded, gpr, xmm, frame);
@@ -861,10 +968,10 @@ fn callee_save_sites(
             } else if instr.mnemonic() == Mnemonic::Leave && frame {
                 state.bp.map(|bp| (register_bit(Register::RBP), bp))
             } else if abi == CallAbi::Win64 {
-                xmm_save_restore(instr, false).and_then(|(r, offset)| {
+                xmm_save_restore(instr, false).and_then(|(r, base, offset)| {
                     state
-                        .sp
-                        .map(|sp| (register_bit(r), sp.wrapping_add(offset as i64)))
+                        .base_coord(base)
+                        .map(|coord| (register_bit(r), coord.wrapping_add(offset)))
                 })
             } else {
                 None
@@ -3151,7 +3258,7 @@ mod tests {
             );
             let mut state = StackState {
                 sp: Some(-40),
-                bp: None,
+                ..StackState::ENTRY
             };
             state.step(&decode(adjustment), &mut factory);
             assert_eq!(state.sp, None, "{adjustment:02x?}");
@@ -3219,6 +3326,62 @@ mod tests {
             bytes.extend(epilogue);
             assert_eq!(pressure_for(&bytes, CallAbi::SysV).nv_gpr_used, 1);
         }
+    }
+
+    #[test]
+    fn win64_chkstk_rbp_movdqa_callee_saves_are_excluded() {
+        // Real LLVM Win64 large-frame prologue/epilogue pattern:
+        // push rbp
+        // mov eax, 0x2000
+        // call rel32 (__chkstk)
+        // sub rsp, rax
+        // lea rbp, [rsp+0x80]
+        // movdqa [rbp+0x1f70], xmm15
+        // movdqa [rbp+0x1f60], xmm6
+        // movaps xmm15, [rbp+0x1f70]
+        // movaps xmm6, [rbp+0x1f60]
+        // lea rsp, [rbp+0x1f80]
+        // pop rbp
+        // ret
+        let code = [
+            0x55, // push rbp
+            0xb8, 0x00, 0x20, 0x00, 0x00, // mov eax, 0x2000
+            0xe8, 0x00, 0x10, 0x00, 0x00, // call __chkstk
+            0x48, 0x29, 0xc4, // sub rsp, rax
+            0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, // lea rbp, [rsp+0x80]
+            0x66, 0x44, 0x0f, 0x7f, 0xbd, 0x70, 0x1f, 0x00,
+            0x00, // movdqa [rbp+0x1f70], xmm15
+            0x66, 0x0f, 0x7f, 0xb5, 0x60, 0x1f, 0x00, 0x00, // movdqa [rbp+0x1f60], xmm6
+            0x44, 0x0f, 0x28, 0xbd, 0x70, 0x1f, 0x00, 0x00, // movaps xmm15, [rbp+0x1f70]
+            0x0f, 0x28, 0xb5, 0x60, 0x1f, 0x00, 0x00, // movaps xmm6, [rbp+0x1f60]
+            0x48, 0x8d, 0xa5, 0x80, 0x1f, 0x00, 0x00, // lea rsp, [rbp+0x1f80]
+            0x5d, // pop rbp
+            0xc3, // ret
+        ];
+        let win = pressure_for(&code, CallAbi::Win64);
+        assert_eq!(
+            (win.nv_gpr_used, win.nv_xmm_used, win.direct_spills),
+            (1, 2, 0)
+        );
+        // SysV has no nonvolatile XMM registers: the four XMM stack ops remain spills.
+        let sysv = pressure_for(&code, CallAbi::SysV);
+        assert_eq!(
+            (sysv.nv_gpr_used, sysv.nv_xmm_used, sysv.direct_spills),
+            (1, 0, 4)
+        );
+        // Without a preceding immediate probe call, `sub rsp, rax` still invalidates RSP.
+        let no_probe = [
+            0x55, // push rbp
+            0x48, 0x29, 0xc4, // sub rsp, rax (unknown)
+            0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, // lea rbp, [rsp+0x80]
+            0x66, 0x0f, 0x7f, 0xb5, 0x60, 0x1f, 0x00, 0x00, // movdqa [rbp+0x1f60], xmm6
+            0x0f, 0x28, 0xb5, 0x60, 0x1f, 0x00, 0x00, // movaps xmm6, [rbp+0x1f60]
+            0x48, 0x8d, 0xa5, 0x80, 0x1f, 0x00, 0x00, // lea rsp, [rbp+0x1f80]
+            0x5d, // pop rbp
+            0xc3, // ret
+        ];
+        let unknown = pressure_for(&no_probe, CallAbi::Win64);
+        assert_eq!((unknown.nv_xmm_used, unknown.direct_spills), (0, 2));
     }
 
     #[test]
