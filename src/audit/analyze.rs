@@ -19,29 +19,36 @@ pub(super) fn analyze_image(
     config: &AuditConfig,
 ) -> Result<AuditReport, String> {
     let start = Instant::now();
-    let results: Vec<(FunctionReport, Option<(u64, u64)>)> = image
+    // Collect reports directly: each contains a dense SIMD tensor. Avoid
+    // moving every large report into a second allocation during aggregation.
+    let functions: Vec<FunctionReport> = image
         .functions
         .par_iter()
         .map_init(Worker::new, |worker, span| {
-            worker.analyze(image, span, config)
+            if config.pressure {
+                worker.analyze::<true>(image, span, config.fma_window)
+            } else {
+                worker.analyze::<false>(image, span, config.fma_window)
+            }
         })
         .collect::<Result<_, _>>()?;
     let mut stats = AnalysisStats::default();
-    let mut functions = Vec::with_capacity(results.len());
-    let mut first_invalid = None;
-    for (function, invalid) in results {
+    for function in &functions {
         stats.merge(&function.stats);
-        if first_invalid.is_none() {
-            first_invalid = invalid;
-        }
-        functions.push(function);
     }
-    if let Some((ip, start_va)) = first_invalid
-        && stats.total_instructions() == 0
-    {
-        return Err(format!(
-            "No valid x86-64 instructions decoded (first invalid instruction at {ip:#x} in function {start_va:#x})"
-        ));
+    if stats.total_instructions() == 0 {
+        // Native spans can include inline data. Only an entirely empty audit
+        // needs the first invalid address; recover it on this cold path.
+        for span in &image.functions {
+            let decoder = Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE);
+            if let Some(instr) = decoder.into_iter().find(Instruction::is_invalid) {
+                return Err(format!(
+                    "No valid x86-64 instructions decoded (first invalid instruction at {:#x} in function {:#x})",
+                    instr.ip(),
+                    span.start_va
+                ));
+            }
+        }
     }
     let text_bytes = if image.text_sections.is_empty() {
         image
@@ -97,12 +104,12 @@ impl Worker {
         }
     }
 
-    fn analyze(
+    fn analyze<const PRESSURE: bool>(
         &mut self,
         image: &LoadedImage,
         span: &FunctionSpan,
-        config: &AuditConfig,
-    ) -> Result<(FunctionReport, Option<(u64, u64)>), String> {
+        window: usize,
+    ) -> Result<FunctionReport, String> {
         // Native PE64/ELF/COFF .text spans can legitimately embed inline switch
         // jump tables and byte lookup tables (e.g., MSVC/CRT codegen). Degrade
         // gracefully on invalid bytes in native images while keeping strict
@@ -112,19 +119,15 @@ impl Worker {
             BinaryFormat::Pe64 | BinaryFormat::Elf | BinaryFormat::Coff
         );
         self.instructions.clear();
-        let mut first_invalid = None;
         let mut decoder = Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE);
         while decoder.can_decode() {
             let instr = decoder.decode();
-            if instr.is_invalid() {
-                if !allow_inline_data {
-                    return Err(format!(
-                        "Invalid or truncated x86-64 instruction at {:#x} in function {:#x}",
-                        instr.ip(),
-                        span.start_va
-                    ));
-                }
-                first_invalid.get_or_insert((instr.ip(), span.start_va));
+            if instr.is_invalid() && !allow_inline_data {
+                return Err(format!(
+                    "Invalid or truncated x86-64 instruction at {:#x} in function {:#x}",
+                    instr.ip(),
+                    span.start_va
+                ));
             }
             self.instructions.push(instr);
         }
@@ -132,8 +135,8 @@ impl Worker {
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
         let mut excluded = 0;
-        if config.pressure {
-            blocks = basic_blocks(&self.instructions);
+        if PRESSURE {
+            blocks = basic_blocks(&self.instructions, true);
             mark_loops(&mut blocks);
             let (sites, gpr, xmm, frame) =
                 callee_save_sites(&self.instructions, &blocks, image.abi);
@@ -181,7 +184,7 @@ impl Worker {
                 };
                 has_wide_avx |= matches!(enc, Encoding::Vex | Encoding::Evex)
                     && matches!(width, SimdWidth::W256 | SimdWidth::W512);
-                if config.pressure {
+                if PRESSURE {
                     self.effects[position] = instruction_liveness(instr, info, image.abi, excluded);
                     if !save_sites[position]
                         && explicit_stack_access(instr)
@@ -198,12 +201,12 @@ impl Worker {
                     &mut mul_defs,
                     simd,
                     position,
-                    config.fma_window,
+                    window,
                 );
                 record_expensive(instr, info, op, &mut domains, &mut stats);
             } else {
                 stats.record_instruction(isa, None);
-                if config.pressure {
+                if PRESSURE {
                     let info = self.factory.info(instr);
                     self.effects[position] = instruction_liveness(instr, info, image.abi, excluded);
                     if !save_sites[position]
@@ -239,13 +242,13 @@ impl Worker {
                 _ => {}
             }
         }
-        let pressure = (config.pressure && stats.total_instructions() != 0).then(|| {
+        let pressure = (PRESSURE && stats.total_instructions() != 0).then(|| {
             register_pressure(&self.effects, &blocks, &mut pressure);
             pressure
         });
         if has_wide_avx {
-            if !config.pressure {
-                blocks = basic_blocks(&self.instructions);
+            if !PRESSURE {
+                blocks = basic_blocks(&self.instructions, false);
             }
             stats.hazards.sse_avx_hazards = avx_hazards(&self.instructions, &blocks, image);
         }
@@ -263,20 +266,17 @@ impl Worker {
         let raw_name = raw_name
             .cloned()
             .unwrap_or_else(|| format!("sub_{:x}", span.start_va));
-        Ok((
-            FunctionReport {
-                start_va: span.start_va,
-                end_va: span.end_va,
-                full_name: raw_name.clone(),
-                short_name: raw_name.clone(),
-                raw_name,
-                symbol_origin,
-                stats,
-                pressure,
-                ..FunctionReport::default()
-            },
-            first_invalid,
-        ))
+        Ok(FunctionReport {
+            start_va: span.start_va,
+            end_va: span.end_va,
+            full_name: raw_name.clone(),
+            short_name: raw_name.clone(),
+            raw_name,
+            symbol_origin,
+            stats,
+            pressure,
+            ..FunctionReport::default()
+        })
     }
 }
 
@@ -291,7 +291,7 @@ struct BasicBlock {
     loop_depth: usize,
 }
 
-fn basic_blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
+fn basic_blocks(instructions: &[Instruction], need_predecessors: bool) -> Vec<BasicBlock> {
     if instructions.is_empty() {
         return Vec::new();
     }
@@ -355,8 +355,10 @@ fn basic_blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
             }
         }
         blocks[index].successors = successors;
-        for successor in successors.into_iter().flatten() {
-            blocks[successor].predecessors.push(index);
+        if need_predecessors {
+            for successor in successors.into_iter().flatten() {
+                blocks[successor].predecessors.push(index);
+            }
         }
     }
     blocks
@@ -607,8 +609,10 @@ fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, u64)> 
         instr.mnemonic(),
         Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Vmovaps | Mnemonic::Vmovups
     ) || instr.op_count() != 2
+        || instr.has_op_mask()
         || instr.memory_base() != Register::RSP
         || instr.memory_index() != Register::None
+        || matches!(instr.segment_prefix(), Register::FS | Register::GS)
     {
         return None;
     }
@@ -649,6 +653,129 @@ fn stack_adjust(instr: &Instruction) -> i64 {
     i64::from(instr.stack_pointer_increment())
 }
 
+/// Stack offsets relative to the function's entry RSP. Unknown values stay
+/// unknown at joins; a frame-pointer reset can recover a known stack offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StackState {
+    sp: Option<i64>,
+    bp: Option<i64>,
+}
+
+impl StackState {
+    const ENTRY: Self = Self {
+        sp: Some(0),
+        bp: None,
+    };
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            sp: if self.sp == other.sp { self.sp } else { None },
+            bp: if self.bp == other.bp { self.bp } else { None },
+        }
+    }
+
+    fn step(&mut self, instr: &Instruction, factory: &mut InstructionInfoFactory) {
+        if instr.is_invalid() {
+            self.sp = None;
+            self.bp = None;
+            return;
+        }
+        // A call's return address is balanced by the callee on the local
+        // fallthrough edge. RBP is nonvolatile under both supported ABIs.
+        if matches!(
+            instr.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            return;
+        }
+        if frame_setup(instr) {
+            let delta = if instr.mnemonic() == Mnemonic::Lea {
+                instr.memory_displacement64() as i64
+            } else {
+                0
+            };
+            self.bp = self.sp.map(|sp| sp.wrapping_add(delta));
+            return;
+        }
+        if instr.op0_kind() == OpKind::Register
+            && instr.op0_register() == Register::RSP
+            && ((instr.mnemonic() == Mnemonic::Lea
+                && instr.memory_base() == Register::RBP
+                && instr.memory_index() == Register::None)
+                || (instr.mnemonic() == Mnemonic::Mov
+                    && instr.op1_kind() == OpKind::Register
+                    && instr.op1_register() == Register::RBP))
+        {
+            let delta = if instr.mnemonic() == Mnemonic::Lea {
+                instr.memory_displacement64() as i64
+            } else {
+                0
+            };
+            self.sp = self.bp.map(|bp| bp.wrapping_add(delta));
+            return;
+        }
+        if instr.mnemonic() == Mnemonic::Leave {
+            self.sp = self.bp.map(|bp| bp.wrapping_add(8));
+            self.bp = None;
+            return;
+        }
+        let delta = stack_adjust(instr);
+        let info = factory.info(instr);
+        for used in info.used_registers() {
+            if !writes(used.access()) {
+                continue;
+            }
+            match used.register().full_register() {
+                Register::RBP => self.bp = None,
+                Register::RSP => {
+                    // Known constant adjustments (including push/pop) are
+                    // invertible. POP RSP and ENTER replace the stack value.
+                    if (instr.mnemonic() == Mnemonic::Pop && instr.op0_register() == Register::RSP)
+                        || instr.mnemonic() == Mnemonic::Enter
+                        || (delta == 0
+                            && !(instr.mnemonic() == Mnemonic::Lea
+                                && instr.op0_register() == Register::RSP
+                                && instr.memory_base() == Register::RSP
+                                && instr.memory_index() == Register::None))
+                    {
+                        self.sp = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sp = self.sp.map(|sp| sp.wrapping_add(delta));
+    }
+}
+
+fn stack_entries(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    factory: &mut InstructionInfoFactory,
+) -> Vec<Option<StackState>> {
+    let mut entries = vec![None; blocks.len()];
+    if blocks.is_empty() {
+        return entries;
+    }
+    entries[0] = Some(StackState::ENTRY);
+    let mut pending = vec![0];
+    while let Some(index) = pending.pop() {
+        let block = &blocks[index];
+        let mut state = entries[index].expect("queued block has an entry state");
+        for instr in &instructions[block.start..block.end] {
+            state.step(instr, factory);
+        }
+        for successor in block.successors.into_iter().flatten() {
+            let next = entries[successor].map_or(state, |previous| previous.join(state));
+            if entries[successor] != Some(next) {
+                entries[successor] = Some(next);
+                pending.push(successor);
+            }
+        }
+    }
+    entries
+}
+
 fn callee_save_sites(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
@@ -663,17 +790,24 @@ fn callee_save_sites(
     };
     let mut saves = Vec::new();
     let mut candidates = 0u64;
-    let mut sp = 0i64;
+    let mut state = StackState::ENTRY;
+    let mut factory = InstructionInfoFactory::new();
     let nv = callee_saved_gpr(abi);
     for (i, instr) in instructions.iter().enumerate().take(entry.end) {
         if instr.flow_control() != FlowControl::Next || instr.is_invalid() {
             break;
         }
         frame |= frame_setup(instr);
-        if instr.mnemonic() == Mnemonic::Push && instr.op0_kind() == OpKind::Register {
+        if instr.mnemonic() == Mnemonic::Push
+            && instr.op0_kind() == OpKind::Register
+            && instr.op0_register().is_gpr64()
+        {
             let bit = register_bit(instr.op0_register());
-            if bit & nv != 0 && candidates & bit == 0 {
-                saves.push((i, bit, Some(sp.wrapping_add(stack_adjust(instr)))));
+            if bit & nv != 0
+                && candidates & bit == 0
+                && let Some(sp) = state.sp
+            {
+                saves.push((i, bit, sp.wrapping_add(stack_adjust(instr))));
                 candidates |= bit;
             }
         }
@@ -681,47 +815,66 @@ fn callee_save_sites(
             && let Some((r, offset)) = xmm_save_restore(instr, true)
         {
             let bit = register_bit(r);
-            if candidates & bit == 0 {
-                saves.push((i, bit, Some(sp.wrapping_add(offset as i64))));
+            if candidates & bit == 0
+                && let Some(sp) = state.sp
+            {
+                saves.push((i, bit, sp.wrapping_add(offset as i64)));
                 candidates |= bit;
             }
         }
-        sp = sp.wrapping_add(stack_adjust(instr));
+        state.step(instr, &mut factory);
     }
     if saves.is_empty() {
         return (excluded, gpr, xmm, frame);
     }
-    for block in blocks {
+    let entries = stack_entries(instructions, blocks, &mut factory);
+    let mut before = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
         if instructions[block.end - 1].flow_control() != FlowControl::Return {
             continue;
         }
-        // Walk from RET backwards with RSP normalized to its entry value.
-        let mut sp = 0i64;
+        // Recover the stack coordinates before each instruction from the
+        // entry-state dataflow. Unlike reversing an ADD, reversing a frame
+        // reset (LEA RSP,[RBP+disp] or LEAVE) has no unique inverse.
+        let Some(mut state) = entries[index] else {
+            continue;
+        };
+        before.clear();
+        for instr in &instructions[block.start..block.end - 1] {
+            before.push(state);
+            state.step(instr, &mut factory);
+        }
+        if state.sp != Some(0) {
+            continue;
+        }
         let mut restored = 0u64;
         for i in (block.start..block.end - 1).rev() {
             let instr = &instructions[i];
-            sp = sp.wrapping_sub(stack_adjust(instr));
-            let restore =
-                if instr.mnemonic() == Mnemonic::Pop && instr.op0_kind() == OpKind::Register {
-                    Some((register_bit(instr.op0_register()), Some(sp)))
-                } else if instr.mnemonic() == Mnemonic::Leave && frame {
-                    Some((register_bit(Register::RBP), None))
-                } else if abi == CallAbi::Win64 {
-                    xmm_save_restore(instr, false)
-                        .map(|(r, offset)| (register_bit(r), Some(sp.wrapping_add(offset as i64))))
-                } else {
-                    None
-                };
+            let state = before[i - block.start];
+            let restore = if instr.mnemonic() == Mnemonic::Pop
+                && instr.op0_kind() == OpKind::Register
+                && instr.op0_register().is_gpr64()
+            {
+                state.sp.map(|sp| (register_bit(instr.op0_register()), sp))
+            } else if instr.mnemonic() == Mnemonic::Leave && frame {
+                state.bp.map(|bp| (register_bit(Register::RBP), bp))
+            } else if abi == CallAbi::Win64 {
+                xmm_save_restore(instr, false).and_then(|(r, offset)| {
+                    state
+                        .sp
+                        .map(|sp| (register_bit(r), sp.wrapping_add(offset as i64)))
+                })
+            } else {
+                None
+            };
             if let Some((bit, offset)) = restore {
                 // Only the last matching restore in each exit is an epilogue.
                 if bit == 0 || restored & bit != 0 {
                     continue;
                 }
-                if let Some(&(save, _, _)) = saves.iter().find(|&&(_, b, o)| {
-                    b == bit
-                        && (o == offset
-                            || (offset.is_none() && instr.mnemonic() == Mnemonic::Leave))
-                }) {
+                if let Some(&(save, _, _)) =
+                    saves.iter().find(|&&(_, b, o)| b == bit && o == offset)
+                {
                     restored |= bit;
                     excluded[save] = true;
                     excluded[i] = true;
@@ -2835,7 +2988,7 @@ mod tests {
         let instrs: Vec<_> = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE)
             .into_iter()
             .collect();
-        let mut blocks = basic_blocks(&instrs);
+        let mut blocks = basic_blocks(&instrs, true);
         mark_loops(&mut blocks);
         assert_eq!(
             blocks.iter().map(|b| b.loop_depth).collect::<Vec<_>>(),
@@ -2880,7 +3033,7 @@ mod tests {
         let instrs: Vec<_> = Decoder::new(64, &code, DecoderOptions::NONE)
             .into_iter()
             .collect();
-        let mut blocks = basic_blocks(&instrs);
+        let mut blocks = basic_blocks(&instrs, true);
         mark_loops(&mut blocks);
         assert_eq!(
             blocks.iter().map(|b| b.loop_depth).collect::<Vec<_>>(),
@@ -2899,7 +3052,7 @@ mod tests {
         let instrs: Vec<_> = Decoder::new(64, &code, DecoderOptions::NONE)
             .into_iter()
             .collect();
-        let mut blocks = basic_blocks(&instrs);
+        let mut blocks = basic_blocks(&instrs, true);
         mark_loops(&mut blocks);
         assert!(blocks.len() > 512);
         assert_eq!(blocks.first().unwrap().loop_depth, 0);
@@ -2947,6 +3100,97 @@ mod tests {
             CallAbi::Win64,
         );
         assert_eq!((unmatched.nv_xmm_used, unmatched.direct_spills), (0, 2));
+    }
+
+    #[test]
+    fn frame_relative_epilogues_match_proven_stack_slots() {
+        // push rbp; sub rsp,64; lea rbp,[rsp+32]; save/restore xmm6
+        // at [rsp+16]; lea rsp,[rbp+32]; pop rbp; ret.
+        let code = [
+            0x55, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x0f, 0x29, 0x74, 0x24,
+            0x10, 0x0f, 0x28, 0x74, 0x24, 0x10, 0x48, 0x8d, 0x65, 0x20, 0x5d, 0xc3,
+        ];
+        let win = pressure_for(&code, CallAbi::Win64);
+        assert_eq!(
+            (win.nv_gpr_used, win.nv_xmm_used, win.direct_spills),
+            (1, 1, 0)
+        );
+        let sysv = pressure_for(&code, CallAbi::SysV);
+        assert_eq!(
+            (sysv.nv_gpr_used, sysv.nv_xmm_used, sysv.direct_spills),
+            (1, 0, 2)
+        );
+
+        // Split the entry and epilogue at a call. Its return address must
+        // not shift the stack slot on the fallthrough edge.
+        let mut with_call = code[..15].to_vec();
+        with_call.extend([0xe8, 0x00, 0x10, 0x00, 0x00]);
+        with_call.extend(&code[15..]);
+        let win = pressure_for(&with_call, CallAbi::Win64);
+        assert_eq!(
+            (win.nv_gpr_used, win.nv_xmm_used, win.direct_spills),
+            (1, 1, 0)
+        );
+
+        // An unknown dynamic stack adjustment prevents matching a restore
+        // at RSP until the frame anchor recovers a known coordinate.
+        let mut dynamic = code[..15].to_vec();
+        dynamic.extend([0x48, 0x29, 0xc4]); // sub rsp,rax
+        dynamic.extend([0x48, 0x8d, 0x65, 0xe0]); // lea rsp,[rbp-32]
+        dynamic.extend(&code[15..]);
+        let win = pressure_for(&dynamic, CallAbi::Win64);
+        assert_eq!(
+            (win.nv_gpr_used, win.nv_xmm_used, win.direct_spills),
+            (1, 1, 0)
+        );
+        let mut unknown = code[..15].to_vec();
+        unknown.extend([0x48, 0x29, 0xc4]);
+        unknown.extend(&code[15..]);
+        let win = pressure_for(&unknown, CallAbi::Win64);
+        assert_eq!(
+            (win.nv_gpr_used, win.nv_xmm_used, win.direct_spills),
+            (1, 0, 2)
+        );
+
+        // Conventional SysV frame, LEAVE and MOV RSP,RBP variants.
+        for epilogue in [&[0xc9, 0xc3][..], &[0x48, 0x89, 0xec, 0x5d, 0xc3]] {
+            let mut bytes = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20];
+            bytes.extend(epilogue);
+            assert_eq!(pressure_for(&bytes, CallAbi::SysV).nv_gpr_used, 1);
+        }
+    }
+
+    #[test]
+    fn masked_evex_moves_are_not_full_nonvolatile_saves() {
+        for (opcode_store, opcode_load) in [(0x29, 0x28), (0x11, 0x10)] {
+            for (save_mask, restore_mask, expected) in [
+                (0x08, 0x08, (1, 0)),
+                (0x09, 0x09, (0, 2)),
+                (0x08, 0x09, (0, 2)),
+                (0x09, 0x08, (0, 2)),
+                (0x08, 0x89, (0, 2)),
+            ] {
+                let store = [0x62, 0xf1, 0x7c, save_mask, opcode_store, 0x74, 0x24, 0x01];
+                let load = [
+                    0x62,
+                    0xf1,
+                    0x7c,
+                    restore_mask,
+                    opcode_load,
+                    0x74,
+                    0x24,
+                    0x01,
+                ];
+                assert!(decode(&store).op1_register().is_xmm());
+                assert!(decode(&load).op0_register().is_xmm());
+                let mut bytes = vec![0x48, 0x83, 0xec, 0x28];
+                bytes.extend(store);
+                bytes.extend(load);
+                bytes.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+                let p = pressure_for(&bytes, CallAbi::Win64);
+                assert_eq!((p.nv_xmm_used, p.direct_spills), expected, "{bytes:02x?}");
+            }
+        }
     }
 
     #[test]
