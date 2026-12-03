@@ -827,6 +827,10 @@ pub struct AuditConfig {
     pub sym: Option<String>,
     pub crate_prefix: Option<String>,
     pub sort: SortKey,
+    /// Request static per-function CFG and register-pressure metrics.
+    /// Ordinary audits do not need to pay for this optional analysis.
+    #[serde(default)]
+    pub pressure: bool,
 }
 
 impl Default for AuditConfig {
@@ -838,6 +842,7 @@ impl Default for AuditConfig {
             sym: None,
             crate_prefix: None,
             sort: SortKey::default(),
+            pressure: false,
         }
     }
 }
