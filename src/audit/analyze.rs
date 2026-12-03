@@ -167,6 +167,9 @@ impl Worker {
             }
             self.instructions.push(instr);
         }
+        let detect_saves = !PRESSURE
+            && image.abi == CallAbi::Win64
+            && may_save_nonvolatile_xmm(&self.instructions);
         let mut blocks = Vec::new();
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
@@ -191,6 +194,10 @@ impl Worker {
             };
             self.effects.clear();
             self.effects.resize(self.instructions.len(), (0, 0));
+        }
+        if detect_saves {
+            blocks = basic_blocks(&self.instructions, true);
+            save_sites = callee_save_sites(&self.instructions, &blocks, image.abi).0;
         }
         let mut has_wide_avx = false;
         let mut stats = AnalysisStats::default();
@@ -219,7 +226,15 @@ impl Worker {
                 let simd = SimdInstruction {
                     width,
                     op,
-                    mem: memory_mode(info),
+                    mem: if save_sites.get(position).copied().unwrap_or(false) {
+                        if instr.op0_kind() == OpKind::Memory {
+                            MemMode::MemStore
+                        } else {
+                            MemMode::MemLoad
+                        }
+                    } else {
+                        memory_mode(info)
+                    },
                     enc,
                     precision,
                 };
@@ -288,7 +303,7 @@ impl Worker {
             pressure
         });
         if has_wide_avx {
-            if !PRESSURE {
+            if !PRESSURE && !detect_saves {
                 blocks = basic_blocks(&self.instructions, false);
             }
             stats.hazards.sse_avx_hazards = avx_hazards(&self.instructions, &blocks, image);
@@ -745,6 +760,35 @@ fn frame_setup(instr: &Instruction) -> bool {
                 && instr.op1_kind() == OpKind::Memory
                 && instr.memory_base() == Register::RSP
                 && instr.memory_index() == Register::None))
+}
+
+// The detector only considers stores in the entry block and the immediate
+// fallthrough after a possible __chkstk call. Scan those prefixes without a CFG.
+fn may_save_nonvolatile_xmm(instructions: &[Instruction]) -> bool {
+    let is_candidate = |instr: &Instruction| {
+        instr.op0_kind() == OpKind::Memory
+            && matches!(instr.memory_base(), Register::RSP | Register::RBP)
+            && xmm_save_restore(instr, true).is_some()
+    };
+    let mut remaining = instructions.iter();
+    while let Some(instr) = remaining.next() {
+        match instr.flow_control() {
+            FlowControl::Next if !instr.is_invalid() => {
+                if is_candidate(instr) {
+                    return true;
+                }
+            }
+            FlowControl::Call if remaining.as_slice().first().is_some_and(is_sub_rsp_rax) => {
+                return remaining
+                    .take_while(|instr| {
+                        !instr.is_invalid() && instr.flow_control() == FlowControl::Next
+                    })
+                    .any(is_candidate);
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, Register, i64)> {
@@ -1472,6 +1516,9 @@ fn record_fma(
             SimdWidth::W512 => stats.fma.w512 += 1,
             SimdWidth::Mask => return,
         }
+        if is_fma3(instr) {
+            stats.fma.fma3_by_width[width as usize] += 1;
+        }
         *stats
             .fma
             .by_mnemonic
@@ -2061,6 +2108,17 @@ fn is_scalar(mn: Mnemonic) -> bool {
             | Mnemonic::Vmovsh
             | Mnemonic::Vucomish
     )
+}
+
+/// Three-operand VEX and EVEX fused multiply-add forms.
+fn is_fma3(instr: &Instruction) -> bool {
+    is_fma(instr.mnemonic())
+        && instr.op_count() == 3
+        && matches!(instr.encoding(), EncodingKind::VEX | EncodingKind::EVEX)
+        && !matches!(
+            instr.mnemonic(),
+            Mnemonic::V4fmaddps | Mnemonic::V4fmaddss | Mnemonic::V4fnmaddps | Mnemonic::V4fnmaddss
+        )
 }
 
 fn is_fma(mn: Mnemonic) -> bool {
@@ -3528,6 +3586,32 @@ mod tests {
             (sysv.nv_gpr_used, sysv.nv_xmm_used, sysv.direct_spills),
             (1, 0, 4)
         );
+        for (abi, expected) in [(CallAbi::Win64, [2, 2, 0]), (CallAbi::SysV, [0, 0, 4])] {
+            let image = LoadedImage {
+                abi,
+                ..image(&[&code])
+            };
+            let plain = analyze_image(&image, &AuditConfig::default()).unwrap();
+            let with_pressure = analyze_image(
+                &image,
+                &AuditConfig {
+                    pressure: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(plain.stats.simd.tensor(), with_pressure.stats.simd.tensor());
+            assert_eq!(
+                [MemMode::MemLoad, MemMode::MemStore, MemMode::StackSpill].map(|mem| cell(
+                    &plain.stats,
+                    SimdWidth::W128,
+                    OpClass::Move,
+                    mem,
+                    Encoding::Legacy
+                )),
+                expected
+            );
+        }
         // Without a preceding immediate probe call, `sub rsp, rax` still invalidates RSP.
         let no_probe = [
             0x55, // push rbp

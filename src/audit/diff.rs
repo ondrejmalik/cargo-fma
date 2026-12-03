@@ -778,6 +778,32 @@ mod tests {
         let a = make_report(&[&fma3]);
         let b = make_report(&[&fma3, &fma4]);
         let c = make_report(&[&fma3, &fma4, &extra_fma3]);
+        let wide_vex = [0xc4, 0xe2, 0x75, 0xa8, 0xc2]; // vfmadd213ps ymm
+        let evex = [0x62, 0xf2, 0x75, 0x48, 0xb8, 0xc2]; // vfmadd231ps zmm
+        let complex = [0x62, 0xf6, 0x76, 0x48, 0x56, 0xc2]; // vfmaddcph zmm
+        let four_vectors = [0x62, 0xf2, 0x5f, 0x48, 0x9a, 0x00]; // v4fmaddps
+        let mixed = make_report(&[
+            &fma3,
+            &fma4,
+            &extra_fma3,
+            &wide_vex,
+            &evex,
+            &complex,
+            &four_vectors,
+        ]);
+        assert_eq!(mixed.stats.fma.total(), 7);
+        assert_eq!(mixed.stats.fma.fma3_by_width, [1, 1, 1, 2]);
+        let text = crate::audit::render::render_report(&mixed, &AuditConfig::default()).unwrap();
+        assert!(text.contains("FMA3 TOTAL         : 5 "));
+        assert!(text.contains("[scalar=1, 128b=1, 256b=1, 512b=2]"));
+        let json = crate::audit::render::render_json(&mixed, &AuditConfig::default()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["fma3_total"], 5);
+        assert_eq!(
+            json["stats"]["fma"]["fma3_by_width"],
+            serde_json::json!([1, 1, 1, 2])
+        );
+        assert_eq!(json["stats"]["fma"]["w128"], 2);
         assert_eq!(b.stats.fma.by_mnemonic.get("vfmaddps"), Some(&1));
         assert_eq!(b.stats.fma.total(), 2);
         let d = DiffReport::compare(&a, &b);
@@ -884,6 +910,8 @@ mod tests {
         let mut b = function(10, "kernel", "kernel", SymbolOrigin::Pdb, 1);
         a.stats.fma.w128 = 4;
         b.stats.fma.w512 = 1;
+        a.stats.fma.fma3_by_width[SimdWidth::W128 as usize] = 4;
+        b.stats.fma.fma3_by_width[SimdWidth::W512 as usize] = 1;
         a.stats.fma.by_mnemonic.insert("vfmadd132ps".into(), 4);
         b.stats.fma.by_mnemonic.insert("vfmadd231ps".into(), 1);
         a.stats.unfused.windowed[1] = 3;

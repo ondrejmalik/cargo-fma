@@ -15,12 +15,12 @@ use super::model::{BinaryFormat, CallAbi, FunctionSpan, LoadedImage, TextSection
 type Range = (u64, u64);
 
 /// Read a supported binary or a JIT disassembly without executing it.
-pub(super) fn load_image(path: &Path) -> Result<LoadedImage, String> {
+pub(super) fn load_image(path: &Path, require_jit_footer: bool) -> Result<LoadedImage, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    load_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    load_bytes(&bytes, require_jit_footer).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn load_bytes(bytes: &[u8]) -> Result<LoadedImage, String> {
+fn load_bytes(bytes: &[u8], require_jit_footer: bool) -> Result<LoadedImage, String> {
     let (format, abi) = match FileKind::parse(bytes) {
         Ok(FileKind::Pe64) => (BinaryFormat::Pe64, CallAbi::Win64),
         Ok(FileKind::Elf64) => (BinaryFormat::Elf, CallAbi::SysV),
@@ -37,7 +37,7 @@ fn load_bytes(bytes: &[u8]) -> Result<LoadedImage, String> {
             {
                 return Err("Malformed x86-64 binary header".into());
             }
-            return load_jit(bytes);
+            return load_jit(bytes, require_jit_footer);
         }
     };
     let file = File::parse(bytes).map_err(|e| format!("Invalid binary: {e}"))?;
@@ -838,7 +838,7 @@ fn unicode_printable(ch: char) -> bool {
         && scalar & 0xffff < 0xfffe
 }
 
-fn load_jit(bytes: &[u8]) -> Result<LoadedImage, String> {
+fn load_jit(bytes: &[u8], require_footer: bool) -> Result<LoadedImage, String> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| "Unsupported binary or non-UTF-8 JIT dump")?;
     let mut image = LoadedImage {
@@ -850,11 +850,22 @@ fn load_jit(bytes: &[u8]) -> Result<LoadedImage, String> {
     let mut next_va = image.image_base;
     let mut pending_alignment = false;
     let mut in_rwd = false;
+    let finish_without_footer = |method: (String, Vec<u8>),
+                                 image: &mut LoadedImage,
+                                 next_va: &mut u64| {
+        if require_footer {
+            return Err(format!(
+                "RyuJIT method {}: missing '; Total bytes of code' footer required by --fail-on-*",
+                method.0
+            ));
+        }
+        finish_jit(method, image, next_va)
+    };
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if let Some(name) = line.strip_prefix("; Assembly listing for method ") {
             if let Some(method) = current.take() {
-                finish_jit(method, &mut image, &mut next_va)?;
+                finish_without_footer(method, &mut image, &mut next_va)?;
             }
             if name.trim().is_empty() {
                 return Err("Empty RyuJIT method name".into());
@@ -988,7 +999,7 @@ fn load_jit(bytes: &[u8]) -> Result<LoadedImage, String> {
         pending_alignment = alignment.is_some();
     }
     if let Some(method) = current {
-        finish_jit(method, &mut image, &mut next_va)?;
+        finish_without_footer(method, &mut image, &mut next_va)?;
     }
     if image.functions.is_empty() {
         return Err(
@@ -1163,7 +1174,7 @@ mod tests {
 
     #[test]
     fn coff_rebases_sections_and_splits_symbols() {
-        let image = load_bytes(&coff_fixture()).unwrap();
+        let image = load_bytes(&coff_fixture(), false).unwrap();
         assert_eq!(
             (image.format, image.abi),
             (BinaryFormat::Coff, CallAbi::Win64)
@@ -1282,7 +1293,7 @@ mod tests {
 
     #[test]
     fn pe_chains_exports_and_imports() {
-        let image = load_bytes(&pe_fixture()).unwrap();
+        let image = load_bytes(&pe_fixture(), false).unwrap();
         let base = 0x140000000;
         assert_eq!(
             (image.format, image.abi, image.image_base, image.image_size),
@@ -1313,7 +1324,7 @@ mod tests {
         assert_spans(&image);
         let mut cyclic = pe_fixture();
         w32(&mut cyclic, 0x820, 0x3010);
-        assert!(load_bytes(&cyclic).unwrap_err().contains("Cyclic"));
+        assert!(load_bytes(&cyclic, false).unwrap_err().contains("Cyclic"));
     }
 
     struct ElfSection<'a> {
@@ -1507,7 +1518,7 @@ mod tests {
 
     #[test]
     fn elf_fdes_symbols_leaf_calls_and_cet_plt_are_mapped() {
-        let image = load_bytes(&elf_fixture()).unwrap();
+        let image = load_bytes(&elf_fixture(), false).unwrap();
         assert_eq!(
             (image.format, image.abi),
             (BinaryFormat::Elf, CallAbi::SysV)
@@ -1581,7 +1592,7 @@ G_M000_IG03: ;; offset=0x0015\n\
 G_M001_IG03: ;; offset=0x000f\n\
        C3 ret\n\
 ; Total bytes of code 16\n";
-        let image = load_bytes(dump).unwrap();
+        let image = load_bytes(dump, false).unwrap();
         assert_eq!(
             (image.format, image.abi),
             (BinaryFormat::RyuJit, CallAbi::Win64)
@@ -1616,12 +1627,12 @@ G_M001_IG03: ;; offset=0x000f\n\
             b"; Assembly listing for method Bad\nC3 align [1 bytes for IG02]\n",
             b"; Assembly listing for method Bad\n90 align [1 bytes for IG02]\nG_M000_IG02: ;; offset=0x1000\nC3 ret\n",
         ] {
-            assert!(load_bytes(bytes).is_err(), "{bytes:?}");
+            assert!(load_bytes(bytes, false).is_err(), "{bytes:?}");
         }
         let mut overflow = pe_fixture();
         w64(&mut overflow, 0x98 + 24, u64::MAX - 0x800);
         assert!(
-            load_bytes(&overflow)
+            load_bytes(&overflow, false)
                 .unwrap_err()
                 .contains("PE section address overflow")
         );
@@ -1638,13 +1649,13 @@ G_M001_IG03: ;; offset=0x000f\n\
         overflow[table + 16] = 2;
         w32(&mut overflow, table + 18, 4);
         assert!(
-            load_bytes(&overflow)
+            load_bytes(&overflow, false)
                 .unwrap_err()
                 .contains("PE symbol address overflow")
         );
         for fixture in [coff_fixture(), pe_fixture(), elf_fixture()] {
             for len in (0..fixture.len()).step_by(7) {
-                let _ = load_bytes(&fixture[..len]);
+                let _ = load_bytes(&fixture[..len], false);
             }
         }
     }
@@ -1662,7 +1673,7 @@ G_M000_IG02: ;; offset=0x0007\n\
 RWD00 dd 00000007h ; case G_M000_IG02\n\
       dd 00000000h ; case G_M000_IG01\n\
 ; Total bytes of code 8\n";
-        let image = load_bytes(dump).unwrap();
+        let image = load_bytes(dump, false).unwrap();
         let function = &image.functions[0];
         assert_eq!(
             function.bytes,
@@ -1678,7 +1689,7 @@ RWD00 dd 00000007h ; case G_M000_IG02\n\
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn loads_own_native_binary_without_running_it() {
         let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let image = load_bytes(&bytes).unwrap();
+        let image = load_bytes(&bytes, false).unwrap();
         assert_eq!(
             image.format,
             if cfg!(windows) {

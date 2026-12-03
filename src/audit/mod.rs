@@ -388,11 +388,12 @@ fn symbol_options(config: &AuditConfig) -> SymbolOptions {
 fn load_report(
     path: &Path,
     config: &AuditConfig,
+    require_jit_footer: bool,
 ) -> Result<(model::LoadedImage, model::AuditReport), String> {
     if !path.is_file() {
         return Err(format!("binary not found: {}", path.display()));
     }
-    let image = loader::load_image(path)?;
+    let image = loader::load_image(path, require_jit_footer)?;
     // The CFG pass is opt-in. Ranking by spills/pressure and rolling up spills
     // need it even when the user has not requested the pressure columns.
     let mut report = if !config.pressure && config.needs_pressure_analysis() {
@@ -411,7 +412,7 @@ fn load_report(
 
 #[cfg(test)]
 fn analyze_report(path: &Path, config: &AuditConfig) -> Result<model::AuditReport, String> {
-    load_report(path, config).map(|(_, report)| report)
+    load_report(path, config, false).map(|(_, report)| report)
 }
 
 fn inspect_options(config: &AuditConfig) -> inspect::InspectOptions<'_> {
@@ -454,6 +455,7 @@ fn populate_mca_addresses(
     config: &AuditConfig,
     selected: &[u64],
 ) -> Result<(), String> {
+    let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
     let mut regions = Vec::new();
     let mut addresses = Vec::new();
     for address in selected {
@@ -472,9 +474,9 @@ fn populate_mca_addresses(
         }
     }
     if regions.is_empty() {
+        eprintln!("llvm-mca: unavailable (no modelable selected region)");
         return Ok(());
     }
-    let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
     let metrics = mca::run_summary(&tool, &config.mcpu, &regions)?;
     if metrics.len() != addresses.len() {
         return Err("llvm-mca result count does not match modeled functions".into());
@@ -509,6 +511,12 @@ fn threshold_result(unfused: u64, hazards: u64, options: &OutputOptions) -> Resu
     }
 }
 
+impl OutputOptions {
+    fn has_thresholds(&self) -> bool {
+        self.max_unfused.is_some() || self.max_hazards.is_some()
+    }
+}
+
 // A failed threshold still has a complete report to print to stdout.
 type AuditOutput = (String, Result<(), String>);
 
@@ -520,7 +528,7 @@ fn audit_output_with_options(
     if let Some(baseline) = options.baseline.as_deref() {
         return diff_output(baseline, path, config, options);
     }
-    let (image, mut report) = load_report(path, config)?;
+    let (image, mut report) = load_report(path, config, options.has_thresholds())?;
     if let Some(query) = config.inspect.as_deref().or(config.mca_detail.as_deref()) {
         let mut ranked = render::ranked_functions(&report, config)?;
         // A rank refers to the displayed table. Exact addresses and names
@@ -584,8 +592,8 @@ fn diff_output(
     options: &OutputOptions,
 ) -> Result<AuditOutput, String> {
     use model::diff::DiffReport;
-    let (base_image, mut base) = load_report(baseline, config)?;
-    let (new_image, mut new) = load_report(candidate, config)?;
+    let (base_image, mut base) = load_report(baseline, config, false)?;
+    let (new_image, mut new) = load_report(candidate, config, options.has_thresholds())?;
     let sort = config.sort.unwrap_or(SortKey::FmaDelta);
     let mut diff = DiffReport::compare(&base, &new);
     diff.sort(sort)?;
@@ -780,6 +788,47 @@ mod tests {
         assert_eq!(report.summary.unfused.delta, 0);
         assert_eq!(report.summary.hazards.delta, 0);
         assert!(gate.is_err());
+
+        let complete = std::fs::read_to_string(&listing.0).unwrap();
+        let baseline = Listing(listing.0.with_extension("baseline.asm"));
+        std::fs::write(&baseline.0, &complete).unwrap();
+        let invoke = |diff, gate_flag| {
+            let mut args = Vec::new();
+            if diff {
+                args.extend(["--diff".into(), baseline.0.to_string_lossy().into_owned()]);
+            }
+            args.extend([listing.0.to_string_lossy().into_owned(), "--json".into()]);
+            if let Some(flag) = gate_flag {
+                args.extend([String::from(flag), "10".into()]);
+            }
+            let (path, config, options) = parse_cli(&args)?;
+            audit_output_with_options(&path, &config, &options).and_then(|(_, gate)| gate)
+        };
+        let snippet = "; Assembly listing for method Test:Incomplete()\nC3 ret\n";
+        for candidate in [
+            format!("{snippet}{complete}"),
+            format!("{complete}{snippet}"),
+        ] {
+            std::fs::write(&listing.0, candidate).unwrap();
+            for diff in [false, true] {
+                assert!(invoke(diff, None).is_ok());
+                for flag in ["--fail-on-unfused", "--fail-on-hazards"] {
+                    let error = invoke(diff, Some(flag)).unwrap_err();
+                    assert!(
+                        error.contains("Test:Incomplete()") && error.contains("footer"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        std::fs::write(&listing.0, complete).unwrap();
+        for diff in [false, true] {
+            for flag in ["--fail-on-unfused", "--fail-on-hazards"] {
+                assert!(invoke(diff, Some(flag)).is_ok());
+            }
+        }
+        std::fs::write(&baseline.0, snippet).unwrap();
+        assert!(invoke(true, Some("--fail-on-unfused")).is_ok());
     }
 
     #[test]
@@ -864,6 +913,35 @@ mod tests {
             let (path, config) = parse_args(&args)?;
             audit_output(&path, &config)
         };
+        let missing_tool = listing.0.with_extension("missing-llvm-mca");
+        let missing_tool = missing_tool.to_str().unwrap();
+        let error = invoke(&["--sym", "Other", "--mca", "--llvm-mca", missing_tool]).unwrap_err();
+        assert!(
+            error.contains("--llvm-mca path") && error.contains(missing_tool),
+            "{error}"
+        );
+        let error = invoke(&["--inspect", "0x0", "--mca", "--llvm-mca", missing_tool]).unwrap_err();
+        assert!(
+            error.contains("--llvm-mca path") && error.contains(missing_tool),
+            "{error}"
+        );
+        let error = invoke(&["--inspect", "0x0", "--mca"]).unwrap_err();
+        assert!(
+            error.contains("--mca-detail") && error.contains("same selector"),
+            "{error}"
+        );
+        // The executable is only resolved here. The selected ret-only method
+        // cannot produce a region, so no metrics or process execution follow.
+        let executable = std::env::current_exe().unwrap();
+        let output = invoke(&[
+            "--sym",
+            "Other",
+            "--mca",
+            "--llvm-mca",
+            executable.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(output.contains("Other.Type:Update"));
         let selectors = |out: &str| -> Vec<String> {
             out.lines()
                 .filter_map(|line| {

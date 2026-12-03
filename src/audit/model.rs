@@ -599,6 +599,9 @@ pub struct FmaStats {
     pub w256: u64,
     pub w512: u64,
     pub by_mnemonic: BTreeMap<String, u64>,
+    /// Scalar, W128, W256, W512.
+    #[serde(default)]
+    pub fma3_by_width: [u64; 4],
 }
 
 impl FmaStats {
@@ -606,25 +609,8 @@ impl FmaStats {
         self.scalar + self.w128 + self.w256 + self.w512
     }
 
-    /// Three-operand FMA forms, including the EVEX FP16 extensions.
-    /// Derive this from the existing mnemonic counts only when requested;
-    /// the ordinary audit's aggregate FMA counters remain unchanged.
     pub fn fma3_total(&self) -> u64 {
-        self.by_mnemonic
-            .iter()
-            .filter(|(mn, _)| {
-                // Numbered forms use the 132/213/231 operand permutations.
-                // EVEX complex FP16 forms have no permutation suffix.
-                mn.contains("132")
-                    || mn.contains("213")
-                    || mn.contains("231")
-                    || matches!(
-                        mn.as_str(),
-                        "vfcmaddcph" | "vfmaddcph" | "vfcmaddcsh" | "vfmaddcsh"
-                    )
-            })
-            .map(|(_, count)| count)
-            .sum()
+        self.fma3_by_width.iter().sum()
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -632,6 +618,9 @@ impl FmaStats {
         self.w128 += other.w128;
         self.w256 += other.w256;
         self.w512 += other.w512;
+        for (count, other) in self.fma3_by_width.iter_mut().zip(other.fma3_by_width) {
+            *count += other;
+        }
         for (mnemonic, count) in &other.by_mnemonic {
             *self.by_mnemonic.entry(mnemonic.clone()).or_default() += count;
         }
