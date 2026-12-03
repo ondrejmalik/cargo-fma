@@ -167,6 +167,9 @@ impl Worker {
             }
             self.instructions.push(instr);
         }
+        let detect_saves = !PRESSURE
+            && image.abi == CallAbi::Win64
+            && may_save_nonvolatile_xmm(&self.instructions);
         let mut blocks = Vec::new();
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
@@ -191,6 +194,10 @@ impl Worker {
             };
             self.effects.clear();
             self.effects.resize(self.instructions.len(), (0, 0));
+        }
+        if detect_saves {
+            blocks = basic_blocks(&self.instructions, true);
+            save_sites = callee_save_sites(&self.instructions, &blocks, image.abi).0;
         }
         let mut has_wide_avx = false;
         let mut stats = AnalysisStats::default();
@@ -219,7 +226,15 @@ impl Worker {
                 let simd = SimdInstruction {
                     width,
                     op,
-                    mem: memory_mode(info),
+                    mem: if save_sites.get(position).copied().unwrap_or(false) {
+                        if instr.op0_kind() == OpKind::Memory {
+                            MemMode::MemStore
+                        } else {
+                            MemMode::MemLoad
+                        }
+                    } else {
+                        memory_mode(info)
+                    },
                     enc,
                     precision,
                 };
@@ -282,25 +297,6 @@ impl Worker {
                 }
                 _ => {}
             }
-        }
-        // The ordinary hot loop records the original tensor cells. Only functions
-        // with stack-based XMM moves can need the Win64 ABI correction.
-        let has_stack_xmm_moves = image.abi == CallAbi::Win64
-            && Encoding::ALL.into_iter().any(|enc| {
-                stats
-                    .simd
-                    .tensor()
-                    .get(SimdWidth::W128, OpClass::Move, MemMode::StackSpill, enc)
-                    != 0
-            });
-        let detect_saves =
-            !PRESSURE && has_stack_xmm_moves && may_save_nonvolatile_xmm(&self.instructions);
-        if detect_saves {
-            blocks = basic_blocks(&self.instructions, true);
-            save_sites = callee_save_sites(&self.instructions, &blocks, image.abi).0;
-        }
-        if has_stack_xmm_moves && (PRESSURE || detect_saves) {
-            reclassify_xmm_saves(&mut stats, &self.instructions, &save_sites);
         }
         let pressure = (PRESSURE && stats.total_instructions() != 0).then(|| {
             register_pressure(&self.effects, &blocks, &mut pressure);
@@ -793,25 +789,6 @@ fn may_save_nonvolatile_xmm(instructions: &[Instruction]) -> bool {
         }
     }
     false
-}
-
-// Save sites also contain scalar pushes and pops. Only decoded XMM moves
-// originally recorded in the tensor are transferred to ordinary load/store cells.
-#[inline(never)]
-fn reclassify_xmm_saves(stats: &mut AnalysisStats, instructions: &[Instruction], sites: &[bool]) {
-    for (instr, &saved) in instructions.iter().zip(sites) {
-        if !saved {
-            continue;
-        }
-        let store = instr.op0_kind() == OpKind::Memory;
-        if xmm_save_restore(instr, store).is_some()
-            && let Some(enc) = instruction_encoding(instr)
-        {
-            stats
-                .simd
-                .reclassify_xmm_save(enc, instruction_isa(instr), store);
-        }
-    }
 }
 
 fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, Register, i64)> {
