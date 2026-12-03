@@ -883,6 +883,12 @@ impl AuditConfig {
     }
 }
 
+// Issue #11 will register the runner in audit/mod.rs for production use.
+// Compile its tests now without modifying that issue's integration scope.
+#[cfg(test)]
+#[path = "mca.rs"]
+mod mca;
+
 #[cfg(test)]
 mod tests {
     use super::*;
