@@ -820,17 +820,36 @@ pub enum SortKey {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DbgHelpConfig {
+    Auto,
+    Explicit(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AuditConfig {
     pub filter: FilterSpec,
     pub matrix: Option<(MatrixAxis, MatrixAxis)>,
     pub fma_window: usize,
     pub sym: Option<String>,
     pub crate_prefix: Option<String>,
-    pub sort: SortKey,
+    #[serde(default)]
+    pub sort: Option<SortKey>,
+    #[serde(default)]
+    pub top: Option<usize>,
     /// Request static per-function CFG and register-pressure metrics.
     /// Ordinary audits do not need to pay for this optional analysis.
     #[serde(default)]
     pub pressure: bool,
+    #[serde(default)]
+    pub by_crate: bool,
+    #[serde(default)]
+    pub pdb: Option<PathBuf>,
+    #[serde(default)]
+    pub dbghelp: Option<DbgHelpConfig>,
+    #[serde(default)]
+    pub dbghelp_no_map: bool,
+    #[serde(default)]
+    pub dbghelp_fuzzy: bool,
 }
 
 impl Default for AuditConfig {
@@ -841,9 +860,26 @@ impl Default for AuditConfig {
             fma_window: 8,
             sym: None,
             crate_prefix: None,
-            sort: SortKey::default(),
+            sort: None,
+            top: None,
             pressure: false,
+            by_crate: false,
+            pdb: None,
+            dbghelp: None,
+            dbghelp_no_map: false,
+            dbghelp_fuzzy: false,
         }
+    }
+}
+
+impl AuditConfig {
+    /// Spills and pressure are derived by the optional CFG pass, even when
+    /// their values are needed only to rank functions or roll up namespaces.
+    pub fn needs_pressure_analysis(&self) -> bool {
+        self.pressure
+            || self.by_crate
+            || (self.top.is_some()
+                && matches!(self.sort, Some(SortKey::Spills | SortKey::Pressure)))
     }
 }
 

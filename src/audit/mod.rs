@@ -8,7 +8,9 @@ mod model;
 mod render;
 mod symbols;
 
-use model::{AuditConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth};
+use model::{
+    AuditConfig, DbgHelpConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth, SortKey,
+};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use symbols::{DbgHelpPath, SymbolOptions};
@@ -25,9 +27,26 @@ fn axis(value: &str) -> Result<MatrixAxis, String> {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), String> {
+fn sort_key(value: &str) -> Result<SortKey, String> {
+    match value {
+        "insns" => Ok(SortKey::Insns),
+        "filtered" => Ok(SortKey::Filtered),
+        "packed-fp" => Ok(SortKey::PackedFp),
+        "fma" => Ok(SortKey::Fma),
+        "unfused" => Ok(SortKey::Unfused),
+        "spills" => Ok(SortKey::Spills),
+        "pressure" => Ok(SortKey::Pressure),
+        "vex" => Ok(SortKey::Vex),
+        "legacy" => Ok(SortKey::Legacy),
+        "hazards" => Ok(SortKey::Hazards),
+        _ => Err(format!(
+            "invalid audit sort key: {value}; expected insns, filtered, packed-fp, fma, unfused, spills, pressure, vex, legacy, or hazards"
+        )),
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
     let mut config = AuditConfig::default();
-    let mut symbols = SymbolOptions::default();
     let mut path = None;
     // A non-option immediately after a leading --dbghelp is the binary
     // unless a second positional path establishes it as the proxy DLL.
@@ -66,21 +85,21 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
                     .next()
                     .filter(|v| !v.starts_with('-') && !v.is_empty())
                     .ok_or("--pdb requires a path")?;
-                symbols.pdb = Some(PathBuf::from(value));
+                config.pdb = Some(PathBuf::from(value));
                 f
             }
             "--dbghelp" => {
-                if symbols.dbghelp.is_some() {
+                if config.dbghelp.is_some() {
                     return Err("--dbghelp may be specified only once".into());
                 }
-                symbols.dbghelp = Some(DbgHelpPath::Auto);
+                config.dbghelp = Some(DbgHelpConfig::Auto);
                 if args
                     .peek()
                     .is_some_and(|v| !v.starts_with('-') && !v.is_empty())
                 {
                     let value = PathBuf::from(args.next().unwrap());
                     if path.is_some() {
-                        symbols.dbghelp = Some(DbgHelpPath::Explicit(value));
+                        config.dbghelp = Some(DbgHelpConfig::Explicit(value));
                     } else {
                         path = Some(value);
                         ambiguous_dbghelp = true;
@@ -89,14 +108,22 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
                 f
             }
             "--dbghelp-no-map" => {
-                symbols.dbghelp_no_map = true;
+                config.dbghelp_no_map = true;
                 f
             }
             "--dbghelp-fuzzy" => {
-                symbols.dbghelp_fuzzy = true;
+                config.dbghelp_fuzzy = true;
                 f
             }
-            "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" => {
+            "--pressure" => {
+                config.pressure = true;
+                f
+            }
+            "--by-crate" => {
+                config.by_crate = true;
+                f
+            }
+            "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--") && !v.is_empty())
@@ -136,6 +163,21 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
                         config.crate_prefix = Some(value.clone());
                         f
                     }
+                    "--top" => {
+                        config.top =
+                            Some(value.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(
+                                || {
+                                    format!(
+                                        "invalid --top count: {value}; expected a positive integer"
+                                    )
+                                },
+                            )?);
+                        f
+                    }
+                    "--sort" => {
+                        config.sort = Some(sort_key(value)?);
+                        f
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -145,7 +187,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
                     return Err("audit accepts exactly one binary path".into());
                 }
                 if ambiguous_dbghelp {
-                    symbols.dbghelp = path.take().map(DbgHelpPath::Explicit);
+                    config.dbghelp = path.take().map(DbgHelpConfig::Explicit);
                 }
                 path = Some(PathBuf::from(value));
                 break;
@@ -153,7 +195,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
             _ if arg.starts_with('-') => return Err(format!("unknown audit option: {arg}")),
             _ => {
                 if ambiguous_dbghelp {
-                    symbols.dbghelp = path.take().map(DbgHelpPath::Explicit);
+                    config.dbghelp = path.take().map(DbgHelpConfig::Explicit);
                     ambiguous_dbghelp = false;
                 }
                 if path.replace(PathBuf::from(arg)).is_some() {
@@ -163,33 +205,59 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig, SymbolOptions), 
             }
         };
     }
-    if symbols.dbghelp.is_none() && (symbols.dbghelp_no_map || symbols.dbghelp_fuzzy) {
+    if config.dbghelp.is_none() && (config.dbghelp_no_map || config.dbghelp_fuzzy) {
         return Err("--dbghelp-no-map and --dbghelp-fuzzy require --dbghelp".into());
     }
     Ok((
         path.ok_or("usage: cargo fma audit <binary_or_object_path> [OPTIONS]")?,
         config,
-        symbols,
     ))
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let (path, config, symbols) = parse_args(args)?;
-    run_audit(&path, &config, &symbols)
+    let (path, config) = parse_args(args)?;
+    run_audit(&path, &config)
 }
 
 pub fn run_default(path: &Path) -> Result<(), String> {
-    run_audit(path, &AuditConfig::default(), &SymbolOptions::default())
+    run_audit(path, &AuditConfig::default())
 }
 
-fn run_audit(path: &Path, config: &AuditConfig, symbols: &SymbolOptions) -> Result<(), String> {
+fn symbol_options(config: &AuditConfig) -> SymbolOptions {
+    SymbolOptions {
+        pdb: config.pdb.clone(),
+        dbghelp: config.dbghelp.as_ref().map(|value| match value {
+            DbgHelpConfig::Auto => DbgHelpPath::Auto,
+            DbgHelpConfig::Explicit(path) => DbgHelpPath::Explicit(path.clone()),
+        }),
+        dbghelp_no_map: config.dbghelp_no_map,
+        dbghelp_fuzzy: config.dbghelp_fuzzy,
+    }
+}
+
+fn analyze_report(path: &Path, config: &AuditConfig) -> Result<model::AuditReport, String> {
     if !path.is_file() {
         return Err(format!("binary not found: {}", path.display()));
     }
     let image = loader::load_image(path)?;
-    let mut report = analyze::analyze_image(&image, config)?;
-    self::symbols::resolve_symbols(path, &image, &mut report, symbols)?;
+    // The CFG pass is opt-in. Ranking by spills/pressure and rolling up spills
+    // need it even when the user has not requested the pressure columns.
+    let mut report = if !config.pressure && config.needs_pressure_analysis() {
+        let analysis_config = AuditConfig {
+            pressure: true,
+            ..config.clone()
+        };
+        analyze::analyze_image(&image, &analysis_config)?
+    } else {
+        analyze::analyze_image(&image, config)?
+    };
+    self::symbols::resolve_symbols(path, &image, &mut report, &symbol_options(config))?;
     report.binary = path.to_path_buf();
+    Ok(report)
+}
+
+fn run_audit(path: &Path, config: &AuditConfig) -> Result<(), String> {
+    let report = analyze_report(path, config)?;
     print!("{}", render::render_report(&report, config)?);
     Ok(())
 }
@@ -197,7 +265,7 @@ fn run_audit(path: &Path, config: &AuditConfig, symbols: &SymbolOptions) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn parse(flags: &str) -> Result<(PathBuf, AuditConfig, SymbolOptions), String> {
+    fn parse(flags: &str) -> Result<(PathBuf, AuditConfig), String> {
         parse_args(
             &flags
                 .split_whitespace()
@@ -207,7 +275,7 @@ mod tests {
     }
     #[test]
     fn all_flags_compose_and_repeat() {
-        let (_, c, _) = parse("x --scalar --128 --256 --512 --mask --packed --fp --int --logic --zero --shuffle --mov --cvt --arith --compute --no-zero --no-mov --reg --mem --load --store --spill --leg --vex --evex --isa v1 --isa v2 --isa v3 --isa v4 --isa ext --matrix width,op --fma-window 4 --sym foo.* --crate foo").unwrap();
+        let (_, c) = parse("x --scalar --128 --256 --512 --mask --packed --fp --int --logic --zero --shuffle --mov --cvt --arith --compute --no-zero --no-mov --reg --mem --load --store --spill --leg --vex --evex --isa v1 --isa v2 --isa v3 --isa v4 --isa ext --matrix width,op --fma-window 4 --sym foo.* --crate foo").unwrap();
         assert_eq!(c.filter.widths, 31);
         assert_eq!(c.filter.ops, 127);
         assert_eq!(
@@ -221,7 +289,7 @@ mod tests {
         assert_eq!(c.fma_window, 4);
         assert_eq!(c.sym.as_deref(), Some("foo.*"));
         assert_eq!(c.crate_prefix.as_deref(), Some("foo"));
-        let (_, c, _) = parse("--fp --arith --no-zero x").unwrap();
+        let (_, c) = parse("--fp --arith --no-zero x").unwrap();
         assert_eq!(
             c.filter.ops,
             OpClass::FpArith.bit() | OpClass::IntArith.bit()
@@ -245,6 +313,14 @@ mod tests {
             "x --pdb --fp",
             "x --dbghelp-fuzzy",
             "x --dbghelp-no-map",
+            "x --top",
+            "x --top 0",
+            "x --top -1",
+            "x --top garbage",
+            "x --top --pressure",
+            "x --sort",
+            "x --sort invalid",
+            "x --sort pressure-delta",
         ] {
             assert!(parse(args).is_err(), "{args}");
         }
@@ -253,26 +329,30 @@ mod tests {
 
     #[test]
     fn symbol_options_follow_prototype_and_preserve_filters() {
-        let (path, config, options) =
+        let (path, config) =
             parse("example.exe --pdb example.pdb --dbghelp --dbghelp-no-map --dbghelp-fuzzy --fp")
                 .unwrap();
         assert_eq!(path, PathBuf::from("example.exe"));
-        assert_eq!(options.pdb, Some(PathBuf::from("example.pdb")));
-        assert_eq!(options.dbghelp, Some(DbgHelpPath::Auto));
-        assert!(options.dbghelp_no_map && options.dbghelp_fuzzy);
+        assert_eq!(config.pdb, Some(PathBuf::from("example.pdb")));
+        assert_eq!(config.dbghelp, Some(DbgHelpConfig::Auto));
+        assert!(config.dbghelp_no_map && config.dbghelp_fuzzy);
+        assert_eq!(symbol_options(&config).dbghelp, Some(DbgHelpPath::Auto));
         assert_eq!(config.filter.ops, OpClass::FpArith.bit());
-        let (_, _, options) = parse("example.dll --dbghelp custom.dll").unwrap();
+        let (_, config) = parse("example.dll --dbghelp custom.dll").unwrap();
         assert_eq!(
-            options.dbghelp,
+            symbol_options(&config).dbghelp,
             Some(DbgHelpPath::Explicit("custom.dll".into()))
         );
-        let (path, _, options) = parse("--dbghelp custom.dll example.exe").unwrap();
+        let (path, config) = parse("--dbghelp custom.dll example.exe").unwrap();
         assert_eq!(path, PathBuf::from("example.exe"));
         assert_eq!(
-            options.dbghelp,
+            symbol_options(&config).dbghelp,
             Some(DbgHelpPath::Explicit("custom.dll".into()))
         );
-        assert_eq!(parse("example.exe").unwrap().2, SymbolOptions::default());
+        assert_eq!(
+            symbol_options(&parse("example.exe").unwrap().1),
+            SymbolOptions::default()
+        );
     }
 
     #[test]
@@ -286,20 +366,119 @@ mod tests {
             ),
             ("--dbghelp --fp -- game.dll", "game.dll"),
         ] {
-            let (path, _, options) = parse(flags).unwrap();
+            let (path, config) = parse(flags).unwrap();
             assert_eq!(path, PathBuf::from(binary));
-            assert_eq!(options.dbghelp, Some(DbgHelpPath::Auto));
+            assert_eq!(symbol_options(&config).dbghelp, Some(DbgHelpPath::Auto));
         }
         for flags in [
             "--dbghelp ./proxy.dll --sym physics --pdb game.pdb ./game.exe",
             "--dbghelp ./proxy.dll -- ./game.exe",
         ] {
-            let (path, _, options) = parse(flags).unwrap();
+            let (path, config) = parse(flags).unwrap();
             assert_eq!(path, PathBuf::from("./game.exe"));
             assert_eq!(
-                options.dbghelp,
+                symbol_options(&config).dbghelp,
                 Some(DbgHelpPath::Explicit("./proxy.dll".into()))
             );
         }
+    }
+
+    #[test]
+    fn view_options_compose_with_filters_and_parse_all_current_sort_keys() {
+        for (name, key) in [
+            ("insns", SortKey::Insns),
+            ("filtered", SortKey::Filtered),
+            ("packed-fp", SortKey::PackedFp),
+            ("fma", SortKey::Fma),
+            ("unfused", SortKey::Unfused),
+            ("spills", SortKey::Spills),
+            ("pressure", SortKey::Pressure),
+            ("vex", SortKey::Vex),
+            ("legacy", SortKey::Legacy),
+            ("hazards", SortKey::Hazards),
+        ] {
+            let (path, c) = parse(&format!(
+                "--sort {name} --top 3 x --by-crate --pressure --128"
+            ))
+            .unwrap();
+            assert_eq!(path, PathBuf::from("x"));
+            assert_eq!(c.sort, Some(key));
+            assert_eq!(c.top, Some(3));
+            assert!(c.by_crate && c.pressure);
+            assert_eq!(c.filter.widths, SimdWidth::W128.bit());
+        }
+    }
+
+    #[test]
+    fn real_jit_listing_uses_resolved_names_and_only_runs_pressure_when_needed() {
+        let path = std::env::temp_dir().join(format!(
+            "cargo-fma-views-{}-{}.asm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Listing(PathBuf);
+        impl Drop for Listing {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let listing = Listing(path);
+        std::fs::write(
+            &listing.0,
+            concat!(
+                "; Assembly listing for method Game.Transform:Update() (FullOpts)\n",
+                "; Emitting BLENDED_CODE for generic X64 + VEX on Windows\n",
+                "4883EC28 sub rsp,40\n",
+                "0F11442410 movups [rsp+16],xmm0\n",
+                "0F58442410 addps xmm0,[rsp+16]\n",
+                "4883C428 add rsp,40\n",
+                "C3 ret\n",
+                "; Total bytes of code 19\n",
+                "; Assembly listing for method Other.Type:Update() (FullOpts)\n",
+                "C3 ret\n",
+                "; Total bytes of code 1\n",
+            ),
+        )
+        .unwrap();
+        for (flags, needs_pressure) in [
+            ("x", false),
+            ("x --top 1 --sort packed-fp", false),
+            ("x --top 1 --sort spills", true),
+            ("x --top 1 --sort pressure", true),
+            ("x --by-crate", true),
+            ("x --pressure", true),
+        ] {
+            let (_, config) = parse(flags).unwrap();
+            let report = analyze_report(&listing.0, &config).unwrap();
+            assert_eq!(report.functions.len(), 2);
+            let game = report
+                .functions
+                .iter()
+                .find(|f| f.crate_or_ns == "Game")
+                .unwrap();
+            assert_eq!(game.symbol_origin, model::SymbolOrigin::RyuJit);
+            assert!(game.full_name.contains("Game.Transform:Update"));
+            assert!(
+                report
+                    .functions
+                    .iter()
+                    .all(|f| f.pressure.is_some() == needs_pressure)
+            );
+            if needs_pressure {
+                let pressure = game.pressure.as_ref().unwrap();
+                assert_eq!((pressure.direct_spills, pressure.folded_spills), (1, 1));
+            }
+        }
+        let (_, config) =
+            parse("x --top 2 --pressure --by-crate --sym Transform --crate Game").unwrap();
+        let report = analyze_report(&listing.0, &config).unwrap();
+        let out = render::render_report(&report, &config).unwrap();
+        assert!(out.contains("Selected functions : 1"), "{out}");
+        assert!(out.contains("Game.Transform:Update"), "{out}");
+        assert!(out.contains("1(1)"), "{out}");
+        assert!(!out.contains("Other.Type"), "{out}");
     }
 }
