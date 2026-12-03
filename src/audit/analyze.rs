@@ -625,7 +625,9 @@ fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, u64)> 
     .then_some((r, instr.memory_displacement64()))
 }
 
-fn stack_adjust(instr: &Instruction) -> i64 {
+/// A proven additive RSP change, including zero. None means no known
+/// adjustment; instruction-info writes distinguish no write from an unknown one.
+fn stack_adjust(instr: &Instruction) -> Option<i64> {
     if instr.op0_kind() == OpKind::Register && instr.op0_register() == Register::RSP {
         match instr.mnemonic() {
             Mnemonic::Add | Mnemonic::Sub
@@ -635,22 +637,32 @@ fn stack_adjust(instr: &Instruction) -> i64 {
                 ) =>
             {
                 let delta = instr.immediate(1) as i64;
-                return if instr.mnemonic() == Mnemonic::Sub {
+                return Some(if instr.mnemonic() == Mnemonic::Sub {
                     delta.wrapping_neg()
                 } else {
                     delta
-                };
+                });
             }
             Mnemonic::Lea
                 if instr.memory_base() == Register::RSP
                     && instr.memory_index() == Register::None =>
             {
-                return instr.memory_displacement64() as i64;
+                return Some(instr.memory_displacement64() as i64);
             }
             _ => {}
         }
     }
-    i64::from(instr.stack_pointer_increment())
+    // These instructions replace the stack coordinate rather than simply
+    // incrementing it (including a partial SP destination).
+    if instr.mnemonic() == Mnemonic::Enter
+        || (instr.mnemonic() == Mnemonic::Pop
+            && instr.op0_kind() == OpKind::Register
+            && instr.op0_register().full_register() == Register::RSP)
+    {
+        return None;
+    }
+    let increment = i64::from(instr.stack_pointer_increment());
+    (increment != 0).then_some(increment)
 }
 
 /// Stack offsets relative to the function's entry RSP. Unknown values stay
@@ -727,24 +739,13 @@ impl StackState {
             }
             match used.register().full_register() {
                 Register::RBP => self.bp = None,
-                Register::RSP => {
-                    // Known constant adjustments (including push/pop) are
-                    // invertible. POP RSP and ENTER replace the stack value.
-                    if (instr.mnemonic() == Mnemonic::Pop && instr.op0_register() == Register::RSP)
-                        || instr.mnemonic() == Mnemonic::Enter
-                        || (delta == 0
-                            && !(instr.mnemonic() == Mnemonic::Lea
-                                && instr.op0_register() == Register::RSP
-                                && instr.memory_base() == Register::RSP
-                                && instr.memory_index() == Register::None))
-                    {
-                        self.sp = None;
-                    }
-                }
+                Register::RSP if delta.is_none() => self.sp = None,
                 _ => {}
             }
         }
-        self.sp = self.sp.map(|sp| sp.wrapping_add(delta));
+        if let Some(delta) = delta {
+            self.sp = self.sp.map(|sp| sp.wrapping_add(delta));
+        }
     }
 }
 
@@ -806,8 +807,9 @@ fn callee_save_sites(
             if bit & nv != 0
                 && candidates & bit == 0
                 && let Some(sp) = state.sp
+                && let Some(delta) = stack_adjust(instr)
             {
-                saves.push((i, bit, sp.wrapping_add(stack_adjust(instr))));
+                saves.push((i, bit, sp.wrapping_add(delta)));
                 candidates |= bit;
             }
         }
@@ -3100,6 +3102,65 @@ mod tests {
             CallAbi::Win64,
         );
         assert_eq!((unmatched.nv_xmm_used, unmatched.direct_spills), (0, 2));
+    }
+
+    #[test]
+    fn zero_stack_adjustments_preserve_nonvolatile_xmm_slots() {
+        // sub rsp,40; movaps [rsp+16],xmm6; <adjustment>;
+        // movaps xmm6,[rsp+16]; add rsp,40; ret
+        let prefix = [0x48, 0x83, 0xec, 0x28, 0x0f, 0x29, 0x74, 0x24, 0x10];
+        let suffix = [0x0f, 0x28, 0x74, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        for adjustment in [
+            &[0x48, 0x83, 0xc4, 0x00][..],   // add rsp,0
+            &[0x48, 0x83, 0xec, 0x00],       // sub rsp,0
+            &[0x48, 0x81, 0xc4, 0, 0, 0, 0], // add rsp,imm32(0)
+            &[0x48, 0x81, 0xec, 0, 0, 0, 0], // sub rsp,imm32(0)
+            &[0x48, 0x8d, 0x24, 0x24],       // lea rsp,[rsp]
+            &[0x90],                         // nop: no RSP write
+        ] {
+            let code = [prefix.as_slice(), adjustment, suffix.as_slice()].concat();
+            let p = pressure_for(&code, CallAbi::Win64);
+            assert_eq!(
+                (p.nv_xmm_used, p.direct_spills),
+                (1, 0),
+                "{adjustment:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_stack_writes_invalidate_proven_coordinates() {
+        let prefix = [0x48, 0x83, 0xec, 0x28, 0x0f, 0x29, 0x74, 0x24, 0x10];
+        let suffix = [0x0f, 0x28, 0x74, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        let mut factory = InstructionInfoFactory::new();
+        for adjustment in [
+            &[0x48, 0x89, 0xc4][..],   // mov rsp,rax
+            &[0x48, 0x29, 0xc4],       // sub rsp,rax
+            &[0x48, 0x83, 0xe4, 0xf0], // and rsp,-16
+            &[0x89, 0xc4],             // mov esp,eax
+            &[0x5c],                   // pop rsp
+            &[0x66, 0x5c],             // pop sp
+            &[0xc8, 0, 0, 0],          // enter 0,0
+        ] {
+            let code = [prefix.as_slice(), adjustment, suffix.as_slice()].concat();
+            let p = pressure_for(&code, CallAbi::Win64);
+            assert_eq!(
+                (p.nv_xmm_used, p.direct_spills),
+                (0, 2),
+                "{adjustment:02x?}"
+            );
+            let mut state = StackState {
+                sp: Some(-40),
+                bp: None,
+            };
+            state.step(&decode(adjustment), &mut factory);
+            assert_eq!(state.sp, None, "{adjustment:02x?}");
+            state.step(&decode(&[0x48, 0x83, 0xc4, 0]), &mut factory);
+            assert_eq!(
+                state.sp, None,
+                "zero addition must not recover an unknown coordinate"
+            );
+        }
     }
 
     #[test]
