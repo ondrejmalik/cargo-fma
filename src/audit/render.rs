@@ -1,7 +1,7 @@
 use super::model::{
-    AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, Encoding, FilterSpec,
-    FpPrecision, FunctionReport, IsaGen, MatrixAxis, MemMode, OpClass, RegisterPressure,
-    SimdAggregate, SimdWidth, SortKey, SymbolOrigin,
+    AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, DbgHelpConfig, Encoding,
+    FilterSpec, FpPrecision, FunctionReport, IsaGen, MatrixAxis, MemMode, OpClass,
+    RegisterPressure, SimdAggregate, SimdWidth, SortKey, SymbolOrigin,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -302,11 +302,19 @@ fn trunc_mid(name: &str, max: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}...{}", &name[..first], &name[last..]))
 }
 
-fn render_pressure(out: &mut String, pressure: Option<&RegisterPressure>, abi: CallAbi) {
+fn render_pressure(
+    out: &mut String,
+    pressure: Option<&RegisterPressure>,
+    stats: &AnalysisStats,
+    abi: CallAbi,
+) {
     if let Some(p) = pressure {
-        // The analyzed register count does not establish a hardware register
-        // capacity. Only Win64's nonvolatile XMM6-XMM15 denominator is known.
-        let vec = format!("{}({})", p.peak_vec, p.loop_peak_vec);
+        let max_vec = if p.peak_vec > 16 || encoding_count(stats, Encoding::Evex) > 0 {
+            32
+        } else {
+            16
+        };
+        let vec = format!("{}/{max_vec}({})", p.peak_vec, p.loop_peak_vec);
         let spills = format!("{}({})", p.direct_spills, p.folded_spills);
         let nv = match abi {
             CallAbi::Win64 => format!("{}/10", p.nv_xmm_used),
@@ -336,7 +344,7 @@ fn render_top(
     let count = limit.min(ranked.len());
     let _ = writeln!(out, "\n  Top {count} Functions:");
     let mut header =
-        "  #   Function                           |  Insns |  PkdFP | Unfus".to_owned();
+        "  #    Function                           |  Insns |  PkdFP | Unfus".to_owned();
     if config.pressure {
         header.push_str(" | VecPk(Lp) | Spills(F) | NV-XMM");
     }
@@ -354,7 +362,7 @@ fn render_top(
             s.unfused.windowed_total()
         );
         if config.pressure {
-            render_pressure(out, function.pressure.as_ref(), report.abi);
+            render_pressure(out, function.pressure.as_ref(), s, report.abi);
         }
         out.push('\n');
     }
@@ -374,7 +382,7 @@ fn render_by_crate(out: &mut String, report: &AuditReport, selection: &FunctionF
     let mut by_crate = BTreeMap::<&str, CrateTotals>::new();
     for function in selection.functions(report) {
         let name = if function.crate_or_ns.is_empty() {
-            "(unknown)"
+            "unknown"
         } else {
             &function.crate_or_ns
         };
@@ -402,9 +410,10 @@ fn render_by_crate(out: &mut String, report: &AuditReport, selection: &FunctionF
         } else {
             row.spills.to_string()
         };
+        let display = trunc_mid(name, 16);
         let _ = writeln!(
             out,
-            "  {name:<16} | {:>7} | {:>8} | {:>7} | {:>7} | {spills:>6}",
+            "  {display:<16} | {:>7} | {:>8} | {:>7} | {:>7} | {spills:>6}",
             row.insns, row.packed_fp, row.vex, row.legacy
         );
     }
@@ -439,10 +448,15 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
         BinaryFormat::RyuJit => "RyuJIT",
         BinaryFormat::Unknown => "unknown",
     };
+    let dbghelp_suffix = match &config.dbghelp {
+        Some(DbgHelpConfig::Auto) => " + dbghelp=auto".to_owned(),
+        Some(DbgHelpConfig::Explicit(p)) => format!(" + dbghelp={}", p.display()),
+        None => String::new(),
+    };
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "=== cargo-fma audit: {} ({:.2}ms via iced-x86 | {fmt}) ===",
+        "=== cargo-fma audit: {} ({:.2}ms via iced-x86 | {fmt}{dbghelp_suffix}) ===",
         report.binary.display(),
         report.decode_ms
     );
@@ -964,10 +978,30 @@ mod tests {
                 .skip(4)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(cells("beta"), ["9(8)", "1(0)", "0/10"]);
-        assert_eq!(cells("gamma"), ["3(1)", "9(5)", "0/10"]);
+        assert_eq!(cells("beta"), ["9/16(8)", "1(0)", "0/10"]);
+        assert_eq!(cells("gamma"), ["3/16(1)", "9(5)", "0/10"]);
         assert_eq!(cells("alpha"), ["N/A", "N/A", "N/A"]);
         assert!(out.contains("spills=N/A"));
+
+        // Verify vertical pipe alignment between --top header and every data row.
+        let top_lines: Vec<_> = out
+            .split_once("Top 5 Functions:")
+            .unwrap()
+            .1
+            .lines()
+            .skip(1)
+            .collect();
+        let pipe_cols = |line: &str| {
+            line.chars()
+                .enumerate()
+                .filter_map(|(i, c)| (c == '|').then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let header_pipes = pipe_cols(top_lines[0]);
+        assert!(!header_pipes.is_empty());
+        for row in top_lines.iter().skip(2).filter(|l| !l.trim().is_empty()) {
+            assert_eq!(pipe_cols(row), header_pipes, "misaligned row: {row}");
+        }
 
         let config = AuditConfig {
             top: Some(7),
@@ -982,6 +1016,7 @@ mod tests {
         render_pressure(
             &mut out,
             report.functions[1].pressure.as_ref(),
+            &report.functions[1].stats,
             CallAbi::Unknown,
         );
         assert!(out.ends_with("   N/A"));
@@ -989,9 +1024,30 @@ mod tests {
         render_pressure(
             &mut out,
             report.functions[1].pressure.as_ref(),
+            &report.functions[1].stats,
             CallAbi::SysV,
         );
         assert!(out.ends_with("     0"));
+        // EVEX usage selects 32-register architectural capacity.
+        let mut evex_stats = AnalysisStats::default();
+        evex_stats.record_instruction(
+            IsaGen::V4,
+            Some(SimdInstruction {
+                width: SimdWidth::W512,
+                op: OpClass::FpArith,
+                mem: MemMode::RegOnly,
+                enc: Encoding::Evex,
+                precision: Some(FpPrecision::F32),
+            }),
+        );
+        out.clear();
+        render_pressure(
+            &mut out,
+            report.functions[1].pressure.as_ref(),
+            &evex_stats,
+            CallAbi::Win64,
+        );
+        assert!(out.contains("9/32(8)"), "{out}");
     }
 
     #[test]
@@ -1086,5 +1142,45 @@ mod tests {
         assert!(out.contains("matched 0"));
         assert!(out.contains("Top 0 Functions"));
         assert!(ranked_names(&out).is_empty());
+
+        // Header shows + dbghelp=... when active and --by-crate truncates long namespaces.
+        let mut long_ns = ranking_fixture();
+        long_ns.functions[0].crate_or_ns = "VeryLongNamespaceIdentifier".into();
+        let cfg_auto = AuditConfig {
+            by_crate: true,
+            dbghelp: Some(DbgHelpConfig::Auto),
+            ..AuditConfig::default()
+        };
+        let out_auto = render_report(&long_ns, &cfg_auto).unwrap();
+        assert!(out_auto.contains("+ dbghelp=auto) ==="), "{out_auto}");
+        let crate_lines: Vec<_> = out_auto
+            .split_once("Per-Crate / Namespace Rollup:")
+            .unwrap()
+            .1
+            .lines()
+            .skip(1)
+            .collect();
+        let header_pipes: Vec<_> = crate_lines[0]
+            .chars()
+            .enumerate()
+            .filter_map(|(i, c)| (c == '|').then_some(i))
+            .collect();
+        for row in crate_lines.iter().skip(2).filter(|l| !l.trim().is_empty()) {
+            let row_pipes: Vec<_> = row
+                .chars()
+                .enumerate()
+                .filter_map(|(i, c)| (c == '|').then_some(i))
+                .collect();
+            assert_eq!(row_pipes, header_pipes, "misaligned crate row: {row}");
+        }
+        let cfg_explicit = AuditConfig {
+            dbghelp: Some(DbgHelpConfig::Explicit("C:\\tools\\proxy.dll".into())),
+            ..AuditConfig::default()
+        };
+        let out_explicit = render_report(&long_ns, &cfg_explicit).unwrap();
+        assert!(
+            out_explicit.contains("+ dbghelp=C:\\tools\\proxy.dll) ==="),
+            "{out_explicit}"
+        );
     }
 }

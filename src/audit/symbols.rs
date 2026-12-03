@@ -113,7 +113,11 @@ fn apply_name(
     function.raw_name = name;
     function.full_name = format!("{prefix}{full}");
     function.short_name = format!("{prefix}{short}");
-    function.crate_or_ns = namespace;
+    function.crate_or_ns = if origin == SymbolOrigin::Synthetic {
+        "unknown".to_owned()
+    } else {
+        namespace
+    };
     function.symbol_origin = origin;
 }
 
@@ -127,6 +131,116 @@ fn strip_hash(name: &str) -> &str {
         return head;
     }
     name
+}
+
+fn matching_angle_close(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_as(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            ' ' if angle == 0
+                && paren == 0
+                && bracket == 0
+                && bytes.get(idx..idx + 4) == Some(b" as ") =>
+            {
+                return Some((&s[..idx], &s[idx + 4..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn leading_rust_crate(mut s: &str) -> Option<&str> {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s
+            .strip_prefix('<')
+            .or_else(|| s.strip_prefix('&'))
+            .or_else(|| s.strip_prefix("*const "))
+            .or_else(|| s.strip_prefix("*mut "))
+            .or_else(|| s.strip_prefix("mut "))
+            .or_else(|| s.strip_prefix("dyn "))
+            .or_else(|| s.strip_prefix("impl "))
+        {
+            s = rest;
+            continue;
+        }
+        if let Some(after_tick) = s.strip_prefix('\'')
+            && let Some((_, rest)) = after_tick.split_once(' ')
+        {
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    let (head, _) = s.split_once("::")?;
+    let head = head.trim();
+    if !head.is_empty()
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn extract_namespace(qualified: &str) -> String {
+    let trimmed = qualified.trim();
+    let trimmed = trimmed.strip_prefix("enum2$").unwrap_or(trimmed);
+    if trimmed.starts_with('<')
+        && let Some(close) = matching_angle_close(trimmed)
+    {
+        let inner = &trimmed[1..close];
+        if let Some((self_ty, trait_ty)) = split_top_level_as(inner)
+            && let Some(ns) = leading_rust_crate(self_ty).or_else(|| leading_rust_crate(trait_ty))
+        {
+            return ns.to_owned();
+        }
+        if let Some(ns) = leading_rust_crate(inner) {
+            return ns.to_owned();
+        }
+        if let Some(tail) = trimmed[close + 1..].strip_prefix("::")
+            && let Some(ns) = leading_rust_crate(tail)
+        {
+            return ns.to_owned();
+        }
+    }
+    // Exclude parameter text; a .NET method may use dots for namespaces and
+    // colons for the method separator. Rust v0's alternate rendering also
+    // removes crate disambiguators.
+    let head = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let ns = head.split("::").next().unwrap_or(head);
+    let ns = ns.split('.').next().unwrap_or(ns);
+    let ns = ns.split(':').next().unwrap_or(ns);
+    ns.trim().to_owned()
 }
 
 fn demangle(raw: &str) -> (String, String, String) {
@@ -154,12 +268,7 @@ fn demangle(raw: &str) -> (String, String, String) {
         (raw.to_owned(), raw.to_owned(), raw.to_owned())
     };
     let short = strip_hash(&short).to_owned();
-    // Exclude parameter text; a .NET method may use dots for namespaces and
-    // colons for the method separator. Rust v0's alternate rendering also
-    // removes crate disambiguators.
-    let qualified = qualified.split('(').next().unwrap_or(&qualified);
-    let namespace = qualified.split("::").next().unwrap_or(qualified);
-    let namespace = namespace.split('.').next().unwrap_or(namespace).to_owned();
+    let namespace = extract_namespace(&qualified);
     (full, short, namespace)
 }
 
@@ -717,8 +826,8 @@ mod tests {
         assert_eq!(f.crate_or_ns, "proxy");
         apply_name(&mut f, &image, None, &Names::new(), &Names::new());
         assert_eq!(
-            (f.symbol_origin, f.raw_name.as_str()),
-            (SymbolOrigin::Synthetic, "sub_00001234")
+            (f.symbol_origin, f.raw_name.as_str(), f.crate_or_ns.as_str()),
+            (SymbolOrigin::Synthetic, "sub_00001234", "unknown")
         );
     }
 
@@ -738,6 +847,40 @@ mod tests {
         assert_eq!(full, "Game.Transform:Update()");
         assert_eq!(full, short);
         assert_eq!(namespace, "Game");
+        // .NET RyuJIT method without dotted namespace uses single colon.
+        assert_eq!(demangle("Program:Transform(Vector4)").2, "Program");
+        assert_eq!(demangle("Program:Main()").2, "Program");
+        assert_eq!(
+            demangle("Interop+Kernel32:GetFileType").2,
+            "Interop+Kernel32"
+        );
+        // Rust trait-impl wrappers normalize to the underlying crate name.
+        assert_eq!(
+            extract_namespace("<regex_automata::meta::Regex as core::clone::Clone>::clone"),
+            "regex_automata"
+        );
+        assert_eq!(
+            extract_namespace("<&mut std::io::Stdout as core::fmt::Write>::write_str"),
+            "std"
+        );
+        assert_eq!(
+            extract_namespace("<[u8] as scroll::ctx::TryFromCtx>::try_from_ctx"),
+            "scroll"
+        );
+        assert_eq!(
+            extract_namespace("<cargo_fma::audit::model::FpPrecisionMix>::packed_scalar_ratio"),
+            "cargo_fma"
+        );
+        assert_eq!(
+            extract_namespace("enum2$<core::option::Option<u32>>::unwrap"),
+            "core"
+        );
+        assert_eq!(
+            extract_namespace(
+                "<<alloc::vec::Vec<u8> as core::ops::Deref>::Target as core::fmt::Debug>::fmt"
+            ),
+            "alloc"
+        );
         assert_eq!(strip_hash("foo::h0123456789abcde"), "foo::h0123456789abcde");
         assert_eq!(
             strip_hash("foo::h0123456789abcdef::bar"),
