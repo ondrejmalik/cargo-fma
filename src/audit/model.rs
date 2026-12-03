@@ -840,6 +840,10 @@ pub struct AuditConfig {
     /// Ordinary audits do not need to pay for this optional analysis.
     #[serde(default)]
     pub pressure: bool,
+    /// Request cross-binary matching evidence and pressure metrics.
+    /// Ordinary audits leave this disabled to preserve their hot path.
+    #[serde(default)]
+    pub diff: bool,
     #[serde(default)]
     pub by_crate: bool,
     #[serde(default)]
@@ -883,6 +887,7 @@ impl Default for AuditConfig {
             sort: None,
             top: None,
             pressure: false,
+            diff: false,
             by_crate: false,
             pdb: None,
             dbghelp: None,
@@ -909,7 +914,8 @@ impl AuditConfig {
     /// Spills and pressure are derived by the optional CFG pass, even when
     /// their values are needed only to rank functions or roll up namespaces.
     pub fn needs_pressure_analysis(&self) -> bool {
-        self.pressure
+        self.diff
+            || self.pressure
             || self.by_crate
             || ((self.effective_top().is_some()
                 || self.inspect.is_some()
@@ -918,9 +924,24 @@ impl AuditConfig {
     }
 }
 
+#[path = "diff.rs"]
+pub mod diff;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_analysis_is_opt_in_and_requires_pressure() {
+        let ordinary = AuditConfig::default();
+        assert!(!ordinary.diff);
+        assert!(!ordinary.needs_pressure_analysis());
+        let diff = AuditConfig {
+            diff: true,
+            ..ordinary
+        };
+        assert!(diff.needs_pressure_analysis());
+    }
 
     #[test]
     fn tensor_has_exact_layout_and_preserves_every_joint_cell() {

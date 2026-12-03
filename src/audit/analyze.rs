@@ -9,8 +9,8 @@ use rayon::prelude::*;
 
 use super::model::{
     AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, Encoding, FpPrecision,
-    FunctionReport, FunctionSpan, IsaGen, LoadedImage, MemMode, OpClass, RegisterPressure,
-    SimdInstruction, SimdWidth, SymbolOrigin,
+    FunctionReport, FunctionSpan, IsaGen, LoadedImage, MatchFingerprint, MemMode, OpClass,
+    RegisterPressure, SimdInstruction, SimdWidth, SymbolOrigin,
 };
 
 #[path = "inspect.rs"]
@@ -28,7 +28,9 @@ pub(super) fn analyze_image(
         .functions
         .par_iter()
         .map_init(Worker::new, |worker, span| {
-            if config.pressure {
+            if config.diff {
+                worker.analyze_mode::<true, true>(image, span, config.fma_window)
+            } else if config.pressure {
                 worker.analyze::<true>(image, span, config.fma_window)
             } else {
                 worker.analyze::<false>(image, span, config.fma_window)
@@ -113,6 +115,15 @@ impl Worker {
         span: &FunctionSpan,
         window: usize,
     ) -> Result<FunctionReport, String> {
+        self.analyze_mode::<PRESSURE, false>(image, span, window)
+    }
+
+    fn analyze_mode<const PRESSURE: bool, const DIFF: bool>(
+        &mut self,
+        image: &LoadedImage,
+        span: &FunctionSpan,
+        window: usize,
+    ) -> Result<FunctionReport, String> {
         // Native PE64/ELF/COFF .text spans can legitimately embed inline switch
         // jump tables and byte lookup tables (e.g., MSVC/CRT codegen). Degrade
         // gracefully on invalid bytes in native images while keeping strict
@@ -137,10 +148,11 @@ impl Worker {
         let mut blocks = Vec::new();
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
+        let mut loop_count = 0;
         let mut excluded = 0;
         if PRESSURE {
             blocks = basic_blocks(&self.instructions, true);
-            mark_loops(&mut blocks);
+            loop_count = mark_loops(&mut blocks);
             let (sites, gpr, xmm, frame) =
                 callee_save_sites(&self.instructions, &blocks, image.abi);
             save_sites = sites;
@@ -269,6 +281,16 @@ impl Worker {
         let raw_name = raw_name
             .cloned()
             .unwrap_or_else(|| format!("sub_{:x}", span.start_va));
+        let fingerprint = DIFF.then(|| {
+            match_fingerprint(
+                &self.instructions,
+                image,
+                &mut self.factory,
+                blocks.len(),
+                loop_count,
+                stats.total_instructions(),
+            )
+        });
         Ok(FunctionReport {
             start_va: span.start_va,
             end_va: span.end_va,
@@ -278,6 +300,7 @@ impl Worker {
             symbol_origin,
             stats,
             pressure,
+            fingerprint,
             ..FunctionReport::default()
         })
     }
@@ -367,10 +390,10 @@ fn basic_blocks(instructions: &[Instruction], need_predecessors: bool) -> Vec<Ba
     blocks
 }
 
-fn mark_loops(blocks: &mut [BasicBlock]) {
+fn mark_loops(blocks: &mut [BasicBlock]) -> usize {
     let n = blocks.len();
     if n == 0 {
-        return;
+        return 0;
     }
     if n > 512 {
         // Bounded-cost approximation for enormous functions: one interval per
@@ -389,22 +412,24 @@ fn mark_loops(blocks: &mut [BasicBlock]) {
         }
         let mut ends = vec![0usize; n + 1];
         let mut depth = 0;
+        let mut loop_count = 0;
         for (index, block) in blocks.iter_mut().enumerate() {
             depth -= ends[index];
             if let Some(tail) = tails[index] {
+                loop_count += 1;
                 depth += 1;
                 ends[tail + 1] += 1;
             }
             block.loop_depth = depth;
         }
-        return;
+        return loop_count;
     }
     if !blocks
         .iter()
         .enumerate()
         .any(|(i, b)| b.successors.into_iter().flatten().any(|s| s <= i))
     {
-        return;
+        return 0;
     }
     // Each disconnected region has its own synthetic entry. This makes static
     // coverage independent of whether the loader could recover all callers.
@@ -464,6 +489,7 @@ fn mark_loops(blocks: &mut [BasicBlock]) {
         }
     }
     // Union the natural loops of every latch targeting the same header.
+    let mut loop_count = 0;
     for head in 0..n {
         stack.clear();
         stack.extend(
@@ -476,6 +502,7 @@ fn mark_loops(blocks: &mut [BasicBlock]) {
         if stack.is_empty() {
             continue;
         }
+        loop_count += 1;
         let mut members = singleton(head);
         while let Some(i) = stack.pop() {
             if contains(&members, i) || !contains(&dom[i], head) {
@@ -488,6 +515,83 @@ fn mark_loops(blocks: &mut [BasicBlock]) {
             block.loop_depth += usize::from(contains(&members, i));
         }
     }
+    loop_count
+}
+
+/// Hash content rather than VAs so relocation and image-base changes do not
+/// alter the matching evidence. Keep integer SIMD masks as FP-kernel anchors.
+fn match_fingerprint(
+    instructions: &[Instruction],
+    image: &LoadedImage,
+    factory: &mut InstructionInfoFactory,
+    bb_count: usize,
+    loop_count: usize,
+    insn_count: u64,
+) -> MatchFingerprint {
+    let mut result = MatchFingerprint {
+        bb_count: bb_count as u64,
+        loop_count: loop_count as u64,
+        insn_count,
+        ..MatchFingerprint::default()
+    };
+    for instr in instructions.iter().filter(|i| !i.is_invalid()) {
+        let flow = instr.flow_control();
+        if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
+            result.call_count += 1;
+            let target = if flow == FlowControl::Call
+                && matches!(
+                    instr.op0_kind(),
+                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                ) {
+                Some(instr.near_branch_target())
+            } else if instr.is_ip_rel_memory_operand() {
+                Some(instr.ip_rel_memory_address())
+            } else {
+                None
+            };
+            if let Some(name) = target.and_then(|va| image.iat_thunks.get(&va)) {
+                result.iat_calls.insert(name.clone());
+            }
+        }
+        if !instr.is_ip_rel_memory_operand() {
+            continue;
+        }
+        let va = instr.ip_rel_memory_address();
+        let memory = instr.memory_size();
+        let size = memory.size();
+        let string_hash = image.rdata_strings.get(&va);
+        let fp_memory = matches!(
+            memory.element_type(),
+            iced_x86::MemorySize::Float32 | iced_x86::MemorySize::Float64
+        );
+        let constant_load = matches!(size, 4 | 8 | 16)
+            && (fp_memory || simd_width(instr).is_some_and(|width| width != SimdWidth::Mask));
+        if string_hash.is_none() && !constant_load {
+            continue;
+        }
+        let info = factory.info(instr);
+        let load = (0..instr.op_count())
+            .any(|i| instr.op_kind(i) == OpKind::Memory && reads(info.op_access(i)));
+        if let Some(&hash) = string_hash
+            && ((load && !fp_memory) || instr.mnemonic() == Mnemonic::Lea)
+        {
+            result.rdata_string_hashes.insert(hash);
+        }
+        if !constant_load || !load {
+            continue;
+        }
+        if let Some((&base, bytes)) = image.rdata_bytes.range(..=va).next_back()
+            && let Ok(offset) = usize::try_from(va - base)
+            && let Some(end) = offset.checked_add(size)
+            && let Some(data) = bytes.get(offset..end)
+        {
+            let hash = data.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+            result.fp_const_hashes.insert(hash);
+        }
+    }
+    result
 }
 
 const GPR_MASK: u64 = 0xffff;
