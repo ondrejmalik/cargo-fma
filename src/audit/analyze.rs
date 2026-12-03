@@ -98,16 +98,7 @@ fn analyze_diff_functions(
         .functions
         .par_iter()
         .map_init(Worker::new, |worker, span| {
-            let mut report = worker.analyze::<true>(image, span, window)?;
-            report.fingerprint = Some(match_fingerprint(
-                &worker.instructions,
-                image,
-                &mut worker.factory,
-                worker.cfg_counts.0,
-                worker.cfg_counts.1,
-                report.stats.total_instructions(),
-            ));
-            Ok(report)
+            worker.analyze_impl::<true, true>(image, span, window)
         })
         .collect()
 }
@@ -129,8 +120,6 @@ struct Worker {
     factory: InstructionInfoFactory,
     instructions: Vec<Instruction>,
     effects: Vec<(u64, u64)>,
-    // Recorded only when the pressure pass has already built a CFG.
-    cfg_counts: (usize, usize),
 }
 
 impl Worker {
@@ -139,11 +128,19 @@ impl Worker {
             factory: InstructionInfoFactory::new(),
             instructions: Vec::new(),
             effects: Vec::new(),
-            cfg_counts: (0, 0),
         }
     }
 
     fn analyze<const PRESSURE: bool>(
+        &mut self,
+        image: &LoadedImage,
+        span: &FunctionSpan,
+        window: usize,
+    ) -> Result<FunctionReport, String> {
+        self.analyze_impl::<PRESSURE, false>(image, span, window)
+    }
+
+    fn analyze_impl<const PRESSURE: bool, const DIFF: bool>(
         &mut self,
         image: &LoadedImage,
         span: &FunctionSpan,
@@ -174,9 +171,14 @@ impl Worker {
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
         let mut excluded = 0;
+        let mut loop_count = 0;
         if PRESSURE {
             blocks = basic_blocks(&self.instructions, true);
-            self.cfg_counts = (blocks.len(), mark_loops(&mut blocks));
+            if DIFF {
+                loop_count = mark_loops_impl::<true>(&mut blocks);
+            } else {
+                mark_loops(&mut blocks);
+            }
             let (sites, gpr, xmm, frame) =
                 callee_save_sites(&self.instructions, &blocks, image.abi);
             save_sites = sites;
@@ -305,6 +307,18 @@ impl Worker {
         let raw_name = raw_name
             .cloned()
             .unwrap_or_else(|| format!("sub_{:x}", span.start_va));
+        // Only the diff specialization counts loop headers and hashes anchors.
+        // Reuse its pressure CFG without adding state to ordinary Rayon workers.
+        let fingerprint = DIFF.then(|| {
+            match_fingerprint(
+                &self.instructions,
+                image,
+                &mut self.factory,
+                blocks.len(),
+                loop_count,
+                stats.total_instructions(),
+            )
+        });
         Ok(FunctionReport {
             start_va: span.start_va,
             end_va: span.end_va,
@@ -314,6 +328,7 @@ impl Worker {
             symbol_origin,
             stats,
             pressure,
+            fingerprint,
             ..FunctionReport::default()
         })
     }
@@ -403,7 +418,11 @@ fn basic_blocks(instructions: &[Instruction], need_predecessors: bool) -> Vec<Ba
     blocks
 }
 
-fn mark_loops(blocks: &mut [BasicBlock]) -> usize {
+fn mark_loops(blocks: &mut [BasicBlock]) {
+    mark_loops_impl::<false>(blocks);
+}
+
+fn mark_loops_impl<const COUNT: bool>(blocks: &mut [BasicBlock]) -> usize {
     let n = blocks.len();
     if n == 0 {
         return 0;
@@ -429,7 +448,9 @@ fn mark_loops(blocks: &mut [BasicBlock]) -> usize {
         for (index, block) in blocks.iter_mut().enumerate() {
             depth -= ends[index];
             if let Some(tail) = tails[index] {
-                loop_count += 1;
+                if COUNT {
+                    loop_count += 1;
+                }
                 depth += 1;
                 ends[tail + 1] += 1;
             }
@@ -515,7 +536,9 @@ fn mark_loops(blocks: &mut [BasicBlock]) -> usize {
         if stack.is_empty() {
             continue;
         }
-        loop_count += 1;
+        if COUNT {
+            loop_count += 1;
+        }
         let mut members = singleton(head);
         while let Some(i) = stack.pop() {
             if contains(&members, i) || !contains(&dom[i], head) {
@@ -3268,6 +3291,14 @@ mod tests {
             blocks.iter().map(|b| b.loop_depth).collect::<Vec<_>>(),
             [0, 1, 2, 1, 0]
         );
+        let mut counted = basic_blocks(&instrs, true);
+        assert_eq!(mark_loops_impl::<true>(&mut counted), 2);
+        assert!(
+            blocks
+                .iter()
+                .zip(&counted)
+                .all(|(a, b)| a.loop_depth == b.loop_depth)
+        );
 
         // More than 512 blocks selects the bounded backedge approximation.
         let mut code = vec![0x90];
@@ -3290,6 +3321,14 @@ mod tests {
             blocks[1..blocks.len() - 1]
                 .iter()
                 .all(|b| b.loop_depth == 1)
+        );
+        let mut counted = basic_blocks(&instrs, true);
+        assert_eq!(mark_loops_impl::<true>(&mut counted), 1);
+        assert!(
+            blocks
+                .iter()
+                .zip(&counted)
+                .all(|(a, b)| a.loop_depth == b.loop_depth)
         );
     }
 

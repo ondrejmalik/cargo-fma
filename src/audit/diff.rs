@@ -805,6 +805,14 @@ mod tests {
         img.rdata_bytes.insert(data, (1..=35).collect());
         img.rdata_strings.insert(data + 4, 123); // store, not string reference
         let ordinary = analyze_image(&img, &AuditConfig::default()).unwrap();
+        let pressure = analyze_image(
+            &img,
+            &AuditConfig {
+                pressure: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let diff = analyze_image(
             &img,
             &AuditConfig {
@@ -816,6 +824,10 @@ mod tests {
         assert_eq!(ordinary.stats, diff.stats);
         assert!(ordinary.functions[0].fingerprint.is_none());
         assert!(ordinary.functions[0].pressure.is_none());
+        assert!(pressure.functions[0].fingerprint.is_none());
+        assert!(pressure.functions[0].pressure.is_some());
+        assert_eq!(pressure.functions[0].pressure, diff.functions[0].pressure);
+        assert_eq!(pressure.stats, diff.stats);
         let fp = diff.functions[0].fingerprint.as_ref().unwrap();
         assert_eq!(fp.fp_const_hashes.len(), 3);
         assert!(fp.rdata_string_hashes.is_empty());
