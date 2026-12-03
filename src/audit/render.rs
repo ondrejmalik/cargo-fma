@@ -327,29 +327,52 @@ fn render_pressure(
     }
 }
 
+pub(super) fn ranked_functions<'a>(
+    report: &'a AuditReport,
+    config: &AuditConfig,
+) -> Result<Vec<&'a FunctionReport>, String> {
+    let selection = FunctionFilter::new(config)?;
+    Ok(rank_selected(report, config, &selection))
+}
+
+fn rank_selected<'a>(
+    report: &'a AuditReport,
+    config: &AuditConfig,
+    selection: &FunctionFilter<'_>,
+) -> Vec<&'a FunctionReport> {
+    let key = effective_sort(config);
+    let mut ranked: Vec<_> = report
+        .functions
+        .iter()
+        .filter(|f| selection.matches(f))
+        .map(|f| (sort_score(f, key, &config.filter), f))
+        .collect();
+    // A stable sort preserves discovery order for equal scores.
+    ranked.sort_by_key(|(score, _)| Reverse(*score));
+    ranked.into_iter().map(|(_, f)| f).collect()
+}
+
 fn render_top(
     out: &mut String,
     report: &AuditReport,
     config: &AuditConfig,
     selection: &FunctionFilter<'_>,
     limit: usize,
-) {
-    let key = effective_sort(config);
-    let mut ranked: Vec<_> = selection
-        .functions(report)
-        .map(|f| (sort_score(f, key, &config.filter), f))
-        .collect();
-    // A stable sort preserves discovery order for equal scores.
-    ranked.sort_by_key(|(score, _)| Reverse(*score));
-    let count = limit.min(ranked.len());
+) -> Result<(), String> {
+    let mut ranked = rank_selected(report, config, selection);
+    ranked.truncate(limit);
+    let count = ranked.len();
     let _ = writeln!(out, "\n  Top {count} Functions:");
     let mut header =
         "  #    Function                           |  Insns |  PkdFP | Unfus".to_owned();
     if config.pressure {
         header.push_str(" | VecPk(Lp) | Spills(F) | NV-XMM");
     }
+    if config.mca {
+        let _ = write!(header, " |   IPC | RThru | Bottleneck ({})", config.mcpu);
+    }
     let _ = writeln!(out, "{header}\n  {}", "-".repeat(header.len() - 2));
-    for (i, (_, function)) in ranked.into_iter().take(count).enumerate() {
+    for (i, function) in ranked.iter().enumerate() {
         let s = &function.stats;
         let name = trunc_mid(&function.short_name, 34);
         let _ = write!(
@@ -364,8 +387,31 @@ fn render_top(
         if config.pressure {
             render_pressure(out, function.pressure.as_ref(), s, report.abi);
         }
+        if config.mca {
+            if let Some(metrics) = function.mca.as_ref().filter(|m| m.mcpu == config.mcpu) {
+                let _ = write!(
+                    out,
+                    " | {:>5.2} | {:>5.2} | {}",
+                    metrics.ipc,
+                    metrics.block_rthroughput,
+                    metrics.bottleneck.as_deref().unwrap_or("N/A")
+                );
+            } else {
+                let _ = write!(out, " | {:>5} | {:>5} | N/A", "N/A", "N/A");
+            }
+        }
         out.push('\n');
     }
+    if config.print_asm_cmds {
+        out.push('\n');
+        out.push_str(&super::inspect::print_asm_commands(
+            &report.binary,
+            &ranked,
+            report.image_base,
+            &super::inspect_options(config),
+        )?);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -625,7 +671,7 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
     if let Some((a, b)) = config.matrix {
         render_matrix(&mut out, &stats.simd, f, a, b, active)?;
     }
-    let top = config.top.or(config.pressure.then_some(5));
+    let top = config.effective_top();
     if (top.is_some() || config.by_crate) && f.is_active() {
         let _ = writeln!(
             out,
@@ -636,7 +682,7 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
         render_by_crate(&mut out, report, &selection);
     }
     if let Some(limit) = top {
-        render_top(&mut out, report, config, &selection, limit);
+        render_top(&mut out, report, config, &selection, limit)?;
     }
     Ok(out)
 }
@@ -873,6 +919,45 @@ mod tests {
             ..RegisterPressure::default()
         });
         report_from(vec![a, b, c])
+    }
+
+    #[test]
+    fn mca_columns_and_commands_follow_displayed_rows() {
+        let mut report = ranking_fixture();
+        report.image_base = 0x1000;
+        report.binary = "sample.asm".into();
+        for (i, f) in report.functions.iter_mut().enumerate() {
+            f.start_va = 0x1000 + (i as u64) * 0x10;
+            f.symbol_origin = SymbolOrigin::RyuJit;
+        }
+        report.functions[1].mca = Some(super::super::model::McaMetrics {
+            mcpu: "znver2".into(),
+            ipc: 2.25,
+            block_rthroughput: 1.5,
+            total_uops: 30,
+            bottleneck: Some("FPU0".into()),
+        });
+        let config = AuditConfig {
+            top: Some(2),
+            pressure: true,
+            mca: true,
+            print_asm_cmds: true,
+            ..AuditConfig::default()
+        };
+        let out = render_report(&report, &config).unwrap();
+        assert_eq!(ranked_names(&out), ["beta", "alpha"]);
+        assert!(out.contains("Bottleneck (znver2)"), "{out}");
+        let row = |name| {
+            out.lines()
+                .find(|line| line.trim_start().starts_with('#') && line.contains(name))
+                .unwrap()
+        };
+        assert!(row("beta").contains("2.25 |  1.50 | FPU0"), "{out}");
+        assert!(row("alpha").ends_with("N/A |   N/A | N/A"), "{out}");
+        assert!(!out.contains("--inspect 0x20"), "{out}");
+        let b = out.find("--inspect 0x10").unwrap();
+        let a = out.find("--inspect 0x0").unwrap();
+        assert!(b < a, "{out}");
     }
 
     fn ranked_names(out: &str) -> Vec<&str> {

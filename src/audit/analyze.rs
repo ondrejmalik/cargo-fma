@@ -13,6 +13,9 @@ use super::model::{
     SimdInstruction, SimdWidth, SymbolOrigin,
 };
 
+#[path = "inspect.rs"]
+pub(super) mod inspect;
+
 /// Decode each span independently, sharing scratch storage within each Rayon job.
 pub(super) fn analyze_image(
     image: &LoadedImage,

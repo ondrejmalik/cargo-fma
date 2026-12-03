@@ -850,6 +850,26 @@ pub struct AuditConfig {
     pub dbghelp_no_map: bool,
     #[serde(default)]
     pub dbghelp_fuzzy: bool,
+    #[serde(default)]
+    pub mca: bool,
+    #[serde(default)]
+    pub mca_detail: Option<String>,
+    #[serde(default = "default_mcpu")]
+    pub mcpu: String,
+    #[serde(default)]
+    pub llvm_mca: Option<PathBuf>,
+    #[serde(default)]
+    pub inspect: Option<String>,
+    #[serde(default)]
+    pub fma_obj: Option<PathBuf>,
+    #[serde(default)]
+    pub print_asm_cmds: bool,
+    #[serde(default)]
+    pub fast_mode_hint: bool,
+}
+
+fn default_mcpu() -> String {
+    "znver2".into()
 }
 
 impl Default for AuditConfig {
@@ -868,26 +888,35 @@ impl Default for AuditConfig {
             dbghelp: None,
             dbghelp_no_map: false,
             dbghelp_fuzzy: false,
+            mca: false,
+            mca_detail: None,
+            mcpu: default_mcpu(),
+            llvm_mca: None,
+            inspect: None,
+            fma_obj: None,
+            print_asm_cmds: false,
+            fast_mode_hint: false,
         }
     }
 }
 
 impl AuditConfig {
+    pub fn effective_top(&self) -> Option<usize> {
+        self.top
+            .or((self.pressure || self.mca || self.print_asm_cmds).then_some(5))
+    }
+
     /// Spills and pressure are derived by the optional CFG pass, even when
     /// their values are needed only to rank functions or roll up namespaces.
     pub fn needs_pressure_analysis(&self) -> bool {
         self.pressure
             || self.by_crate
-            || (self.top.is_some()
+            || ((self.effective_top().is_some()
+                || self.inspect.is_some()
+                || self.mca_detail.is_some())
                 && matches!(self.sort, Some(SortKey::Spills | SortKey::Pressure)))
     }
 }
-
-// Issue #11 will register the runner in audit/mod.rs for production use.
-// Compile its tests now without modifying that issue's integration scope.
-#[cfg(test)]
-#[path = "mca.rs"]
-mod mca;
 
 #[cfg(test)]
 mod tests {
