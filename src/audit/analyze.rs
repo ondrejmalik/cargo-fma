@@ -18,7 +18,7 @@ pub(super) fn analyze_image(
     config: &AuditConfig,
 ) -> Result<AuditReport, String> {
     let start = Instant::now();
-    let functions: Vec<FunctionReport> = image
+    let results: Vec<(FunctionReport, Option<(u64, u64)>)> = image
         .functions
         .par_iter()
         .map_init(Worker::new, |worker, span| {
@@ -26,8 +26,21 @@ pub(super) fn analyze_image(
         })
         .collect::<Result<_, _>>()?;
     let mut stats = AnalysisStats::default();
-    for function in &functions {
+    let mut functions = Vec::with_capacity(results.len());
+    let mut first_invalid = None;
+    for (function, invalid) in results {
         stats.merge(&function.stats);
+        if first_invalid.is_none() {
+            first_invalid = invalid;
+        }
+        functions.push(function);
+    }
+    if let Some((ip, start_va)) = first_invalid
+        && stats.total_instructions() == 0
+    {
+        return Err(format!(
+            "No valid x86-64 instructions decoded (first invalid instruction at {ip:#x} in function {start_va:#x})"
+        ));
     }
     let text_bytes = if image.text_sections.is_empty() {
         image
@@ -90,17 +103,29 @@ impl Worker {
         image: &LoadedImage,
         span: &FunctionSpan,
         window: usize,
-    ) -> Result<FunctionReport, String> {
+    ) -> Result<(FunctionReport, Option<(u64, u64)>), String> {
+        // Native PE64/ELF/COFF .text spans can legitimately embed inline switch
+        // jump tables and byte lookup tables (e.g., MSVC/CRT codegen). Degrade
+        // gracefully on invalid bytes in native images while keeping strict
+        // validation for pre-parsed RyuJIT dumps and unknown formats.
+        let allow_inline_data = matches!(
+            image.format,
+            BinaryFormat::Pe64 | BinaryFormat::Elf | BinaryFormat::Coff
+        );
         self.instructions.clear();
+        let mut first_invalid = None;
         let mut decoder = Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE);
         while decoder.can_decode() {
             let instr = decoder.decode();
             if instr.is_invalid() {
-                return Err(format!(
-                    "Invalid or truncated x86-64 instruction at {:#x} in function {:#x}",
-                    instr.ip(),
-                    span.start_va
-                ));
+                if !allow_inline_data {
+                    return Err(format!(
+                        "Invalid or truncated x86-64 instruction at {:#x} in function {:#x}",
+                        instr.ip(),
+                        span.start_va
+                    ));
+                }
+                first_invalid.get_or_insert((instr.ip(), span.start_va));
             }
             self.instructions.push(instr);
         }
@@ -109,6 +134,11 @@ impl Worker {
         let mut domains = [None; 32];
         self.work.clear();
         for (position, instr) in self.instructions.iter().enumerate() {
+            if instr.is_invalid() {
+                mul_defs.fill(None);
+                domains.fill(None);
+                continue;
+            }
             let flow = instr.flow_control();
             if flow != FlowControl::Next {
                 mul_defs.fill(None);
@@ -188,16 +218,19 @@ impl Worker {
         let raw_name = raw_name
             .cloned()
             .unwrap_or_else(|| format!("sub_{:x}", span.start_va));
-        Ok(FunctionReport {
-            start_va: span.start_va,
-            end_va: span.end_va,
-            full_name: raw_name.clone(),
-            short_name: raw_name.clone(),
-            raw_name,
-            symbol_origin,
-            stats,
-            ..FunctionReport::default()
-        })
+        Ok((
+            FunctionReport {
+                start_va: span.start_va,
+                end_va: span.end_va,
+                full_name: raw_name.clone(),
+                short_name: raw_name.clone(),
+                raw_name,
+                symbol_origin,
+                stats,
+                ..FunctionReport::default()
+            },
+            first_invalid,
+        ))
     }
 
     /// May-be-dirty dataflow. Seed every wide AVX instruction (static coverage
@@ -216,7 +249,9 @@ impl Worker {
             }
             self.dirty[index] = true;
             let instr = &self.instructions[index];
-            if matches!(instr.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall) {
+            if instr.is_invalid()
+                || matches!(instr.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall)
+            {
                 continue;
             }
             let flow = instr.flow_control();
@@ -2589,5 +2624,34 @@ mod tests {
         let error = analyze_image(&image(&[&[0x62]]), &AuditConfig::default()).unwrap_err();
         assert!(error.contains("0x1000"));
         assert!(error.contains("Invalid or truncated"));
+    }
+
+    #[test]
+    fn native_inline_data_degrades_gracefully_and_acts_as_barrier() {
+        // vmulps xmm0,xmm0,xmm1 | 0x1e (invalid in 64-bit, e.g. switch table) | vaddps xmm0,xmm0,xmm2
+        let fma_split = [0xc5, 0xf8, 0x59, 0xc1, 0x1e, 0xc5, 0xf8, 0x58, 0xc2];
+        // vaddps ymm0,ymm0,ymm1 | 0x07 (invalid in 64-bit) | addps xmm0,xmm1 | ret
+        let avx_split = [0xc5, 0xfc, 0x58, 0xc1, 0x07, 0x0f, 0x58, 0xc1, 0xc3];
+        // vaddps xmm0,xmm0,xmm1 | 0x1e (invalid) | vpaddd xmm2,xmm0,xmm3
+        let domain_split = [0xc5, 0xf8, 0x58, 0xc1, 0x1e, 0xc5, 0xf9, 0xfe, 0xd3];
+        for format in [BinaryFormat::Pe64, BinaryFormat::Elf, BinaryFormat::Coff] {
+            let mut img = image(&[&fma_split, &avx_split, &domain_split]);
+            img.format = format;
+            let report = analyze_image(&img, &AuditConfig::default()).unwrap();
+            assert_eq!(report.stats.total_instructions(), 7, "{format:?}");
+            assert_eq!(report.stats.unfused.windowed_total(), 0, "{format:?}");
+            assert_eq!(report.stats.hazards.sse_avx_hazards, 0, "{format:?}");
+            assert_eq!(report.stats.hazards.fp_int_cross, 0, "{format:?}");
+
+            // All-invalid native image still fails cleanly (AG-01).
+            let mut broken = image(&[&[0x1e, 0x07, 0x62]]);
+            broken.format = format;
+            let err = analyze_image(&broken, &AuditConfig::default()).unwrap_err();
+            assert!(
+                err.contains("No valid x86-64 instructions"),
+                "{format:?}: {err}"
+            );
+            assert!(err.contains("0x1000"), "{format:?}: {err}");
+        }
     }
 }
