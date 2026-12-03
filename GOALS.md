@@ -2,25 +2,22 @@
 
 > Every PR must advance an active Goal (`G-*`) and never violate an Anti-Goal (`AG-*`). Changes to `GOALS.md` pause for human merge (`needs-human`). Full technical spec: [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md). Reference prototype & design: [prototype.html](prototype.html) and [brainstorming.md](brainstorming.md).
 
-## Active Milestone: `v0.4-mca-inspect`
+## Active Milestone: `v0.5-diff-ci-gates`
 
-- **Exit Criteria:** All `G-08`..`G-10` merged, `python scripts/ci.py all` green on Windows and Linux, built-in `llvm-mca` runner (innermost natural loop extraction, `GasFormatter` + `0(%rip)` sanitizer, batched `-json` summary mode, and `-bottleneck-analysis -timeline` detail mode), Option A `cargo-show-asm` (`cargo asm --file`) bridge + `--print-asm-cmds` / `--fast-mode-hint` + annotated `iced-x86` Intel disassembler fallback, and full CLI/render integration (`--mca`, `--mca-detail`, `--mcpu`, `--llvm-mca`, `--inspect`/`--asm`, `--fma-obj`, `--print-asm-cmds`).
-- **Active Label:** `goal:v0.4-mca-inspect`
+- **Exit Criteria:** All `G-11`..`G-13` merged, `python scripts/ci.py all` green on Windows and Linux, 3-tier stripped-safe cross-binary matcher + `--diff <BASE> <NEW>` binary & per-function delta engine, structured `--json` export with `--fail-on-unfused` / `--fail-on-hazards` CI gates, and end-to-end `fast` vs `nuclear` `--diff` verification with `--audit` pass-throughs and full `README.md` documentation.
+- **Active Label:** `goal:v0.5-diff-ci-gates`
 
-### Active Goals (`G-08`..`G-10`)
-- **`G-08` — Built-in `llvm-mca` Runner (`product`):** Implement `src/audit/mca.rs` with tool discovery (`--llvm-mca` -> `ir::find_llvm_tool` -> `PATH`), innermost natural loop extraction, `GasFormatter` + `0(%rip)` sanitizer, batched `-json` summary mode, and `-bottleneck-analysis -timeline` detail mode (`#9`).
-- **`G-09` — Option A `cargo-show-asm` Bridge & Annotated `iced-x86` Fallback (`product`):** Implement `src/audit/inspect.rs` for `cargo asm --file` on `Native`/`Pdb` symbols, `--print-asm-cmds` / `--fast-mode-hint`, and automatic annotated `iced-x86` Intel disassembler fallback for stripped/`DbgHelp`/`Synthetic`/`RyuJit` functions (`#10`).
-- **`G-10` — CLI & Renderer Integration for MCA & Inspect (`product`):** Wire `--mca`, `--mca-detail`, `--mcpu`, `--llvm-mca`, `--inspect`/`--asm`, `--fma-obj`, `--print-asm-cmds`, and `--fast-mode-hint` into `AuditConfig`, `src/audit/{mod,render}.rs`, and `src/main.rs` (`#11`).
+### Active Goals (`G-11`..`G-13`)
+- **`G-11` — 3-Tier Matcher & `--diff` Delta Engine (`product`):** Stripped-safe cross-binary function matcher (`[T1:name]` -> `[T2:anchor]` `.rdata`/IAT Jaccard -> `[T3:cfg+const]` FP constant pool + CFG shape) and `--diff <BASE> <NEW>` binary + per-function delta engine (`#12`).
+- **`G-12` — `--json` Schema & CI Gates (`product`):** Structured `--json` schema export (tensor, ISA gens, functions, pressure, MCA, diffs) and CI threshold gates (`--fail-on-unfused <MAX>`, `--fail-on-hazards <MAX>`) (`#13`).
+- **`G-13` — E2E `--diff` Verification & Docs (`product`):** End-to-end `fast` vs `nuclear` `--diff` verification in `scripts/headless_e2e.py`, `--audit` build pass-throughs, and full `README.md` CLI/feature documentation (`#14`).
 
-## Completed & Pre-Seeded Milestones
+## Completed Milestones
 - **Completed:**
   - `v0.1-baseline`: `cargo fma fast`, `contract`, `nuclear` Fat-LTO IR rewrite & transparent linker wrapper, and legacy `llvm-objdump` auditor.
   - `v0.2-core-engine-filters` (`G-01`..`G-04`, `#2`–`#5`, `#24`): Pure-Rust `iced-x86` + `object` + `gimli` engine replacing `llvm-objdump`, 4D `SimdTensor` + per-ISA `SimdAggregate`, composable filter algebra, multi-format loader (PE64/ELF/COFF/RyuJIT), ISA generation histogram + runtime dispatch heuristic, windowed unfused FMA & SSE↔AVX hazards, dual-denominator summary + 2D `--matrix` view, and graceful native inline `.text` data handling.
   - `v0.3-pressure-symbols` (`G-05`..`G-07`, `#6`–`#8`, `#30`, `#34`): Intra-function CFG & natural loop backward `u64` register-pressure analysis with Win64/SysV callee-save exclusion (including `movdqa`/`RBP`/`__chkstk` prologues) and direct vs. folded stack spills, pluggable 4-tier symbol resolver (`Native > Pdb > Windows --dbghelp proxy > Synthetic`, preserving `RyuJit`) + universal Rust/MSVC/Itanium/.NET demangling and namespace rollup, and per-function `--top N` / `--sort` / `--pressure` / `--by-crate` views.
-- **Pre-Seeded (`planned`) — `v0.5-diff-ci-gates` (`G-11`..`G-13`, `#12`–`#14`):**
-  - `G-11` (`#12`): 3-tier stripped-safe cross-binary function matcher (`[T1:name]` -> `[T2:anchor]` `.rdata`/IAT Jaccard -> `[T3:cfg+const]` FP constant pool + CFG shape) and `--diff <BASE> <NEW>` binary + per-function delta engine.
-  - `G-12` (`#13`): Structured `--json` schema export (tensor, ISA gens, functions, pressure, MCA, diffs) and CI threshold gates (`--fail-on-unfused <MAX>`, `--fail-on-hazards <MAX>`).
-  - `G-13` (`#14`): End-to-end `fast` vs `nuclear` `--diff` verification in `scripts/headless_e2e.py`, `--audit` build pass-throughs, and full `README.md` CLI/feature documentation.
+  - `v0.4-mca-inspect` (`G-08`..`G-10`, `#9`–`#11`, `#39`): Built-in fail-closed `llvm-mca` runner (sysroot/`PATH`/`--llvm-mca` discovery, innermost natural loop extraction, `GasFormatter` `0(%rip)` sanitizer, batched `-json` summary + `-bottleneck-analysis -timeline` detail), Option A `cargo asm --file` bridge with annotated `iced-x86` fallback, RVA-exact `--print-asm-cmds` / `--fast-mode-hint` replay commands, and `--mca` / `--mca-detail` / `--mcpu` / `--inspect` / `--fma-obj` CLI integration.
 
 ## Non-Goals (`NG-*`)
 - `NG-01` Heavy external CLI parser frameworks (`clap`, `structopt`); preserve `cargo-fma`'s lightweight manual CLI argument parsing and fast compile times.
