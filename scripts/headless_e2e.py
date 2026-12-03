@@ -133,8 +133,9 @@ def verify_smoke_project(binary: Path) -> None:
         nuclear_env["CARGO_TARGET_DIR"] = str(proj / "nuclear-target")
         bin_rel = Path("nuclear-target/release") / bin_rel.name
         bin_abs = proj / bin_rel
+        nuclear_cmd = [str(binary), "nuclear", "--keep-debug", "--audit", str(bin_rel), "--audit-top", "1"]
         r_nuc = subprocess.run(
-            [str(binary), "nuclear", "--keep-debug", "--audit", str(bin_rel), "--audit-top", "1", "--audit-mca"],
+            nuclear_cmd,
             cwd=proj,
             env=nuclear_env,
             capture_output=True,
@@ -159,10 +160,40 @@ def verify_smoke_project(binary: Path) -> None:
         for required_label in (
             "via iced-x86 | ", "Scalar FP (ss/sd)", "128-bit (xmm)", "256-bit (ymm)",
             "True FP Compute", "ISA Generations", "Unfused (win=8)", "Spills & Hazards",
-            "Top 1 Functions:", "IPC | RThru | Bottleneck",
+            "Top 1 Functions:",
         ):
             if required_label not in audit_out:
                 raise SystemExit(f"headless_e2e: nuclear audit missing `{required_label}`:\n{audit_out}")
+
+        # MCA is optional: require successful forwarding when the tool is
+        # installed, and an explicit failure when it is absent. Never skip
+        # the ordinary audit or the native diff on either host.
+        sysroot = Path(subprocess.check_output(
+            ["rustc", "--print", "sysroot"], cwd=proj, env=nuclear_env, text=True, timeout=30,
+        ).strip())
+        host = next(line.removeprefix("host: ").strip() for line in subprocess.check_output(
+            ["rustc", "-vV"], cwd=proj, env=nuclear_env, text=True, timeout=30,
+        ).splitlines() if line.startswith("host: "))
+        tool = "llvm-mca.exe" if os.name == "nt" else "llvm-mca"
+        candidates = [sysroot / "lib" / "rustlib" / host / "bin" / tool]
+        candidates.extend(proj / directory / tool for directory in nuclear_env.get("PATH", "").split(os.pathsep))
+        has_mca = any(p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)) for p in candidates)
+        r_mca = subprocess.run(
+            [*nuclear_cmd, "--audit-mca"], cwd=proj, env=nuclear_env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=180,
+        )
+        if has_mca:
+            if r_mca.returncode != 0 or any(label not in r_mca.stdout for label in (
+                "via iced-x86 | ", "Top 1 Functions:", "IPC | RThru | Bottleneck",
+            )):
+                raise SystemExit(f"headless_e2e: MCA audit failed:\n{r_mca.stdout}\n{r_mca.stderr}")
+            print("headless_e2e: real post-build MCA forwarding passed")
+        else:
+            if (r_mca.returncode != 1
+                    or "llvm-mca not found in the Rust sysroot or PATH" not in r_mca.stderr
+                    or "via iced-x86 | " in r_mca.stdout):
+                raise SystemExit(f"headless_e2e: missing MCA tool did not fail explicitly:\n{r_mca.stdout}\n{r_mca.stderr}")
+            print("headless_e2e: llvm-mca absent; verified explicit failure of post-build MCA forwarding")
 
         # 3. Direct standalone `cargo-fma audit <bin>`
         r_aud = subprocess.run(
