@@ -153,7 +153,19 @@ fn command_line(args: &[std::ffi::OsString]) -> String {
     out
 }
 
-fn audit_command(binary: &Path, function: &FunctionReport, opts: &InspectOptions<'_>) -> String {
+fn audit_command(
+    binary: &Path,
+    function: &FunctionReport,
+    image_base: u64,
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    // Names (including inferred and JIT names) can collide, and ranks change
+    // with sorting and filtering. The image-relative start address identifies
+    // this span in the same audited artifact regardless of the displayed list.
+    let rva = function
+        .start_va
+        .checked_sub(image_base)
+        .ok_or("function VA precedes image base")?;
     let mut args = vec!["fma".into(), "audit".into(), binary.as_os_str().to_owned()];
     if let Some(pdb) = &opts.audit.pdb {
         args.extend(["--pdb".into(), pdb.as_os_str().to_owned()]);
@@ -173,11 +185,8 @@ fn audit_command(binary: &Path, function: &FunctionReport, opts: &InspectOptions
     if let Some(path) = opts.fma_obj {
         args.extend(["--fma-obj".into(), path.as_os_str().to_owned()]);
     }
-    args.extend([
-        "--inspect".into(),
-        function.short_name.trim_start_matches('~').into(),
-    ]);
-    command_line(&args)
+    args.extend(["--inspect".into(), format!("0x{rva:x}").into()]);
+    Ok(command_line(&args))
 }
 
 fn fast_command(function: &FunctionReport, cpu: &str) -> String {
@@ -197,6 +206,7 @@ fn fast_command(function: &FunctionReport, cpu: &str) -> String {
 pub(in crate::audit) fn print_asm_commands(
     binary: &Path,
     ranked: &[&FunctionReport],
+    image_base: u64,
     opts: &InspectOptions<'_>,
 ) -> Result<String, String> {
     let path = artifact(binary, opts.fma_obj)?;
@@ -205,7 +215,7 @@ pub(in crate::audit) fn print_asm_commands(
         let command = if native_symbol(function) {
             command_line(&bridge_args(&path, function, opts))
         } else {
-            audit_command(binary, function, opts)
+            audit_command(binary, function, image_base, opts)?
         };
         let _ = writeln!(out, "    $ {command}");
         if opts.fast_mode_hint && native_symbol(function) {
@@ -547,16 +557,122 @@ mod tests {
             fast_mode_hint: true,
             audit: &audit,
         };
-        let commands = print_asm_commands(Path::new("a b.exe"), &[&a, &b], &opts).unwrap();
+        let commands = print_asm_commands(Path::new("a b.exe"), &[&a, &b], 0, &opts).unwrap();
         assert!(commands.contains("cargo asm --file 'a b.exe' --intel --mca -M=-mcpu=znver2 -M=-bottleneck-analysis -- math::transform"), "{commands}");
         assert!(
-            commands.contains(
-                "cargo fma audit 'a b.exe' --dbghelp --dbghelp-fuzzy --inspect 'math::rotate<T>'"
-            ),
+            commands.contains("cargo fma audit 'a b.exe' --dbghelp --dbghelp-fuzzy --inspect 0x2"),
             "{commands}"
         );
         assert!(commands.contains("cargo asm --release --target-cpu=znver2 -C=llvm-args=-fp-contract=fast --rust --intel -- math::transform"), "{commands}");
         assert!(!commands.contains("~math"));
+    }
+
+    #[test]
+    fn fallback_commands_round_trip_duplicate_function_identity() {
+        let base = 0x140000000;
+        let audit = AuditConfig::default();
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: false,
+            mcpu: "znver2",
+            fast_mode_hint: false,
+            audit: &audit,
+        };
+        for origin in [
+            SymbolOrigin::DbgHelp,
+            SymbolOrigin::RyuJit,
+            SymbolOrigin::Synthetic,
+        ] {
+            let a = function(base, "~same::method", origin);
+            let b = function(base + 0x100, "~same::method", origin);
+            let image = LoadedImage {
+                image_base: base,
+                functions: vec![
+                    FunctionSpan {
+                        start_va: a.start_va,
+                        end_va: a.end_va,
+                        bytes: vec![0x90],
+                        ..Default::default()
+                    },
+                    FunctionSpan {
+                        start_va: b.start_va,
+                        end_va: b.end_va,
+                        bytes: vec![0xc3],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let binary = Path::new("duplicate.asm");
+            let displayed = [&b, &a];
+            let commands = print_asm_commands(binary, &displayed, base, &opts).unwrap();
+            let selectors: Vec<_> = commands
+                .lines()
+                .filter_map(|line| line.split_once(" --inspect ").map(|(_, selector)| selector))
+                .collect();
+            assert_eq!(selectors, ["0x100", "0x0"], "{commands}");
+            // Replaying the actual emitted selectors in a new ranking or a
+            // reduced result set must never select the other same-name span.
+            for (selector, expected) in selectors.iter().zip(displayed) {
+                for ranking in [[&a, &b], [&b, &a]] {
+                    let resolved = resolve_query(&ranking, base, selector).unwrap();
+                    assert!(std::ptr::eq(resolved, expected));
+                    let out = inspect_function(binary, &image, resolved, &opts).unwrap();
+                    let bytes = if expected.start_va == a.start_va {
+                        "90"
+                    } else {
+                        "c3"
+                    };
+                    assert!(
+                        out.contains(&format!("0x{:016x}  {bytes}", expected.start_va)),
+                        "{out}"
+                    );
+                }
+                assert!(std::ptr::eq(
+                    resolve_query(&[expected], base, selector).unwrap(),
+                    expected
+                ));
+                let other = if std::ptr::eq(expected, &a) { &b } else { &a };
+                assert!(resolve_query(&[other], base, selector).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_rva_selectors_use_checked_full_width_addresses() {
+        let audit = AuditConfig::default();
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: false,
+            mcpu: "znver2",
+            fast_mode_hint: false,
+            audit: &audit,
+        };
+        let binary = Path::new("large.exe");
+        let base = 0x1000;
+        let f = function(u64::MAX - 1, "#1", SymbolOrigin::Synthetic);
+        let command = print_asm_commands(binary, &[&f], base, &opts).unwrap();
+        let (_, selector) = command.trim_end().split_once(" --inspect ").unwrap();
+        assert_eq!(selector, "0xffffffffffffeffe");
+        assert!(std::ptr::eq(
+            resolve_query(&[&f], base, selector).unwrap(),
+            &f
+        ));
+        assert!(std::ptr::eq(
+            resolve_query(&[&f], base, "0XFFFFFFFFFFFFEFFE").unwrap(),
+            &f
+        ));
+        for invalid in [
+            "0x",
+            "0xgg",
+            "0x10000000000000000",
+            "0xffffffffffffffff",
+            "0x1",
+        ] {
+            assert!(resolve_query(&[&f], base, invalid).is_err(), "{invalid}");
+        }
+        let before_base = function(base - 1, "bad", SymbolOrigin::Synthetic);
+        assert!(print_asm_commands(binary, &[&before_base], base, &opts).is_err());
     }
 
     #[test]
