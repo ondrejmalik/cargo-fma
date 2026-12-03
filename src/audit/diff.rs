@@ -109,6 +109,7 @@ pub struct BinaryDelta {
     /// Undefined for an empty baseline rather than inventing a denominator.
     pub text_percent: Option<f64>,
     pub isa: BTreeMap<IsaGen, CountDelta>,
+    /// Three-operand FMA instructions (not the aggregate FMA4/4FMAPS count).
     pub fma: CountDelta,
     pub unfused: CountDelta,
     pub spills: Option<CountDelta>,
@@ -185,7 +186,7 @@ impl BinaryDelta {
                     )
                 })
                 .collect(),
-            fma: CountDelta::new(a.stats.fma.total(), b.stats.fma.total()),
+            fma: CountDelta::new(a.stats.fma.fma3_total(), b.stats.fma.fma3_total()),
             unfused: CountDelta::new(
                 a.stats.unfused.windowed_total(),
                 b.stats.unfused.windowed_total(),
@@ -753,6 +754,46 @@ mod tests {
     }
 
     #[test]
+    fn binary_fma3_delta_excludes_decoded_fma4_but_function_fma_is_aggregate() {
+        let fma3 = [0xc4, 0xe2, 0x71, 0xa8, 0xc2]; // vfmadd213ps
+        let fma4 = [0xc4, 0xe3, 0xf1, 0x68, 0xc3, 0x20]; // vfmaddps
+        let extra_fma3 = [0xc4, 0xe2, 0x71, 0xb9, 0xc2]; // vfmadd231ss
+        let make_report = |instructions: &[&[u8]]| {
+            let mut code: Vec<u8> = instructions
+                .iter()
+                .flat_map(|x| x.iter().copied())
+                .collect();
+            code.push(0xc3);
+            let mut loaded = image(0x1000, 0x3000, code);
+            loaded.functions[0].raw_name = Some("kernel".into());
+            analyze_image(
+                &loaded,
+                &AuditConfig {
+                    diff: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let a = make_report(&[&fma3]);
+        let b = make_report(&[&fma3, &fma4]);
+        let c = make_report(&[&fma3, &fma4, &extra_fma3]);
+        assert_eq!(b.stats.fma.by_mnemonic.get("vfmaddps"), Some(&1));
+        assert_eq!(b.stats.fma.total(), 2);
+        let d = DiffReport::compare(&a, &b);
+        assert_eq!(d.summary.fma, CountDelta::new(1, 1));
+        assert_eq!(d.pairs[0].fma, CountDelta::new(1, 2));
+        assert_eq!(
+            DiffReport::compare(&b, &c).summary.fma,
+            CountDelta::new(1, 2)
+        );
+        assert_eq!(
+            DiffReport::compare(&c, &b).summary.fma,
+            CountDelta::new(2, 1)
+        );
+    }
+
+    #[test]
     fn decoded_stripped_anchors_match_across_relocation_and_thunk_encoding() {
         let fixture = |va, data, thunk, indirect| {
             let mut code = Vec::new();
@@ -843,6 +884,8 @@ mod tests {
         let mut b = function(10, "kernel", "kernel", SymbolOrigin::Pdb, 1);
         a.stats.fma.w128 = 4;
         b.stats.fma.w512 = 1;
+        a.stats.fma.by_mnemonic.insert("vfmadd132ps".into(), 4);
+        b.stats.fma.by_mnemonic.insert("vfmadd231ps".into(), 1);
         a.stats.unfused.windowed[1] = 3;
         b.stats.unfused.windowed[3] = 5;
         a.stats.hazards.sse_avx_hazards = 2;

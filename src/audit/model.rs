@@ -606,6 +606,27 @@ impl FmaStats {
         self.scalar + self.w128 + self.w256 + self.w512
     }
 
+    /// Three-operand FMA forms, including the EVEX FP16 extensions.
+    /// Derive this from the existing mnemonic counts only when requested;
+    /// the ordinary audit's aggregate FMA counters remain unchanged.
+    pub fn fma3_total(&self) -> u64 {
+        self.by_mnemonic
+            .iter()
+            .filter(|(mn, _)| {
+                // Numbered forms use the 132/213/231 operand permutations.
+                // EVEX complex FP16 forms have no permutation suffix.
+                mn.contains("132")
+                    || mn.contains("213")
+                    || mn.contains("231")
+                    || matches!(
+                        mn.as_str(),
+                        "vfcmaddcph" | "vfmaddcph" | "vfcmaddcsh" | "vfmaddcsh"
+                    )
+            })
+            .map(|(_, count)| count)
+            .sum()
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.scalar += other.scalar;
         self.w128 += other.w128;
