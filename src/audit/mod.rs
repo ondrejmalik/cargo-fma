@@ -1,5 +1,6 @@
 mod analyze;
 mod loader;
+mod mca;
 #[expect(
     dead_code,
     reason = "Later audit stages consume the remaining shared model"
@@ -8,6 +9,7 @@ mod model;
 mod render;
 mod symbols;
 
+use analyze::inspect;
 use model::{
     AuditConfig, DbgHelpConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth, SortKey,
 };
@@ -123,7 +125,21 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
                 config.by_crate = true;
                 f
             }
-            "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort" => {
+            "--mca" => {
+                config.mca = true;
+                f
+            }
+            "--print-asm-cmds" => {
+                config.print_asm_cmds = true;
+                f
+            }
+            "--fast-mode-hint" => {
+                config.fast_mode_hint = true;
+                f
+            }
+            "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort"
+            | "--mca-detail" | "--mcpu" | "--cpu" | "--llvm-mca" | "--inspect" | "--asm"
+            | "--fma-obj" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--") && !v.is_empty())
@@ -178,6 +194,26 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
                         config.sort = Some(sort_key(value)?);
                         f
                     }
+                    "--mca-detail" => {
+                        config.mca_detail = Some(value.clone());
+                        f
+                    }
+                    "--mcpu" | "--cpu" => {
+                        config.mcpu = value.clone();
+                        f
+                    }
+                    "--llvm-mca" => {
+                        config.llvm_mca = Some(PathBuf::from(value));
+                        f
+                    }
+                    "--inspect" | "--asm" => {
+                        config.inspect = Some(value.clone());
+                        f
+                    }
+                    "--fma-obj" => {
+                        config.fma_obj = Some(PathBuf::from(value));
+                        f
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -208,6 +244,9 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
     if config.dbghelp.is_none() && (config.dbghelp_no_map || config.dbghelp_fuzzy) {
         return Err("--dbghelp-no-map and --dbghelp-fuzzy require --dbghelp".into());
     }
+    if config.inspect.is_some() && config.mca_detail.is_some() {
+        return Err("--inspect and --mca-detail select different output modes".into());
+    }
     Ok((
         path.ok_or("usage: cargo fma audit <binary_or_object_path> [OPTIONS]")?,
         config,
@@ -235,7 +274,10 @@ fn symbol_options(config: &AuditConfig) -> SymbolOptions {
     }
 }
 
-fn analyze_report(path: &Path, config: &AuditConfig) -> Result<model::AuditReport, String> {
+fn load_report(
+    path: &Path,
+    config: &AuditConfig,
+) -> Result<(model::LoadedImage, model::AuditReport), String> {
     if !path.is_file() {
         return Err(format!("binary not found: {}", path.display()));
     }
@@ -253,12 +295,121 @@ fn analyze_report(path: &Path, config: &AuditConfig) -> Result<model::AuditRepor
     };
     self::symbols::resolve_symbols(path, &image, &mut report, &symbol_options(config))?;
     report.binary = path.to_path_buf();
-    Ok(report)
+    Ok((image, report))
+}
+
+#[cfg(test)]
+fn analyze_report(path: &Path, config: &AuditConfig) -> Result<model::AuditReport, String> {
+    load_report(path, config).map(|(_, report)| report)
+}
+
+fn inspect_options(config: &AuditConfig) -> inspect::InspectOptions<'_> {
+    inspect::InspectOptions {
+        fma_obj: config.fma_obj.as_deref(),
+        mca: config.mca,
+        mcpu: &config.mcpu,
+        fast_mode_hint: config.fast_mode_hint,
+        audit: config,
+    }
+}
+
+fn function_span<'a>(
+    image: &'a model::LoadedImage,
+    function: &model::FunctionReport,
+) -> Result<&'a model::FunctionSpan, String> {
+    image
+        .functions
+        .binary_search_by_key(&function.start_va, |span| span.start_va)
+        .ok()
+        .map(|index| &image.functions[index])
+        .filter(|span| span.end_va == function.end_va)
+        .ok_or_else(|| format!("function bytes unavailable at {:#x}", function.start_va))
+}
+
+fn populate_mca(
+    image: &model::LoadedImage,
+    report: &mut model::AuditReport,
+    config: &AuditConfig,
+) -> Result<(), String> {
+    let ranked = render::ranked_functions(report, config)?;
+    let limit = config.effective_top().unwrap_or(5);
+    let mut regions = Vec::new();
+    let mut addresses = Vec::new();
+    for function in ranked.into_iter().take(limit) {
+        let span = function_span(image, function)?;
+        match mca::select_region(span) {
+            Ok(region) => {
+                addresses.push(function.start_va);
+                regions.push(region);
+            }
+            Err(error) => eprintln!("llvm-mca: {}: {error}", function.short_name),
+        }
+    }
+    if regions.is_empty() {
+        return Ok(());
+    }
+    let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
+    let metrics = mca::run_summary(&tool, &config.mcpu, &regions)?;
+    if metrics.len() != addresses.len() {
+        return Err("llvm-mca result count does not match modeled functions".into());
+    }
+    for (address, metrics) in addresses.into_iter().zip(metrics) {
+        let function = report
+            .functions
+            .iter_mut()
+            .find(|f| f.start_va == address)
+            .ok_or_else(|| format!("modeled function disappeared at {address:#x}"))?;
+        function.mca = Some(metrics);
+    }
+    Ok(())
+}
+
+fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
+    let (image, mut report) = load_report(path, config)?;
+    if let Some(query) = config.inspect.as_deref().or(config.mca_detail.as_deref()) {
+        let mut ranked = render::ranked_functions(&report, config)?;
+        // A rank refers to the displayed table. Exact addresses and names
+        // search the full function-filtered set, independent of top-N.
+        if query.starts_with('#')
+            && let Some(limit) = config.effective_top()
+        {
+            ranked.truncate(limit);
+        }
+        let function = inspect::resolve_query(&ranked, report.image_base, query)?;
+        if config.inspect.is_some() {
+            return inspect::inspect_function(path, &image, function, &inspect_options(config));
+        }
+        let region = mca::select_region(function_span(&image, function)?)?;
+        let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
+        let detail = mca::run_detail(&tool, &config.mcpu, &region)?;
+        return Ok(format!(
+            "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===\n  {} (rva={:#x}) | {} at {:#x} ({} instructions)\n{detail}",
+            config.mcpu,
+            function.short_name,
+            function
+                .start_va
+                .checked_sub(report.image_base)
+                .ok_or("function VA precedes image base")?,
+            if region.is_loop {
+                "loop"
+            } else {
+                "straight-line region"
+            },
+            region.start_va,
+            region.instruction_count()
+        ));
+    }
+    if config.mca {
+        populate_mca(&image, &mut report, config)?;
+    }
+    // Preserve the ordinary audit's lifetime: decoded image bytes are no
+    // longer needed when rendering the report.
+    drop(image);
+    render::render_report(&report, config)
 }
 
 fn run_audit(path: &Path, config: &AuditConfig) -> Result<(), String> {
-    let report = analyze_report(path, config)?;
-    print!("{}", render::render_report(&report, config)?);
+    print!("{}", audit_output(path, config)?);
     Ok(())
 }
 
@@ -272,6 +423,182 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn mca_and_inspection_options_compose() {
+        let (_, config) = parse("x --top 3 --pressure --mca --mcpu znver3 --llvm-mca tool --print-asm-cmds --fast-mode-hint --fma-obj x.fma.o").unwrap();
+        assert_eq!(config.effective_top(), Some(3));
+        assert!(config.mca && config.pressure && config.print_asm_cmds && config.fast_mode_hint);
+        assert_eq!(config.mcpu, "znver3");
+        assert_eq!(config.llvm_mca.as_deref(), Some(Path::new("tool")));
+        assert_eq!(config.fma_obj.as_deref(), Some(Path::new("x.fma.o")));
+        assert_eq!(parse("x --mca").unwrap().1.effective_top(), Some(5));
+        assert_eq!(
+            parse("x --print-asm-cmds").unwrap().1.effective_top(),
+            Some(5)
+        );
+        assert_eq!(
+            parse("--asm #1 x").unwrap().1.inspect.as_deref(),
+            Some("#1")
+        );
+        assert_eq!(
+            parse("x --mca-detail 0x0").unwrap().1.mca_detail.as_deref(),
+            Some("0x0")
+        );
+        assert_eq!(
+            parse("x --fast-mode-hint --cpu native").unwrap().1.mcpu,
+            "native"
+        );
+        for flags in [
+            "x --inspect",
+            "x --asm --mca",
+            "x --mca-detail",
+            "x --mcpu",
+            "x --llvm-mca",
+            "x --fma-obj",
+            "x --inspect #1 --mca-detail #1",
+        ] {
+            assert!(parse(flags).is_err(), "{flags}");
+        }
+    }
+
+    #[test]
+    fn replay_generated_rvas_through_cli_dispatch_with_duplicate_jit_names() {
+        let path = std::env::temp_dir().join(format!(
+            "cargo-fma-replay-{}-{}.asm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Listing(PathBuf);
+        impl Drop for Listing {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let listing = Listing(path);
+        std::fs::write(
+            &listing.0,
+            concat!(
+                "; Assembly listing for method Game.Transform:Update() (FullOpts)\n",
+                "; Emitting BLENDED_CODE for generic X64 + VEX on Windows\n",
+                "B801000000 mov eax,1\n",
+                "83C001 add eax,1\n",
+                "C3 ret\n",
+                "; Total bytes of code 9\n",
+                "; Assembly listing for method Game.Transform:Update() (FullOpts)\n",
+                "0F58C1 addps xmm0,xmm1\n",
+                "C3 ret\n",
+                "; Total bytes of code 4\n",
+                "; Assembly listing for method Other.Type:Update() (FullOpts)\n",
+                "C3 ret\n",
+                "; Total bytes of code 1\n",
+            ),
+        )
+        .unwrap();
+        // Exercise the same parser, loader, symbol resolver, ranking,
+        // rendering and inspection dispatch as run_cli, capturing its output.
+        let invoke = |flags: &[&str]| {
+            let mut args = vec![listing.0.to_string_lossy().into_owned()];
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            let (path, config) = parse_args(&args)?;
+            audit_output(&path, &config)
+        };
+        let selectors = |out: &str| -> Vec<String> {
+            out.lines()
+                .filter_map(|line| {
+                    line.split_once(" --inspect ")
+                        .map(|(_, selector)| selector.to_owned())
+                })
+                .collect()
+        };
+        let insns = invoke(&[
+            "--top",
+            "2",
+            "--sort",
+            "insns",
+            "--sym",
+            "Game",
+            "--print-asm-cmds",
+        ])
+        .unwrap();
+        let packed = invoke(&[
+            "--top",
+            "2",
+            "--sort",
+            "packed-fp",
+            "--crate",
+            "Game",
+            "--print-asm-cmds",
+        ])
+        .unwrap();
+        assert_eq!(selectors(&insns), ["0x0", "0x10"], "{insns}");
+        assert_eq!(selectors(&packed), ["0x10", "0x0"], "{packed}");
+        for (selector, rva, bytes) in [
+            ("0x0", "rva=0x000000", "b8 01 00 00 00"),
+            ("0x10", "rva=0x000010", "0f 58 c1"),
+        ] {
+            // Replay exactly the selector emitted by both rankings.
+            for output in [&insns, &packed] {
+                let actual = selectors(output)
+                    .into_iter()
+                    .find(|q| q == selector)
+                    .unwrap();
+                for flags in [
+                    vec!["--inspect", actual.as_str()],
+                    vec!["--top", "1", "--sort", "insns", "--asm", actual.as_str()],
+                    vec![
+                        "--top",
+                        "1",
+                        "--sort",
+                        "packed-fp",
+                        "--sym",
+                        "Game",
+                        "--inspect",
+                        actual.as_str(),
+                    ],
+                    vec!["--fp", "--inspect", actual.as_str()],
+                ] {
+                    let inspected = invoke(&flags).unwrap();
+                    assert!(
+                        inspected.contains(rva) && inspected.contains(bytes),
+                        "{inspected}"
+                    );
+                    assert!(inspected.contains("origin=RyuJit"), "{inspected}");
+                }
+                assert!(
+                    invoke(&["--crate", "Other", "--inspect", &actual])
+                        .unwrap_err()
+                        .contains("no function matched")
+                );
+            }
+        }
+        let rank_insns = invoke(&["--top", "1", "--sort", "insns", "--inspect", "#1"]).unwrap();
+        let rank_packed =
+            invoke(&["--top", "1", "--sort", "packed-fp", "--inspect", "#1"]).unwrap();
+        assert!(rank_insns.contains("rva=0x000000"), "{rank_insns}");
+        assert!(rank_packed.contains("rva=0x000010"), "{rank_packed}");
+        assert!(invoke(&["--top", "1", "--inspect", "#2"]).is_err());
+        assert!(invoke(&["--inspect", "0x1"]).is_err());
+        assert!(
+            invoke(&["--mca-detail", "0x1"])
+                .unwrap_err()
+                .contains("no function matched")
+        );
+        let missing_tool = listing.0.with_extension("nonexistent-llvm-mca");
+        let missing_tool = missing_tool.to_str().unwrap();
+        for flags in [
+            vec!["--mca", "--top", "1", "--llvm-mca", missing_tool],
+            vec!["--mca-detail", "0x10", "--llvm-mca", missing_tool],
+        ] {
+            assert!(
+                invoke(&flags).unwrap_err().contains("--llvm-mca path"),
+                "{flags:?}"
+            );
+        }
     }
     #[test]
     fn all_flags_compose_and_repeat() {

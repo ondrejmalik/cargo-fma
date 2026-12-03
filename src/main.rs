@@ -48,6 +48,14 @@ AUDIT OPTIONS:
     --dbghelp [PATH]     Resolve remaining symbols with Windows DbgHelp (optional DLL path)
     --dbghelp-no-map     Disable image mapping in DbgHelp
     --dbghelp-fuzzy      Permit fuzzy DbgHelp symbol matching
+    --mca               Model the top functions with llvm-mca (implies --top 5)
+    --mca-detail <QUERY> Show llvm-mca bottleneck analysis and timeline
+    --mcpu <CPU>        Scheduling model (default: znver2; --cpu alias for hints)
+    --llvm-mca <PATH>   Override llvm-mca executable discovery
+    --inspect <QUERY>   Inspect a function by #rank, 0xRVA or symbol (alias --asm)
+    --fma-obj <PATH>    Override assembly bridge object selection
+    --print-asm-cmds    Print copyable commands for displayed functions
+    --fast-mode-hint    Include fast-mode source/assembly commands
     Filters OR within an axis and AND across axes.
 
 EXAMPLES:
