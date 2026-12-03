@@ -2,8 +2,8 @@
 use std::time::Instant;
 
 use iced_x86::{
-    Code, CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
-    InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, InstructionInfo,
+    InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
 use rayon::prelude::*;
 
@@ -1396,20 +1396,13 @@ fn is_padding(mn: Mnemonic) -> bool {
 }
 
 fn instruction_isa(instr: &Instruction) -> IsaGen {
-    // The classification is a pure function of the decoded opcode. Cache
-    // it once rather than walking CPUID feature slices per instruction.
-    static ISA_BY_CODE: std::sync::LazyLock<Vec<IsaGen>> =
-        std::sync::LazyLock::new(|| Code::values().map(classify_code_isa).collect());
-    ISA_BY_CODE[instr.code() as usize]
-}
-
-fn classify_code_isa(code: Code) -> IsaGen {
     // iced-x86 reports the historical base feature for these instructions;
     // long-mode LAHF/SAHF availability is a distinct v2 requirement.
-    if matches!(code.mnemonic(), Mnemonic::Lahf | Mnemonic::Sahf) {
+    if matches!(instr.mnemonic(), Mnemonic::Lahf | Mnemonic::Sahf) {
         return IsaGen::V2;
     }
-    code.cpuid_features()
+    instr
+        .cpuid_features()
         .iter()
         .map(|feature| {
             use CpuidFeature::*;
