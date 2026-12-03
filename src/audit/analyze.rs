@@ -24,19 +24,13 @@ pub(super) fn analyze_image(
     let start = Instant::now();
     // Collect reports directly: each contains a dense SIMD tensor. Avoid
     // moving every large report into a second allocation during aggregation.
-    let functions: Vec<FunctionReport> = image
-        .functions
-        .par_iter()
-        .map_init(Worker::new, |worker, span| {
-            if config.diff {
-                worker.analyze_mode::<true, true>(image, span, config.fma_window)
-            } else if config.pressure {
-                worker.analyze::<true>(image, span, config.fma_window)
-            } else {
-                worker.analyze::<false>(image, span, config.fma_window)
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let functions: Vec<FunctionReport> = if config.diff {
+        analyze_diff_functions(image, config.fma_window)?
+    } else if config.pressure {
+        analyze_functions::<true>(image, config.fma_window)?
+    } else {
+        analyze_functions::<false>(image, config.fma_window)?
+    };
     let mut stats = AnalysisStats::default();
     for function in &functions {
         stats.merge(&function.stats);
@@ -81,6 +75,43 @@ pub(super) fn analyze_image(
     })
 }
 
+fn analyze_functions<const PRESSURE: bool>(
+    image: &LoadedImage,
+    window: usize,
+) -> Result<Vec<FunctionReport>, String> {
+    image
+        .functions
+        .par_iter()
+        .map_init(Worker::new, |worker, span| {
+            worker.analyze::<PRESSURE>(image, span, window)
+        })
+        .collect()
+}
+
+// Keep fingerprint collection out of the ordinary parallel decode path.
+#[inline(never)]
+fn analyze_diff_functions(
+    image: &LoadedImage,
+    window: usize,
+) -> Result<Vec<FunctionReport>, String> {
+    image
+        .functions
+        .par_iter()
+        .map_init(Worker::new, |worker, span| {
+            let mut report = worker.analyze::<true>(image, span, window)?;
+            report.fingerprint = Some(match_fingerprint(
+                &worker.instructions,
+                image,
+                &mut worker.factory,
+                worker.cfg_counts.0,
+                worker.cfg_counts.1,
+                report.stats.total_instructions(),
+            ));
+            Ok(report)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 struct MulDef {
     index: usize,
@@ -98,6 +129,8 @@ struct Worker {
     factory: InstructionInfoFactory,
     instructions: Vec<Instruction>,
     effects: Vec<(u64, u64)>,
+    // Recorded only when the pressure pass has already built a CFG.
+    cfg_counts: (usize, usize),
 }
 
 impl Worker {
@@ -106,19 +139,11 @@ impl Worker {
             factory: InstructionInfoFactory::new(),
             instructions: Vec::new(),
             effects: Vec::new(),
+            cfg_counts: (0, 0),
         }
     }
 
     fn analyze<const PRESSURE: bool>(
-        &mut self,
-        image: &LoadedImage,
-        span: &FunctionSpan,
-        window: usize,
-    ) -> Result<FunctionReport, String> {
-        self.analyze_mode::<PRESSURE, false>(image, span, window)
-    }
-
-    fn analyze_mode<const PRESSURE: bool, const DIFF: bool>(
         &mut self,
         image: &LoadedImage,
         span: &FunctionSpan,
@@ -148,11 +173,10 @@ impl Worker {
         let mut blocks = Vec::new();
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
-        let mut loop_count = 0;
         let mut excluded = 0;
         if PRESSURE {
             blocks = basic_blocks(&self.instructions, true);
-            loop_count = mark_loops(&mut blocks);
+            self.cfg_counts = (blocks.len(), mark_loops(&mut blocks));
             let (sites, gpr, xmm, frame) =
                 callee_save_sites(&self.instructions, &blocks, image.abi);
             save_sites = sites;
@@ -281,16 +305,6 @@ impl Worker {
         let raw_name = raw_name
             .cloned()
             .unwrap_or_else(|| format!("sub_{:x}", span.start_va));
-        let fingerprint = DIFF.then(|| {
-            match_fingerprint(
-                &self.instructions,
-                image,
-                &mut self.factory,
-                blocks.len(),
-                loop_count,
-                stats.total_instructions(),
-            )
-        });
         Ok(FunctionReport {
             start_va: span.start_va,
             end_va: span.end_va,
@@ -300,7 +314,6 @@ impl Worker {
             symbol_origin,
             stats,
             pressure,
-            fingerprint,
             ..FunctionReport::default()
         })
     }
