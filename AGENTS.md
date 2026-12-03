@@ -2,7 +2,7 @@
 
 **"Work on this"** runs the worker loop below. A user-specified issue/PR takes precedence. Use one fresh session UUID per item.
 
-- [GOALS.md](GOALS.md): active milestone (`v0.2-core-engine-filters`), non-goals, anti-goals.
+- [GOALS.md](GOALS.md): active milestone (`v0.3-pressure-symbols`), non-goals, anti-goals.
 - [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md): read **only** the section relevant to your Touch Scope (do not load the whole file unnecessarily).
 - [docs/GOVERNANCE.md](docs/GOVERNANCE.md): milestone transitions, leases, and protected paths.
 
