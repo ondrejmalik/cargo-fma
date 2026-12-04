@@ -487,22 +487,24 @@ impl<'a> Table<'a> {
             let _ = write!(out, "{:pad$}", "");
             prefix += rank_width + pad;
         }
-        let value = if self.layout.expanded {
-            Cow::Borrowed(name.value.as_ref())
-        } else {
-            truncate_middle(
-                &name.value,
-                if stacked {
-                    self.layout.width.saturating_sub(prefix)
-                } else {
-                    self.name.width
-                },
-            )
-        };
-        out.span(name.style, name.action, format_args!("{value}"));
         if stacked {
+            if self.layout.expanded {
+                out.wrapped_span(
+                    name.style,
+                    name.action,
+                    self.layout.width,
+                    4,
+                    prefix,
+                    &name.value,
+                );
+            } else {
+                let value = truncate_middle(&name.value, self.layout.width.saturating_sub(prefix));
+                out.span(name.style, name.action, format_args!("{value}"));
+            }
             self.stacked_cells(out, name.action, groups);
         } else {
+            let value = truncate_middle(&name.value, self.name.width);
+            out.span(name.style, name.action, format_args!("{value}"));
             let pad = self.name.width - text_width(&value);
             let _ = write!(out, "{:pad$}", "");
             for (col, cell) in self.columns.iter().zip(cells) {
@@ -538,9 +540,22 @@ impl<'a> Table<'a> {
                 let _ = out.write_str(" | ");
                 used += 3;
             }
-            out.span(Style::Label, None, format_args!("{}=", col.label));
-            out.span(cell.style, cell.action, format_args!("{}", cell.value));
-            used += width;
+            used = out.wrapped_span(
+                Style::Label,
+                None,
+                self.layout.width,
+                4,
+                used,
+                &format!("{}=", col.label),
+            );
+            used = out.wrapped_span(
+                cell.style,
+                cell.action,
+                self.layout.width,
+                4,
+                used,
+                &cell.value,
+            );
         }
     }
 }
@@ -872,7 +887,7 @@ fn summary_metric(out: &mut Document<'_>, layout: Layout, label: &str, style: St
         out.span(style, None, format_args!("{value}"));
         let _ = out.write_char('\n');
     } else {
-        out.wrapped_line(style, layout.width, 4, &format!("{prefix}{value}"));
+        out.wrapped_line(style, layout.width, 4, &format!("  {label}: {value}"));
     }
 }
 
@@ -884,6 +899,102 @@ fn report_heading(out: &mut Document<'_>, layout: Layout, subject: &str, detail:
     } else {
         out.wrapped_line(Style::Heading, layout.width, 4, subject);
         out.wrapped_line(Style::Muted, layout.width, 4, &format!("  {detail}"));
+    }
+}
+
+/// Adapt the sanitized legacy inspection output until the inspection producer
+/// can emit typed spans. The selected function already supplies its identity.
+pub(super) fn inspection_document(text: &str, function: &FunctionReport) -> Document<'static> {
+    const HEADING: &str = "=== cargo-fma audit --inspect:";
+    const BRIDGE: &str = "  [Option A] Spawning: ";
+    const FALLBACK: &str =
+        "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n\n";
+
+    let mut out = Document::default();
+    let Some((heading, body)) = text.split_once('\n') else {
+        // A newline in an inline argument causes the caller to escape all
+        // newlines. Style the fixed prefix without interpreting the rest.
+        if let Some(rest) = text.strip_prefix(HEADING) {
+            out.span(Style::Heading, None, format_args!("{HEADING}"));
+            let _ = out.write_str(rest);
+        } else {
+            let _ = out.write_str(text);
+        }
+        return out;
+    };
+    if let Some((title, detail)) = heading.rsplit_once(" (rva=") {
+        out.span(Style::Heading, None, format_args!("{title}"));
+        out.span(Style::Muted, None, format_args!(" (rva={detail}"));
+    } else {
+        out.span(Style::Heading, None, format_args!("{heading}"));
+    }
+    let _ = out.write_char('\n');
+
+    if let Some(annotated) = body.strip_prefix(FALLBACK) {
+        out.span(Style::Label, None, format_args!("{}", FALLBACK.trim_end()));
+        let _ = out.write_str("\n\n");
+        let name = safe_inline(&function.short_name);
+        if let Some(summary) = annotated
+            .strip_prefix("  ")
+            .and_then(|line| line.strip_prefix(name.as_ref()))
+            .and_then(|line| line.strip_prefix(':'))
+        {
+            let _ = out.write_str("  ");
+            out.span(
+                name_style(function.symbol_origin),
+                None,
+                format_args!("{name}:"),
+            );
+            let (metrics, listing) = summary.split_once('\n').unwrap_or((summary, ""));
+            out.span(Style::Muted, None, format_args!("{metrics}"));
+            if summary.contains('\n') {
+                let _ = out.write_char('\n');
+            }
+            for line in listing.split_inclusive('\n') {
+                inspection_instruction(&mut out, line);
+            }
+        } else {
+            let _ = out.write_str(annotated);
+        }
+    } else if let Some(rest) = body.strip_prefix(BRIDGE) {
+        out.span(Style::Label, None, format_args!("{BRIDGE}"));
+        // The bridge may return arbitrary assembly or diagnostics.
+        let _ = out.write_str(rest);
+    } else {
+        let _ = out.write_str(body);
+    }
+    out
+}
+
+fn inspection_instruction(out: &mut Document<'_>, line: &str) {
+    let Some((address, remaining)) = line
+        .strip_prefix("    0x")
+        .and_then(|text| text.split_once("  "))
+        .filter(|(address, _)| {
+            address.len() == 16 && address.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    else {
+        let _ = out.write_str(line);
+        return;
+    };
+    out.span(Style::Muted, None, format_args!("    0x{address}  "));
+    // Data comments may contain user-supplied strings with bracketed text.
+    let (instruction, comment) = remaining
+        .split_once(" #")
+        .map_or((remaining, None), |(asm, comment)| (asm, Some(comment)));
+    for token in instruction.split_inclusive(' ') {
+        let style = match token.trim_end() {
+            "[UNFUSED-FMA]" | "[SSE-AVX-HAZARD]" | "[SPILL]" | "[FOLDED-SPILL]" | "[DIV/SQRT]" => {
+                Style::Warning
+            }
+            "[FMA3]" | "[V3]" => Style::Positive,
+            "[ZERO-IDIOM]" => Style::Muted,
+            _ => Style::Plain,
+        };
+        out.span(style, None, format_args!("{token}"));
+    }
+    if let Some(comment) = comment {
+        out.span(Style::Muted, None, format_args!(" #{comment}"));
     }
 }
 
@@ -1648,6 +1759,119 @@ mod tests {
         .into_text(false);
         assert!(expanded.contains("Diagnostics (whole binary; independent of SIMD/ISA filters)"));
         assert!(expanded.contains("512: f16=0, f32=0, f64=0, unknown=1"));
+    }
+
+    #[test]
+    fn terminal_columns_hold_for_long_paths_names_and_actionable_metrics() {
+        let filename = format!("{}.exe", "p".repeat(64));
+        assert_eq!(filename.len(), 68);
+        let name = format!(
+            "~crate::{}::<{}  const N: usize>",
+            "x".repeat(135),
+            "⌚界".repeat(34)
+        );
+        let metric = "⌚界".repeat(63);
+        let mut report = ranking_fixture();
+        report.binary = filename.clone().into();
+        report.image_base = 0x1000;
+        report.functions.truncate(1);
+        let function = &mut report.functions[0];
+        function.start_va = 0x1_0000_1010;
+        function.short_name = format!("~{}", "⌚界".repeat(40));
+        function.full_name = name.clone();
+        function.symbol_origin = SymbolOrigin::DbgHelp;
+        function.mca = Some(super::super::model::McaMetrics {
+            mcpu: "znver2".into(),
+            ipc: 2.25,
+            block_rthroughput: 1.5,
+            total_uops: 30,
+            bottleneck: Some(metric.clone()),
+        });
+        let config = AuditConfig {
+            top: Some(1),
+            mca: true,
+            by_crate: true,
+            matrix: Some((MatrixAxis::Width, MatrixAxis::Op)),
+            ..Default::default()
+        };
+        let target = FunctionTarget {
+            binary: &report.binary,
+            rva: 0x1_0000_0010,
+        };
+        let inspect = Some(ActionTarget::Inspect(target));
+        let mca = Some(ActionTarget::McaDetail {
+            function: target,
+            mcpu: "znver2",
+        });
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        for width in [48, 80, 120] {
+            for expanded in [false, true] {
+                let document = || {
+                    report_document(
+                        &report,
+                        &config,
+                        Layout::from_widths(Some(width), None, None, expanded),
+                    )
+                    .unwrap()
+                };
+                let doc = document();
+                if expanded {
+                    let name_fragments: Vec<_> = doc
+                        .spans()
+                        .filter(|span| span.style == Style::Inferred)
+                        .collect();
+                    assert!(name_fragments.len() > 1);
+                    assert!(
+                        name_fragments
+                            .iter()
+                            .all(|span| span.action == inspect && !span.text.contains('\n'))
+                    );
+                    assert_eq!(
+                        name_fragments
+                            .iter()
+                            .map(|span| span.text)
+                            .collect::<String>(),
+                        name
+                    );
+                    assert!(
+                        doc.spans()
+                            .any(|span| span.text == "#1" && span.action == inspect)
+                    );
+                }
+                assert_eq!(
+                    doc.spans()
+                        .filter(|span| span.action == mca && span.text.contains(['⌚', '界']))
+                        .map(|span| span.text)
+                        .collect::<String>(),
+                    metric
+                );
+                let plain = doc.into_text(false);
+                for line in plain.lines() {
+                    // Measure the fixture independently of the layout helper.
+                    let cells = line
+                        .chars()
+                        .map(|ch| match ch {
+                            '⌚' | '界' => 2,
+                            _ => 1,
+                        })
+                        .sum::<usize>();
+                    assert!(cells <= width, "{cells} > {width}: {line}");
+                }
+                let heading = plain.split_once("Total instructions").unwrap().0;
+                let path: String = heading.chars().filter(|&ch| ch == 'p').collect();
+                assert_eq!(path, "p".repeat(64));
+                assert!(heading.contains(".exe"));
+                let colored = document().into_text(true);
+                assert!(sgr.is_match(&colored));
+                assert_eq!(sgr.replace_all(&colored, ""), plain);
+            }
+        }
+        let json = render_json(&report, &config).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["binary"], filename);
+        assert_eq!(parsed["top_functions"][0]["full_name"], name);
+        assert_eq!(parsed["top_functions"][0]["mca"]["bottleneck"], metric);
+        assert!(!sgr.is_match(&json));
     }
 
     #[test]

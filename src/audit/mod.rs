@@ -611,7 +611,13 @@ fn audit_output_with_options(
                     .flatten()
                     .any(|value| value.to_string_lossy().contains('\n'));
             return inspect::inspect_function(path, &image, function, &inspect_options(config))
-                .map(|text| (safe_legacy_output(text, preserve_newlines), Ok(())))
+                .map(|text| {
+                    let text = safe_legacy_output(text, preserve_newlines);
+                    (
+                        options.text(render::inspection_document(&text, function)),
+                        Ok(()),
+                    )
+                })
                 .map_err(|error| safe_legacy_output(error, preserve_newlines));
         }
         let region = mca::select_region(function_span(&image, function)?)?;
@@ -707,11 +713,6 @@ fn diff_output(
         options.text(render::diff_document(&diff, config, options.layout()))
     };
     Ok((rendered, gate))
-}
-
-#[cfg(test)]
-fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
-    audit_output_with_options(path, config, &OutputOptions::default()).map(|(s, _)| s)
 }
 
 fn run_audit(path: &Path, config: &AuditConfig, options: &OutputOptions) -> Result<(), String> {
@@ -1019,7 +1020,7 @@ mod tests {
                 "0F58C1 addps xmm0,xmm1\n",
                 "C3 ret\n",
                 "; Total bytes of code 4\n",
-                "; Assembly listing for method Other.Type:Update() (FullOpts)\n",
+                "; Assembly listing for method Other.Type:Update\u{202e}\u{9b}4m() (FullOpts)\n",
                 "C3 ret\n",
                 "; Total bytes of code 1\n",
             ),
@@ -1028,11 +1029,44 @@ mod tests {
         // Exercise the same parser, loader, symbol resolver, ranking,
         // rendering and inspection dispatch as run_cli, capturing its output.
         let invoke = |flags: &[&str]| {
-            let mut args = vec![listing.0.to_string_lossy().into_owned()];
+            let mut args = vec![
+                listing.0.to_string_lossy().into_owned(),
+                "--color=never".into(),
+            ];
             args.extend(flags.iter().map(|flag| (*flag).to_owned()));
-            let (path, config) = parse_args(&args)?;
-            audit_output(&path, &config)
+            let (path, config, options) = parse_cli(&args)?;
+            audit_output_with_options(&path, &config, &options).map(|(text, _)| text)
         };
+        let plain = invoke(&["--inspect", "0x20"]).unwrap();
+        let colored = invoke(&["--inspect", "0x20", "--color=always"]).unwrap();
+        let config = AuditConfig::default();
+        let (image, report) = load_report(&listing.0, &config, false).unwrap();
+        let function = &report.functions[2];
+        let legacy =
+            inspect::inspect_function(&listing.0, &image, function, &inspect_options(&config))
+                .unwrap();
+        assert_eq!(plain, safe_legacy_output(legacy, true));
+        let sgr = regex::Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        assert!(colored.starts_with("\x1b[1;34m=== cargo-fma audit --inspect:"));
+        assert!(colored.contains("\x1b[2m    0x0000000000001020  \x1b[0m"));
+        assert_eq!(sgr.replace_all(&colored, ""), plain);
+        assert!(
+            plain.contains(r"Other.Type:Update\u{202e}\u{9b}4m"),
+            "{plain}"
+        );
+        assert!(!plain.contains(['\x1b', '\u{202e}', '\u{9b}']));
+        assert!(plain.contains("rva=0x000020 | origin=RyuJit"));
+        assert!(plain.contains("c3 ") && plain.contains("[Option A Fallback]"));
+
+        let json = |color| {
+            let text = invoke(&[color, "--json", "--top", "3"]).unwrap();
+            assert!(!sgr.is_match(&text));
+            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            json.as_object_mut().unwrap().remove("decode_ms");
+            json
+        };
+        assert_eq!(json("--color=always"), json("--color=never"));
+
         let missing_tool = listing.0.with_extension("missing-llvm-mca");
         let missing_tool = missing_tool.to_str().unwrap();
         let error = invoke(&["--sym", "Other", "--mca", "--llvm-mca", missing_tool]).unwrap_err();

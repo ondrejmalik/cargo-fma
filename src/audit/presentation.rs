@@ -190,30 +190,68 @@ impl<'a> Document<'a> {
     }
 
     pub(crate) fn wrapped_line(&mut self, style: Style, width: usize, indent: usize, text: &str) {
-        if text_width(text) <= width {
-            self.span(style, None, format_args!("{text}"));
-        } else {
-            let content = text.trim_start();
-            let mut used = text.len() - content.len();
-            let _ = write!(self, "{:used$}", "");
-            let mut first = true;
-            for word in content.split_whitespace() {
-                let cells = text_width(word);
-                if !first {
-                    if used + cells + 1 > width {
-                        let _ = write!(self, "\n{:indent$}", "");
-                        used = indent;
-                    } else {
-                        let _ = self.write_char(' ');
-                        used += 1;
-                    }
-                }
-                self.span(style, None, format_args!("{word}"));
-                used += cells;
-                first = false;
-            }
-        }
+        self.wrapped_span(style, None, width, indent, 0, text);
         let _ = self.write_char('\n');
+    }
+
+    /// Append to a line with `used` visible cells, then return the last line's
+    /// occupied width. Only the original text carries a style or action.
+    pub(crate) fn wrapped_span(
+        &mut self,
+        style: Style,
+        action: Option<ActionTarget<'a>>,
+        width: usize,
+        indent: usize,
+        mut used: usize,
+        mut text: &str,
+    ) -> usize {
+        let indent = indent.min(width.saturating_sub(2));
+        let text_cells = text_width(text);
+        if text_cells <= width.saturating_sub(used) {
+            self.span(style, action, format_args!("{text}"));
+            return used + text_cells;
+        }
+
+        while !text.is_empty() {
+            let mut cells = used;
+            let mut word_seen = false;
+            let mut space = None;
+            let mut end = text.len();
+            for (unit, unit_cells) in display_units(text) {
+                let next = cells + unit_cells;
+                let whitespace = text[unit.start..].starts_with(char::is_whitespace);
+                if next > width {
+                    (end, cells) = if whitespace {
+                        (unit.start, cells)
+                    } else {
+                        space.unwrap_or((unit.start, cells))
+                    };
+                    break;
+                }
+                cells = next;
+                if whitespace && word_seen {
+                    space = Some((unit.end, cells));
+                }
+                word_seen |= !whitespace;
+            }
+            if end == 0
+                && used == indent
+                && let Some((unit, unit_cells)) = display_units(text).next()
+            {
+                // A glyph wider than the whole terminal still needs a line.
+                end = unit.end;
+                cells += unit_cells;
+            }
+            let (fragment, rest) = text.split_at(end);
+            self.span(style, action, format_args!("{fragment}"));
+            if rest.is_empty() {
+                return cells;
+            }
+            let _ = write!(self, "\n{:indent$}", "");
+            used = indent;
+            text = rest;
+        }
+        used
     }
 
     pub(crate) fn into_text(self, color: bool) -> String {
@@ -305,34 +343,95 @@ pub(crate) fn safe_json(json: String) -> String {
     safe
 }
 
-// Approximate terminal cells without a platform dependency. Keep the ASCII
-// fast path and account for common combining marks and wide symbols.
+// Terminal cell estimates for common combining marks, East Asian wide
+// characters and default emoji presentation, including BMP emoji.
 fn char_width(ch: char) -> usize {
     match ch {
-        '\u{0300}'..='\u{036f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => 0,
+        '\u{0300}'..='\u{036f}' | '\u{200d}' | '\u{20e3}' | '\u{fe00}'..='\u{fe0f}' => 0,
         '\u{1100}'..='\u{115f}'
+        | '\u{231a}'..='\u{231b}'
+        | '\u{23e9}'..='\u{23ec}'
+        | '\u{23f0}'
+        | '\u{23f3}'
+        | '\u{25fd}'..='\u{25fe}'
+        | '\u{2614}'..='\u{2615}'
+        | '\u{2648}'..='\u{2653}'
+        | '\u{267f}'
+        | '\u{2693}'
+        | '\u{26a1}'
+        | '\u{26aa}'..='\u{26ab}'
+        | '\u{26bd}'..='\u{26be}'
+        | '\u{26c4}'..='\u{26c5}'
+        | '\u{26ce}'
+        | '\u{26d4}'
+        | '\u{26ea}'
+        | '\u{26f2}'..='\u{26f3}'
+        | '\u{26f5}'
+        | '\u{26fa}'
+        | '\u{26fd}'
+        | '\u{2705}'
+        | '\u{270a}'..='\u{270b}'
+        | '\u{2728}'
+        | '\u{274c}'
+        | '\u{274e}'
+        | '\u{2753}'..='\u{2755}'
+        | '\u{2757}'
+        | '\u{2795}'..='\u{2797}'
+        | '\u{27b0}'
+        | '\u{27bf}'
+        | '\u{2b1b}'..='\u{2b1c}'
+        | '\u{2b50}'
+        | '\u{2b55}'
         | '\u{2e80}'..='\u{a4cf}'
         | '\u{ac00}'..='\u{d7a3}'
         | '\u{f900}'..='\u{faff}'
         | '\u{fe10}'..='\u{fe6f}'
         | '\u{ff01}'..='\u{ff60}'
         | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{16fe0}'..='\u{18dff}'
+        | '\u{1aff0}'..='\u{1b2ff}'
+        | '\u{1f004}'
+        | '\u{1f0cf}'
+        | '\u{1f18e}'
+        | '\u{1f191}'..='\u{1f19a}'
+        | '\u{1f1e6}'..='\u{1f251}'
         | '\u{1f300}'..='\u{1faff}'
         | '\u{20000}'..='\u{3fffd}' => 2,
         _ => 1,
     }
 }
 
+// Keep combining marks and variation selectors with their base when slicing.
+fn display_units(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, ch) = chars.next()?;
+        let mut cells = char_width(ch);
+        while let Some(&(_, mark)) = chars.peek() {
+            if char_width(mark) != 0 {
+                break;
+            }
+            if matches!(mark, '\u{fe0f}' | '\u{20e3}') {
+                cells = cells.max(2);
+            }
+            chars.next();
+        }
+        let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+        Some((start..end, cells))
+    })
+}
+
 pub(crate) fn text_width(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.chars().map(char_width).sum()
+        display_units(text).map(|(_, cells)| cells).sum()
     }
 }
 
 pub(crate) fn truncate_middle(text: &str, width: usize) -> Cow<'_, str> {
-    if text_width(text) <= width {
+    let cells = text_width(text);
+    if cells <= width {
         return Cow::Borrowed(text);
     }
     if width <= 3 {
@@ -340,22 +439,19 @@ pub(crate) fn truncate_middle(text: &str, width: usize) -> Cow<'_, str> {
     }
     let head_budget = (width - 3) / 2;
     let tail_budget = width - 3 - head_budget;
-    let bound = |sum: &mut usize, ch| {
-        *sum += char_width(ch);
-        *sum
-    };
-    let head = text
-        .char_indices()
-        .scan(0, |sum, (i, ch)| Some((i, bound(sum, ch))))
-        .find(|&(_, cells)| cells > head_budget)
-        .map_or(text.len(), |(i, _)| i);
-    let tail = text
-        .char_indices()
-        .rev()
-        .scan(0, |sum, (i, ch)| Some((i, bound(sum, ch))))
-        .take_while(|&(_, cells)| cells <= tail_budget)
-        .last()
-        .map_or(text.len(), |(i, _)| i);
+    let mut head = 0;
+    let mut tail = text.len();
+    let mut prefix = 0;
+    for (unit, unit_cells) in display_units(text) {
+        if cells - prefix <= tail_budget {
+            tail = unit.start;
+            break;
+        }
+        prefix += unit_cells;
+        if prefix <= head_budget {
+            head = unit.end;
+        }
+    }
     Cow::Owned(format!("{}...{}", &text[..head], &text[tail..]))
 }
 
@@ -426,6 +522,7 @@ mod tests {
             plain
         );
         assert_eq!(text_width("界e\u{301}"), 3);
+        assert_eq!(text_width("✈️8️⃣⌚️"), 6);
         let short = truncate_middle("界界界abcdef", 9);
         assert!(short.starts_with("界") && short.ends_with("def"));
         assert!(text_width(&short) <= 9);
