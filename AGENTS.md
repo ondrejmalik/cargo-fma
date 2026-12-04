@@ -2,9 +2,10 @@
 
 **"Work on this"** runs the worker loop below. A user-specified issue/PR takes precedence. Use one fresh session UUID per item.
 
-- [GOALS.md](GOALS.md): active milestone (`v0.5-diff-ci-gates`), non-goals, anti-goals.
+- [GOALS.md](GOALS.md) lists the active `v0.6-cli-usability-parity` milestone (`G-14`–`G-17`), non-goals, and anti-goals.
 - [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md): read **only** the section relevant to your Touch Scope (do not load the whole file unnecessarily).
 - [docs/GOVERNANCE.md](docs/GOVERNANCE.md): milestone transitions, leases, and protected paths.
+- For #57–#63, use the relevant [v0.6 architecture rules](docs/ARCHITECTURE_RULES.md#7-stage-5-specification--v06-cli-usability-parity) and [prototype](prototype.html) with the issue's acceptance criteria. Validate terminal navigation on the rendered text in a supported active terminal session, with keyboard and copyable exact-RVA replay covering the same selection. Use static native PE fixtures for Windows coverage and keep the existing performance and verification gates.
 
 ## 1. Worker Loop
 
