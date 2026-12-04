@@ -110,10 +110,17 @@ struct MulDef {
     precision: FpPrecision,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Domain {
     Fp,
     Int,
+}
+
+#[derive(Default)]
+struct VectorState {
+    mul_defs: [Option<MulDef>; 32],
+    fp_domains: u32,
+    int_domains: u32,
 }
 
 struct Worker {
@@ -201,18 +208,15 @@ impl Worker {
         }
         let mut has_wide_avx = false;
         let mut stats = AnalysisStats::default();
-        let mut mul_defs = [None; 32];
-        let mut domains = [None; 32];
+        let mut vectors = VectorState::default();
         for (position, instr) in self.instructions.iter().enumerate() {
             if instr.is_invalid() {
-                mul_defs.fill(None);
-                domains.fill(None);
+                vectors.clear();
                 continue;
             }
             let flow = instr.flow_control();
             if flow != FlowControl::Next {
-                mul_defs.fill(None);
-                domains.fill(None);
+                vectors.clear();
             }
             if is_padding(instr.mnemonic()) {
                 continue;
@@ -250,16 +254,8 @@ impl Worker {
                     }
                 }
                 stats.record_instruction(isa, Some(simd));
-                record_fma(
-                    instr,
-                    info,
-                    &mut stats,
-                    &mut mul_defs,
-                    simd,
-                    position,
-                    window,
-                );
-                record_expensive(instr, info, op, &mut domains, &mut stats);
+                vectors.record(instr, info, &mut stats, simd, position, window);
+                record_expensive(instr, &mut stats);
             } else {
                 stats.record_instruction(isa, None);
                 if PRESSURE {
@@ -276,14 +272,13 @@ impl Worker {
                 // Unsupported encodings still may overwrite an XMM/YMM/ZMM
                 // alias. State cannot survive an unclassified vector write.
                 if width.is_some() || instr.is_save_restore_instruction() {
-                    mul_defs.fill(None);
-                    domains.fill(None);
+                    vectors.clear();
                 }
             }
             match instr.mnemonic() {
                 Mnemonic::Vzeroupper => {
                     stats.hazards.vzeroupper += 1;
-                    for def in &mut mul_defs {
+                    for def in &mut vectors.mul_defs {
                         if def.is_some_and(|d| matches!(d.width, SimdWidth::W256 | SimdWidth::W512))
                         {
                             *def = None;
@@ -292,8 +287,7 @@ impl Worker {
                 }
                 Mnemonic::Vzeroall => {
                     stats.hazards.vzeroall += 1;
-                    mul_defs.fill(None);
-                    domains.fill(None);
+                    vectors.clear();
                 }
                 _ => {}
             }
@@ -1513,6 +1507,29 @@ fn record_fma(
     index: usize,
     window: usize,
 ) {
+    if !observe_fma(instr, info, stats, defs, simd, index, window) {
+        return;
+    }
+    for used in info.used_registers() {
+        let reg = used.register();
+        if reg.is_vector_register() && writes(used.access()) {
+            defs[reg.number()] = None;
+        }
+    }
+    record_mul_def(instr, defs, simd, index);
+}
+
+// Match and consume inputs before the caller applies writes. Return false for
+// mask-width FMA so the inspector preserves its early exit.
+fn observe_fma(
+    instr: &Instruction,
+    info: &InstructionInfo,
+    stats: &mut AnalysisStats,
+    defs: &mut [Option<MulDef>; 32],
+    simd: SimdInstruction,
+    index: usize,
+    window: usize,
+) -> bool {
     let mn = instr.mnemonic();
     let SimdInstruction {
         width, precision, ..
@@ -1523,7 +1540,7 @@ fn record_fma(
             SimdWidth::W128 => stats.fma.w128 += 1,
             SimdWidth::W256 => stats.fma.w256 += 1,
             SimdWidth::W512 => stats.fma.w512 += 1,
-            SimdWidth::Mask => return,
+            SimdWidth::Mask => return false,
         }
         if is_fma3(instr) {
             stats.fma.fma3_by_width[width as usize] += 1;
@@ -1569,31 +1586,139 @@ fn record_fma(
             stats.unfused.windowed[width as usize] += 1;
         }
     }
-    for reg in info.used_registers() {
-        if reg.register().is_vector_register() && writes(reg.access()) {
-            defs[reg.register().number()] = None;
-        }
-    }
-    if is_mul(mn)
-        && let Some(precision) = precision
+    true
+}
+
+fn record_mul_def(
+    instr: &Instruction,
+    defs: &mut [Option<MulDef>; 32],
+    simd: SimdInstruction,
+    index: usize,
+) {
+    if is_mul(instr.mnemonic())
+        && let Some(precision) = simd.precision
         && instr.op0_kind() == OpKind::Register
         && instr.op0_register().is_vector_register()
     {
         defs[instr.op0_register().number()] = Some(MulDef {
             index,
-            width,
+            width: simd.width,
             precision,
         });
     }
 }
 
-fn record_expensive(
-    instr: &Instruction,
-    info: &InstructionInfo,
-    op: OpClass,
-    domains: &mut [Option<Domain>; 32],
-    stats: &mut AnalysisStats,
-) {
+impl VectorState {
+    fn clear(&mut self) {
+        self.mul_defs.fill(None);
+        self.fp_domains = 0;
+        self.int_domains = 0;
+    }
+
+    fn record(
+        &mut self,
+        instr: &Instruction,
+        info: &InstructionInfo,
+        stats: &mut AnalysisStats,
+        simd: SimdInstruction,
+        index: usize,
+        window: usize,
+    ) {
+        observe_fma(instr, info, stats, &mut self.mul_defs, simd, index, window);
+
+        // XMM, YMM and ZMM aliases share one bit. Gather accesses in the same
+        // walk that invalidates multiply definitions, after checking FMA uses.
+        let mut vector_reads = 0;
+        let mut vector_writes = 0;
+        for used in info.used_registers() {
+            let reg = used.register();
+            if reg.is_vector_register() {
+                let number = reg.number();
+                let bit = 1 << number;
+                if reads(used.access()) {
+                    vector_reads |= bit;
+                }
+                if writes(used.access()) {
+                    vector_writes |= bit;
+                    self.mul_defs[number] = None;
+                }
+            }
+        }
+        record_mul_def(instr, &mut self.mul_defs, simd, index);
+        self.record_domains(instr, info, simd.op, vector_reads, vector_writes, stats);
+    }
+
+    fn record_domains(
+        &mut self,
+        instr: &Instruction,
+        info: &InstructionInfo,
+        op: OpClass,
+        vector_reads: u32,
+        mut vector_writes: u32,
+        stats: &mut AnalysisStats,
+    ) {
+        let mn = instr.mnemonic();
+        let (read_domain, write_domain) = match op {
+            OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
+            OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
+            OpClass::CmpCvt if is_fp_to_int(mn) => (Some(Domain::Fp), Some(Domain::Int)),
+            OpClass::CmpCvt if is_int_to_fp(mn) => (Some(Domain::Int), Some(Domain::Fp)),
+            OpClass::Logic => {
+                let domain = logic_domain(mn);
+                (domain, domain)
+            }
+            OpClass::Move
+                if vector_reads != 0 && vector_writes != 0 && is_domain_copy(instr, info) =>
+            {
+                // Scalar and merge-masked copies can carry lanes from multiple
+                // registers. All their sources must share a known domain.
+                let domain = if vector_reads & !self.fp_domains == 0 {
+                    Some(Domain::Fp)
+                } else if vector_reads & !self.int_domains == 0 {
+                    Some(Domain::Int)
+                } else {
+                    None
+                };
+                (None, domain)
+            }
+            OpClass::ZeroIdiom => {
+                // A merge-masked zero idiom retains incoming lanes. In either
+                // masking mode the identical XOR sources are irrelevant.
+                if instr.has_op_mask() && !instr.zeroing_masking() {
+                    return;
+                }
+                vector_writes = 1 << instr.op0_register().number();
+                (None, None)
+            }
+            _ => (None, None),
+        };
+        if let Some(expected) = read_domain {
+            let opposite = match expected {
+                Domain::Fp => self.int_domains,
+                Domain::Int => self.fp_domains,
+            };
+            stats.hazards.fp_int_cross += u64::from(vector_reads & opposite != 0);
+        }
+
+        // Resolve reads against the incoming domains before applying writes.
+        match write_domain {
+            Some(Domain::Fp) => {
+                self.fp_domains |= vector_writes;
+                self.int_domains &= !vector_writes;
+            }
+            Some(Domain::Int) => {
+                self.fp_domains &= !vector_writes;
+                self.int_domains |= vector_writes;
+            }
+            None => {
+                self.fp_domains &= !vector_writes;
+                self.int_domains &= !vector_writes;
+            }
+        }
+    }
+}
+
+fn record_expensive(instr: &Instruction, stats: &mut AnalysisStats) {
     let mn = instr.mnemonic();
     stats.hazards.div_sqrt += u64::from(is_div_sqrt(mn));
     stats.hazards.gather_scatter += u64::from(is_gather_scatter(mn));
@@ -1603,41 +1728,6 @@ fn record_expensive(
             .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_gpr())
     {
         stats.hazards.gpr_vec_cross += 1;
-    }
-    let (read_domain, write_domain) = match op {
-        OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
-        OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
-        OpClass::CmpCvt if is_fp_to_int(mn) => (Some(Domain::Fp), Some(Domain::Int)),
-        OpClass::CmpCvt if is_int_to_fp(mn) => (Some(Domain::Int), Some(Domain::Fp)),
-        OpClass::Logic => {
-            let domain = logic_domain(mn);
-            (domain, domain)
-        }
-        OpClass::Move => (None, copied_domain(instr, info, domains)),
-        // A merge-masked zero idiom leaves incoming lanes and zeros the rest.
-        // Identical XOR sources are irrelevant in either masking mode.
-        OpClass::ZeroIdiom => {
-            if !instr.has_op_mask() || instr.zeroing_masking() {
-                domains[instr.op0_register().number()] = None;
-            }
-            return;
-        }
-        _ => (None, None),
-    };
-    if let Some(expected) = read_domain {
-        let crossed = info.used_registers().iter().any(|used| {
-            let reg = used.register();
-            reg.is_vector_register()
-                && reads(used.access())
-                && domains[reg.number()].is_some_and(|previous| expected != previous)
-        });
-        stats.hazards.fp_int_cross += u64::from(crossed);
-    }
-    for used in info.used_registers() {
-        let reg = used.register();
-        if reg.is_vector_register() && writes(used.access()) {
-            domains[reg.number()] = write_domain;
-        }
     }
 }
 
@@ -1654,16 +1744,12 @@ fn logic_domain(mn: Mnemonic) -> Option<Domain> {
     })
 }
 
-fn copied_domain(
-    instr: &Instruction,
-    info: &InstructionInfo,
-    domains: &[Option<Domain>; 32],
-) -> Option<Domain> {
+fn is_domain_copy(instr: &Instruction, info: &InstructionInfo) -> bool {
     use Mnemonic::*;
-    if instr.op0_kind() != OpKind::Register
-        || !instr.op0_register().is_vector_register()
-        || !info.used_memory().is_empty()
-        || !matches!(
+    instr.op0_kind() == OpKind::Register
+        && instr.op0_register().is_vector_register()
+        && info.used_memory().is_empty()
+        && matches!(
             instr.mnemonic(),
             Movapd
                 | Movaps
@@ -1691,19 +1777,6 @@ fn copied_domain(
                 | Vmovupd
                 | Vmovups
         )
-    {
-        return None;
-    }
-    // Copies preserve the source domain regardless of the mnemonic's spelling.
-    // Scalar and merge-masked copies can carry lanes from multiple registers.
-    let mut sources = info.used_registers().iter().filter_map(|used| {
-        let reg = used.register();
-        (reg.is_vector_register() && reads(used.access())).then(|| domains[reg.number()])
-    });
-    let domain = sources.next()??;
-    sources
-        .all(|source| source == Some(domain))
-        .then_some(domain)
 }
 
 // Exact enum tables: no formatter or mnemonic-string interpretation in the hot path.
@@ -4114,6 +4187,64 @@ mod tests {
     }
 
     #[test]
+    fn inspected_unfused_tags_match_the_summary_across_windows_and_clobbers() {
+        let mul = [0xc5, 0xf8, 0x59, 0xc1]; // vmulps xmm0,xmm0,xmm1
+        let add = [0xc5, 0xf8, 0x58, 0xd8]; // vaddps xmm3,xmm0,xmm0
+        let clobber = [0xc5, 0xfc, 0x28, 0xc2]; // vmovaps ymm0,ymm2
+        for (case, intervening, window, adjacent, windowed) in [
+            ("adjacent", &[][..], 0, 1, 0),
+            ("window boundary", &[0x90], 2, 0, 1),
+            ("outside window", &[0x90], 1, 0, 0),
+            ("alias clobber", &clobber, 2, 0, 0),
+        ] {
+            let code = [mul.as_slice(), intervening, &add, &add, &[0xc3]].concat();
+            let img = image(&[&code]);
+            let config = AuditConfig {
+                fma_window: window,
+                ..AuditConfig::default()
+            };
+            let report = analyze_image(&img, &config).unwrap();
+            let function = &report.functions[0];
+            let asm = inspect::inspect_function(
+                std::path::Path::new("fixture.exe"),
+                &img,
+                function,
+                &inspect::InspectOptions {
+                    fma_obj: None,
+                    mca: false,
+                    mcpu: "",
+                    fast_mode_hint: false,
+                    audit: &config,
+                },
+            )
+            .unwrap();
+            let tagged: Vec<_> = asm
+                .lines()
+                .filter(|line| line.contains("[UNFUSED-FMA]"))
+                .collect();
+            assert_eq!(tagged.len(), adjacent.max(windowed), "{case}: {asm}");
+            if let Some(line) = tagged.first() {
+                let first_add = function.start_va + (mul.len() + intervening.len()) as u64;
+                assert!(
+                    line.starts_with(&format!("    0x{first_add:016x}  ")),
+                    "{case}: {asm}"
+                );
+            }
+
+            assert_eq!(
+                report.stats.unfused.adjacent_total(),
+                adjacent as u64,
+                "{case}"
+            );
+            assert_eq!(
+                report.stats.unfused.windowed_total(),
+                windowed as u64,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn fused_counts_and_wide_masked_isa_are_independent() {
         use Encoding::*;
         use MemMode::*;
@@ -4351,11 +4482,33 @@ mod tests {
             (&[0x62, 0xf1, 0x7c, 0x09, 0x28, 0xc1], use_as_fp, 0), // vmovaps xmm0{k1},xmm1 (mixed)
             (&[0x62, 0xf1, 0x7c, 0x89, 0x28, 0xc1], use_as_fp, 1), // vmovaps xmm0{k1}{z},xmm1
             (&[0xf3, 0x0f, 0x10, 0xc1], use_as_fp, 0),             // movss xmm0,xmm1 (mixed)
+            (&[0xc5, 0xf2, 0x10, 0xc2], use_as_fp, 0), // vmovss xmm0,xmm1,xmm2 (unknown xmm2)
             (&[0xc5, 0xf2, 0x10, 0xc9], [0xc5, 0xf0, 0x58, 0xcb], 1), // vmovss xmm1,xmm1,xmm1; vaddps xmm1,xmm1,xmm3
         ] {
             let code = [&int[..], &fp, copy, &consumer].concat();
             let stats = run(&[&code], 8).stats;
             assert_eq!(stats.hazards.fp_int_cross, crossings, "{copy:02x?}");
+        }
+    }
+
+    #[test]
+    fn domain_conversions_read_incoming_values_and_track_high_register_aliases() {
+        let mut code = Vec::new();
+        for (instruction, crossings) in [
+            ([0x62, 0x61, 0x75, 0x48, 0xdb, 0xfa], 0), // vpandd zmm31,zmm1,zmm2
+            ([0x62, 0x01, 0x04, 0x00, 0x58, 0xf7], 1), // vaddps xmm30,xmm31,xmm31
+            ([0x62, 0x01, 0x7c, 0x08, 0x5b, 0xfe], 2), // vcvtdq2ps xmm31,xmm30
+            ([0x62, 0x01, 0x7d, 0x08, 0x5b, 0xff], 2), // vcvtps2dq xmm31,xmm31
+            ([0x62, 0x01, 0x0c, 0x00, 0x58, 0xf7], 3), // vaddps xmm30,xmm30,xmm31
+        ] {
+            let instr = decode(&instruction);
+            code.extend_from_slice(&instruction);
+            assert_eq!(
+                run(&[&code], 8).stats.hazards.fp_int_cross,
+                crossings,
+                "{:?}",
+                instr.code()
+            );
         }
     }
 
