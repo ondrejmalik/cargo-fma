@@ -944,6 +944,20 @@ fn activate(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MousePress {
+    action: usize,
+    column: u16,
+    row: u16,
+}
+
+impl MousePress {
+    fn matching_release(self, hit: Option<usize>, column: u16, row: u16) -> Option<usize> {
+        (hit == Some(self.action) && column == self.column && row == self.row)
+            .then_some(self.action)
+    }
+}
+
 fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), String> {
     let mut pager = Pager::new(
         session.frame(usize::from(geometry.cols))?,
@@ -955,12 +969,14 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
     let mut prompt: Option<Prompt> = None;
     let mut history: Vec<String> = Vec::new();
     let mut search = String::new();
+    let mut mouse_press: Option<MousePress> = None;
     loop {
         let event = read_event(&mut pending)?;
         // Resize events are not trusted as the actual dimensions; query the
         // terminal before dispatching any queued mouse event.
         let current = Geometry::read()?;
         if current != geometry || matches!(event, Event::Resize(_, _)) {
+            mouse_press = None;
             geometry = current;
             pager.replace(
                 session.frame(usize::from(geometry.cols))?,
@@ -975,6 +991,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
             continue;
         }
         if let Some(edit) = &mut prompt {
+            mouse_press = None;
             let Event::Key(key) = event else { continue };
             if !pressed(key) {
                 continue;
@@ -1025,6 +1042,16 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
             continue;
         }
 
+        // A click is a matching press and release on the same live glyph.
+        // Drag, movement, scrolling, keyboard input, or another button
+        // invalidates the pending press before any action can dispatch.
+        if !matches!(
+            event,
+            Event::Mouse(mouse)
+                if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
+        ) {
+            mouse_press = None;
+        }
         let redraw = match event {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -1036,6 +1063,29 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                     if pos != active.cursor || Geometry::read()? != active.geometry {
                         true
                     } else if let Some(id) = active.hit(&pager, mouse.column, mouse.row) {
+                        mouse_press = Some(MousePress {
+                            action: id,
+                            column: mouse.column,
+                            row: mouse.row,
+                        });
+                        false
+                    } else {
+                        false
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let Some(press) = mouse_press.take() else {
+                        continue;
+                    };
+                    let pos =
+                        cursor::position().map_err(|e| format!("terminal cursor position: {e}"))?;
+                    if pos != active.cursor || Geometry::read()? != active.geometry {
+                        true
+                    } else if let Some(id) = press.matching_release(
+                        active.hit(&pager, mouse.column, mouse.row),
+                        mouse.column,
+                        mouse.row,
+                    ) {
                         if !activate(session, &mut pager, geometry, id, &mut pending)? {
                             return Ok(());
                         }
@@ -1129,6 +1179,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
         if let Some(edit) = &prompt {
             edit.draw(geometry)?;
         } else if redraw {
+            mouse_press = None;
             // A resize may have occurred while the session was producing
             // the new report. Reflow before drawing and binding hit cells.
             let current = Geometry::read()?;
@@ -1245,6 +1296,20 @@ mod tests {
                 mcpu: "znver2".into()
             }
         );
+    }
+
+    #[test]
+    fn mouse_release_must_match_the_pressed_action_and_glyph() {
+        let press = MousePress {
+            action: 2,
+            column: 7,
+            row: 3,
+        };
+        assert_eq!(press.matching_release(Some(2), 7, 3), Some(2));
+        assert_eq!(press.matching_release(Some(2), 8, 3), None);
+        assert_eq!(press.matching_release(Some(2), 7, 4), None);
+        assert_eq!(press.matching_release(Some(1), 7, 3), None);
+        assert_eq!(press.matching_release(None, 7, 3), None);
     }
 
     #[test]
@@ -1376,6 +1441,285 @@ mod tests {
                 KeyEventKind::Release
             )),
             Key::Ignore
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pty_cli_roundtrip() {
+        const CHILD: &str = "CARGO_FMA_PTY_CHILD";
+        if let Some(fixture) = std::env::var_os(CHILD) {
+            let args = [
+                fixture.to_string_lossy().into_owned(),
+                "--top".into(),
+                "2".into(),
+                "--sort".into(),
+                "insns".into(),
+                "--interactive".into(),
+                "--color=never".into(),
+            ];
+            super::super::run_cli(&args).unwrap();
+            return;
+        }
+
+        let script = r###"
+#!/usr/bin/env python3
+"""Real Linux PTY #61 test body, embedded into the Rust test by make script."""
+import codecs, fcntl, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, time
+from pathlib import Path
+
+COLS, ROWS = 160, 40
+
+def exercise(exe, name, fixture, key):
+    master, slave = pty.openpty()
+    child = None
+    transcript = bytearray()
+    grid = [[" "] * COLS for _ in range(ROWS)]
+    x = y = queries = 0
+    wrap = False
+    pending = ""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    modes = set()
+    last_output = time.monotonic()
+    before = termios.tcgetattr(slave)
+
+    def send(data):
+        deadline = time.monotonic() + 2
+        while data:
+            assert time.monotonic() < deadline, "PTY write timed out"
+            if select.select([], [master], [], .05)[1]:
+                try:
+                    data = data[os.write(master, data):]
+                except BlockingIOError:
+                    pass
+
+    def lf():
+        nonlocal y, wrap
+        wrap = False
+        if y == ROWS - 1:
+            grid.pop(0)
+            grid.append([" "] * COLS)
+        else:
+            y += 1
+
+    def feed(block):
+        nonlocal x, y, wrap, pending, queries
+        s = pending + decoder.decode(block)
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch == "\x1b":
+                m = re.match(r"\x1b\[([0-?]*[ -/]*)([@-~])", s[i:])
+                if not m:
+                    # An incomplete CSI may span reads. Fail on any complete
+                    # unknown escape rather than deriving false coordinates.
+                    assert s[i:].startswith("\x1b[") or s[i:] == "\x1b", repr(s[i:])
+                    break
+                param, op = m.groups()
+                if op == "n" and param == "6":
+                    queries += 1
+                    send(f"\x1b[{y+1};{x+1}R".encode())
+                elif op in "hl" and param.startswith("?"):
+                    for mode in param[1:].split(";"):
+                        if op == "h":
+                            modes.add(mode)
+                        else:
+                            modes.discard(mode)
+                elif op == "m":
+                    pass
+                elif op == "K" and param in ("", "0"):
+                    grid[y][x:] = [" "] * (COLS-x)
+                elif op == "K" and param == "2":
+                    grid[y] = [" "] * COLS
+                else:
+                    raise AssertionError(f"unhandled terminal control {param!r}{op}")
+                i += m.end()
+                continue
+            if ch == "\r":
+                x, wrap = 0, False
+            elif ch == "\n":
+                lf()
+            elif ch == "\b":
+                x, wrap = max(0, x-1), False
+            elif ch >= " " and ch != "\x7f":
+                if wrap:
+                    x = 0
+                    lf()
+                grid[y][x] = ch
+                if x == COLS-1:
+                    wrap = True
+                else:
+                    x += 1
+            i += 1
+        pending = s[i:]
+        assert len(pending) < 1024, repr(pending)
+
+    def read():
+        nonlocal last_output
+        if select.select([master], [], [], .05)[0]:
+            try:
+                block = os.read(master, 8192)
+            except BlockingIOError:
+                return
+            transcript.extend(block)
+            assert len(transcript) < 2**20, "PTY output budget exceeded"
+            feed(block)
+            last_output = time.monotonic()
+
+    def lines():
+        return ["".join(row).rstrip() for row in grid]
+
+    def frame(old_queries, predicate):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            read()
+            screen = lines()
+            if (queries > old_queries and screen[-1].startswith("audit>") and predicate(screen)
+                    and time.monotonic() - last_output >= .15):
+                return screen
+            assert child.poll() is None, "\n".join(screen)
+        raise AssertionError("frame deadline\n" + "\n".join(lines()))
+
+    def contains(screen, needle):
+        return any(needle in line for line in screen)
+
+    def cell(screen, rank, name_cell=False):
+        found = [(i, m) for i, line in enumerate(screen)
+                 if (m := re.search(rf"#{rank}\s+(\S+)", line)) and "|" in line]
+        assert len(found) == 1, (found, screen)
+        row, m = found[0]
+        col = m.start(1) if name_cell else m.start()
+        return col, row
+
+    def mouse(pos, op="M", button=0):
+        col, row = pos
+        send(f"\x1b[<{button};{col+1};{row+1}{op}".encode())
+
+    def unchanged(screen, expect_query=False):
+        # A press on an actionable glyph asks the real terminal for its
+        # cursor. Wait for that query and a quiet interval before release.
+        start = queries
+        deadline = time.monotonic() + (5 if expect_query else .3)
+        while time.monotonic() < deadline:
+            read()
+            assert lines() == screen, ("unexpected activation", lines())
+            if expect_query and queries > start and time.monotonic() - last_output >= .15:
+                return
+        assert not expect_query or queries > start, "mouse press was not processed"
+
+    def table(screen):
+        return all(any(re.search(rf"#{rank}\s+\S+", line) and "|" in line
+                       for line in screen) for rank in (1, 2))
+
+    def report_page(old):
+        screen = frame(old, lambda s: not contains(s, "--inspect:"))
+        if not table(screen):
+            old = queries
+            send(b"/#1\r")
+            screen = frame(old, table)
+        assert table(screen), screen
+        return screen
+
+    def click(screen, rank, name_cell=False):
+        pos = cell(screen, rank, name_cell)
+        mouse(pos)
+        unchanged(screen, expect_query=True)
+        old = queries
+        mouse(pos, "m")
+        return old
+
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        os.set_blocking(master, False)
+        def attach():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        env = dict(os.environ, TERM="xterm-256color", CARGO_FMA_PTY_CHILD=str(fixture))
+        env.pop("NO_COLOR", None)
+        env.pop("CARGO_FMA_OSC52", None)
+        child = subprocess.Popen([exe, "--exact", name, "--nocapture", "--test-threads=1"],
+                                 stdin=slave, stdout=slave, stderr=slave, env=env,
+                                 preexec_fn=attach)
+        report = report_page(0)
+        assert "1006" in modes, modes
+        if key == b"q":
+            rank = cell(report, 1)
+            mouse(rank, "m")  # release without preceding press
+            unchanged(report)
+            gutter = (0, rank[1])
+            mouse(gutter)
+            unchanged(report, expect_query=True)
+            mouse(gutter, "m")
+            unchanged(report)
+            mouse(rank)
+            unchanged(report, expect_query=True)
+            mouse((rank[0] + 1, rank[1]), button=32)  # left-button drag
+            mouse(rank, "m")
+            unchanged(report)
+            old = click(report, 1)
+            inspected = frame(old, lambda s: contains(s, "rva=0x000010"))
+            assert contains(inspected, "mulps"), inspected
+            old = queries
+            send(b"b")
+            report = report_page(old)
+            old = click(report, 2, name_cell=True)
+            inspected = frame(old, lambda s: contains(s, "rva=0x000000"))
+            assert contains(inspected, "addps") and not contains(inspected, "mulps"), inspected
+            old = queries
+            send(b"b")
+            report = report_page(old)
+            assert contains(report, "Selected: Inspect 0x10"), report
+            old = queries
+            send(b"\x1b[B")
+            frame(old, lambda s: contains(s, "Selected: Inspect 0x0"))
+            old = queries
+            send(b"\r")
+            frame(old, lambda s: contains(s, "rva=0x000000"))
+        send(key)
+        deadline = time.monotonic() + 10
+        while child.poll() is None and time.monotonic() < deadline:
+            read()
+        assert child.poll() == 0, f"child exit {child.poll()}\n" + "\n".join(lines())
+        # Drain pending mouse-mode disable controls before comparing.
+        while select.select([master], [], [], .05)[0]:
+            assert time.monotonic() < deadline, "drain deadline"
+            read()
+        assert before == termios.tcgetattr(slave), "termios not restored"
+        assert not modes.intersection({"1000", "1002", "1003", "1005", "1006", "1015"}), modes
+    except BaseException:
+        print(transcript.decode("utf-8", "replace"), file=sys.stderr)
+        raise
+    finally:
+        if child is not None and child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=5)
+        os.close(master)
+        os.close(slave)
+
+with tempfile.TemporaryDirectory(prefix="cargo-fma-linux-pty-") as tmp:
+    fixture = Path(tmp) / "duplicate.asm"
+    fixture.write_text(
+        "; Assembly listing for method Fixture.Duplicate:Kernel() (FullOpts)\n"
+        "0F58C1 addps xmm0,xmm1\nC3 ret\n; Total bytes of code 4\n"
+        "; Assembly listing for method Fixture.Duplicate:Kernel() (FullOpts)\n"
+        "0F59C2 mulps xmm0,xmm2\n0F58C3 addps xmm0,xmm3\nC3 ret\n; Total bytes of code 7\n",
+        encoding="ascii")
+    exercise(sys.argv[1], sys.argv[2], fixture, b"q")
+    exercise(sys.argv[1], sys.argv[2], fixture, b"\x03")
+print("real Linux PTY: rendered rank/name click, keyboard identity, q/Ctrl-C cleanup PASS")
+"###;
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(std::env::current_exe().unwrap())
+            .arg("audit::interactive::tests::linux_pty_cli_roundtrip")
+            .output()
+            .expect("python3 is required for Linux PTY acceptance");
+        assert!(
+            output.status.success(),
+            "Linux PTY acceptance failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
