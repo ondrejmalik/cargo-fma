@@ -1046,21 +1046,29 @@ fn annotated_disassembly(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "cargo-fma-inspect-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            Self(dir)
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            Self::new_in(&std::env::temp_dir(), &NEXT)
+        }
+
+        fn new_in(parent: &Path, next: &AtomicUsize) -> Self {
+            loop {
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                let dir = parent.join(format!("cargo-fma-inspect-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!(
+                        "could not create scratch directory {}: {error}",
+                        dir.display()
+                    ),
+                }
+            }
         }
     }
 
@@ -1068,6 +1076,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn scratch_directories_are_unique_and_skip_existing_owners() {
+        let parent = Scratch::new();
+        let existing = Scratch::new_in(&parent.0, &AtomicUsize::new(0));
+        let marker = existing.0.join("owner");
+        std::fs::write(&marker, b"existing owner").unwrap();
+        // Restart the counter to simulate a stale directory from a reused PID.
+        let next = AtomicUsize::new(0);
+        let allocated = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| Scratch::new_in(&parent.0, &next)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let paths: std::collections::HashSet<_> = allocated.iter().map(|s| &s.0).collect();
+        assert_eq!(paths.len(), allocated.len());
+        assert!(!paths.contains(&existing.0));
+        assert!(paths.iter().all(|path| path.is_dir()));
+        drop(allocated);
+        assert_eq!(std::fs::read(marker).unwrap(), b"existing owner");
     }
 
     fn static_pe() -> Vec<u8> {
