@@ -1,9 +1,10 @@
 //! Static x86-64 instruction analysis; the loader supplies non-overlapping spans.
-use std::time::Instant;
+use std::{sync::LazyLock, time::Instant};
 
 use iced_x86::{
     Code, CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
-    InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    InstructionInfo, InstructionInfoFactory, InstructionInfoOptions, Mnemonic, OpAccess, OpKind,
+    Register,
 };
 use rayon::prelude::*;
 
@@ -171,11 +172,111 @@ impl MulDefs {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Domain {
     Fp,
     Int,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FmaKind {
+    None,
+    Fused,
+    Multiply,
+    AddSub,
+}
+
+const DIV_SQRT: u8 = 1;
+const GATHER_SCATTER: u8 = 2;
+const HORIZONTAL: u8 = 4;
+const GPR_VEC_TRANSFER: u8 = 8;
+
+#[derive(Clone, Copy)]
+struct SimdMetadata {
+    precision: Option<FpPrecision>,
+    op: OpClass,
+    fma: FmaKind,
+    read_domain: Option<Domain>,
+    write_domain: Option<Domain>,
+    scalar: bool,
+    vector_xor: bool,
+    domain_copy: bool,
+    expensive: u8,
+}
+
+impl SimdMetadata {
+    fn new(mn: Mnemonic) -> Self {
+        let precision = fp_precision(mn);
+        let op = classify_mnemonic(mn, precision);
+        let (read_domain, write_domain) = match op {
+            OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
+            OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
+            OpClass::CmpCvt if is_fp_to_int(mn) => (Some(Domain::Fp), Some(Domain::Int)),
+            OpClass::CmpCvt if is_int_to_fp(mn) => (Some(Domain::Int), Some(Domain::Fp)),
+            OpClass::Logic => {
+                let domain = logic_domain(mn);
+                (domain, domain)
+            }
+            _ => (None, None),
+        };
+        let fma = if is_fma(mn) {
+            FmaKind::Fused
+        } else if is_mul(mn) {
+            FmaKind::Multiply
+        } else if is_add_sub(mn) {
+            FmaKind::AddSub
+        } else {
+            FmaKind::None
+        };
+        let expensive = u8::from(is_div_sqrt(mn)) * DIV_SQRT
+            + u8::from(is_gather_scatter(mn)) * GATHER_SCATTER
+            + u8::from(is_horizontal(mn)) * HORIZONTAL
+            + u8::from(is_gpr_vec_transfer(mn)) * GPR_VEC_TRANSFER;
+        Self {
+            precision,
+            op,
+            fma,
+            read_domain,
+            write_domain,
+            scalar: is_scalar(mn),
+            vector_xor: is_vector_xor(mn),
+            domain_copy: domain_copy_mnemonic(mn),
+            expensive,
+        }
+    }
+
+    fn zero_idiom(self, instr: &Instruction) -> bool {
+        self.vector_xor && xor_sources_equal(instr)
+    }
+
+    fn classify(self, instr: &Instruction) -> OpClass {
+        if self.zero_idiom(instr) {
+            OpClass::ZeroIdiom
+        } else {
+            self.op
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InstructionMetadata {
+    isa: IsaGen,
+    encoding: Option<Encoding>,
+    simd: SimdMetadata,
+}
+
+// iced's Code and Mnemonic values are dense and ordered by discriminant.
+// Classify each mnemonic once, then pair it with the exact opcode ISA.
+static INSTRUCTION_METADATA: LazyLock<Box<[InstructionMetadata]>> = LazyLock::new(|| {
+    let mnemonics: Vec<_> = Mnemonic::values().map(SimdMetadata::new).collect();
+    Code::values()
+        .map(|code| InstructionMetadata {
+            isa: classify_isa(code),
+            encoding: tensor_encoding(code.encoding()),
+            simd: mnemonics[code.mnemonic() as usize],
+        })
+        .collect()
+});
 
 #[derive(Default)]
 struct VectorState {
@@ -189,6 +290,8 @@ struct Worker {
     instructions: Vec<Instruction>,
     effects: Vec<(u64, u64)>,
     vectors: VectorState,
+    metadata: &'static [InstructionMetadata],
+    register_masks: &'static RegisterTable,
 }
 
 impl Worker {
@@ -198,6 +301,9 @@ impl Worker {
             instructions: Vec::new(),
             effects: Vec::new(),
             vectors: VectorState::default(),
+            // Workers are constructed inside the measured analysis.
+            metadata: &INSTRUCTION_METADATA,
+            register_masks: &REGISTER_MASKS,
         }
     }
 
@@ -243,6 +349,11 @@ impl Worker {
         let mut blocks = Vec::new();
         let mut save_sites = Vec::new();
         let mut pressure = RegisterPressure::default();
+        let clobbers = if PRESSURE {
+            call_clobbers(image.abi)
+        } else {
+            0
+        };
         let mut excluded = 0;
         let mut loop_count = 0;
         if PRESSURE {
@@ -282,15 +393,15 @@ impl Worker {
             if flow != FlowControl::Next {
                 vectors.clear();
             }
-            if is_padding(instr.mnemonic()) {
+            let mn = instr.mnemonic();
+            if is_padding(mn) {
                 continue;
             }
-            let isa = instruction_isa(instr);
-            let width = simd_width(instr);
-            if let (Some(width), Some(enc)) = (width, instruction_encoding(instr)) {
+            let metadata = self.metadata[instr.code() as usize];
+            let width = operand_width(instr, metadata.simd.scalar);
+            if let (Some(width), Some(enc)) = (width, metadata.encoding) {
                 let info = self.factory.info(instr);
-                let precision = fp_precision(instr.mnemonic());
-                let op = classify_op(instr, precision);
+                let op = metadata.simd.classify(instr);
                 let simd = SimdInstruction {
                     width,
                     op,
@@ -304,26 +415,61 @@ impl Worker {
                         memory_mode(info)
                     },
                     enc,
-                    precision,
+                    precision: metadata.simd.precision,
                 };
                 has_wide_avx |= matches!(enc, Encoding::Vex | Encoding::Evex)
                     && matches!(width, SimdWidth::W256 | SimdWidth::W512);
+                let effects = register_effects::<PRESSURE, true>(info, self.register_masks);
                 if PRESSURE {
-                    self.effects[position] = instruction_liveness(instr, info, image.abi, excluded);
+                    self.effects[position] = instruction_liveness(
+                        instr,
+                        &effects,
+                        flow,
+                        clobbers,
+                        excluded,
+                        op == OpClass::ZeroIdiom,
+                    );
                     if simd.mem == MemMode::StackSpill && explicit_stack_access(instr) {
                         record_spill(&mut pressure, op);
                     }
                 }
-                stats.record_instruction(isa, Some(simd));
-                vectors.record(instr, info, &mut stats, simd, position, window);
-                record_expensive(instr, &mut stats);
+                stats.record_instruction(metadata.isa, Some(simd));
+                vectors.record(
+                    instr,
+                    SimdSite {
+                        info,
+                        width,
+                        op,
+                        metadata: metadata.simd,
+                    },
+                    &mut stats,
+                    &effects,
+                    position,
+                    window,
+                );
+                if metadata.simd.expensive != 0 {
+                    record_expensive(instr, &mut stats, metadata.simd.expensive);
+                }
             } else {
-                stats.record_instruction(isa, None);
-                if PRESSURE {
-                    let info = self.factory.info(instr);
-                    self.effects[position] = instruction_liveness(instr, info, image.abi, excluded);
-                    if !save_sites[position]
-                        && explicit_stack_access(instr)
+                stats.record_instruction(metadata.isa, None);
+                if PRESSURE && mn != Mnemonic::Vzeroupper {
+                    let stack_access = !save_sites[position] && explicit_stack_access(instr);
+                    let options = if stack_access {
+                        InstructionInfoOptions::NONE
+                    } else {
+                        InstructionInfoOptions::NO_MEMORY_USAGE
+                    };
+                    let info = self.factory.info_options(instr, options);
+                    let effects = register_effects::<true, false>(info, self.register_masks);
+                    self.effects[position] = instruction_liveness(
+                        instr,
+                        &effects,
+                        flow,
+                        clobbers,
+                        excluded,
+                        metadata.simd.zero_idiom(instr),
+                    );
+                    if stack_access
                         && memory_mode(info) == MemMode::StackSpill
                         && let Some(op) = scalar_stack_op(instr)
                     {
@@ -336,7 +482,7 @@ impl Worker {
                     vectors.clear();
                 }
             }
-            match instr.mnemonic() {
+            match mn {
                 Mnemonic::Vzeroupper => {
                     stats.hazards.vzeroupper += 1;
                     vectors.mul_defs.valid &= !vectors.mul_defs.wide;
@@ -356,7 +502,8 @@ impl Worker {
             if !PRESSURE && !detect_saves {
                 blocks = basic_blocks(&self.instructions, false);
             }
-            stats.hazards.sse_avx_hazards = avx_hazards(&self.instructions, &blocks, image);
+            stats.hazards.sse_avx_hazards =
+                avx_hazards(&self.instructions, &blocks, image, self.metadata);
         }
         let raw_name = span
             .raw_name
@@ -699,7 +846,35 @@ const GPR_MASK: u64 = 0xffff;
 const VEC_MASK: u64 = 0xffff_ffff << 16;
 const OPMASK_MASK: u64 = 0xff << 48;
 
+#[derive(Clone, Copy, Default)]
+struct RegisterMasks {
+    bits: u64,
+    full_def: u64,
+}
+
+type RegisterTable = [RegisterMasks; 256];
+
+static REGISTER_MASKS: LazyLock<RegisterTable> = LazyLock::new(|| {
+    let mut table = [RegisterMasks::default(); 256];
+    for reg in Register::values() {
+        let bits = classify_register(reg);
+        table[reg as usize] = RegisterMasks {
+            bits,
+            full_def: if reg.is_gpr8() || reg.is_gpr16() {
+                0
+            } else {
+                bits
+            },
+        };
+    }
+    table
+});
+
 fn register_bit(reg: Register) -> u64 {
+    REGISTER_MASKS[reg as usize].bits
+}
+
+fn classify_register(reg: Register) -> u64 {
     let reg = reg.full_register();
     if reg.is_gpr() {
         if reg == Register::RSP {
@@ -745,21 +920,57 @@ fn call_clobbers(abi: CallAbi) -> u64 {
     (GPR_MASK & !saved & !register_bit(Register::RSP)) | vec | OPMASK_MASK
 }
 
-fn zero_def_only(instr: &Instruction) -> bool {
-    (is_zero_idiom(instr) && (!instr.has_op_mask() || instr.zeroing_masking()))
-        || (instr.mnemonic() == Mnemonic::Xor
-            && instr.op_count() == 2
-            && instr.op0_kind() == OpKind::Register
-            && instr.op1_kind() == OpKind::Register
-            && instr.op0_register().is_gpr()
-            && instr.op0_register() == instr.op1_register())
+fn gpr_zero_idiom(instr: &Instruction) -> bool {
+    instr.mnemonic() == Mnemonic::Xor
+        && instr.op_count() == 2
+        && instr.op0_kind() == OpKind::Register
+        && instr.op1_kind() == OpKind::Register
+        && instr.op0_register().is_gpr()
+        && instr.op0_register() == instr.op1_register()
+}
+
+#[derive(Default)]
+struct RegisterEffects {
+    uses: u64,
+    defs: u64,
+    vector_writes: u64,
+}
+
+// Domain tracking invalidates on possible writes. Liveness kills only on
+// definite whole-register writes, so keep the two masks distinct.
+fn register_effects<const PRESSURE: bool, const VECTOR: bool>(
+    info: &InstructionInfo,
+    masks: &RegisterTable,
+) -> RegisterEffects {
+    let mut effects = RegisterEffects::default();
+    for reg in info.used_registers() {
+        let access = reg.access();
+        let masks = &masks[reg.register() as usize];
+        let bits = if PRESSURE {
+            masks.bits
+        } else {
+            masks.bits & VEC_MASK
+        };
+        if reads(access) {
+            effects.uses |= bits;
+        }
+        if VECTOR && writes(access) {
+            effects.vector_writes |= bits & VEC_MASK;
+        }
+        if PRESSURE && matches!(access, OpAccess::Write | OpAccess::ReadWrite) {
+            effects.defs |= masks.full_def;
+        }
+    }
+    effects
 }
 
 fn instruction_liveness(
     instr: &Instruction,
-    info: &InstructionInfo,
-    abi: CallAbi,
+    effects: &RegisterEffects,
+    flow: FlowControl,
+    clobbers: u64,
     excluded: u64,
+    vector_zero: bool,
 ) -> (u64, u64) {
     // At whole-register granularity VZEROUPPER leaves the low XMM value
     // untouched. Iced reports partial read/writes; treating those as sixteen
@@ -767,35 +978,15 @@ fn instruction_liveness(
     if instr.mnemonic() == Mnemonic::Vzeroupper {
         return (0, 0);
     }
-    let mut uses = 0;
-    let mut defs = 0;
-    for reg in info.used_registers() {
-        let bit = register_bit(reg.register());
-        let access = reg.access();
-        if reads(access) {
-            uses |= bit;
-        }
-        // Conditional writes preserve the incoming value on some paths.
-        if matches!(access, OpAccess::Write | OpAccess::ReadWrite)
-            && !reg.register().is_gpr8()
-            && !reg.register().is_gpr16()
-        {
-            defs |= bit;
-        }
-    }
-    if zero_def_only(instr) {
+    let mut uses = effects.uses;
+    let mut defs = effects.defs;
+    if (vector_zero && (!instr.has_op_mask() || instr.zeroing_masking())) || gpr_zero_idiom(instr) {
         // Explicit mask input remains live on EVEX zero-masked idioms.
         uses &= OPMASK_MASK;
-        let dest = instr.op0_register();
-        if !dest.is_gpr8() && !dest.is_gpr16() {
-            defs |= register_bit(dest);
-        }
+        defs |= REGISTER_MASKS[instr.op0_register() as usize].full_def;
     }
-    if matches!(
-        instr.flow_control(),
-        FlowControl::Call | FlowControl::IndirectCall
-    ) {
-        defs |= call_clobbers(abi);
+    if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
+        defs |= clobbers;
     }
     (uses & !excluded, defs & !excluded)
 }
@@ -1049,7 +1240,7 @@ impl StackState {
             return;
         }
         let delta = stack_adjust(instr);
-        let info = factory.info(instr);
+        let info = factory.info_options(instr, InstructionInfoOptions::NO_MEMORY_USAGE);
         for used in info.used_registers() {
             if !writes(used.access()) {
                 continue;
@@ -1356,7 +1547,12 @@ fn wide_avx(instr: &Instruction) -> bool {
 
 /// May-be-dirty state joins by OR at CFG edges. Count each site once after the
 /// fixed point, including disconnected code (static coverage).
-fn avx_hazards(instructions: &[Instruction], blocks: &[BasicBlock], image: &LoadedImage) -> u64 {
+fn avx_hazards(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    image: &LoadedImage,
+    metadata: &[InstructionMetadata],
+) -> u64 {
     let mut incoming = vec![false; blocks.len()];
     let mut work = Vec::new();
     let mut summaries = Vec::with_capacity(blocks.len());
@@ -1373,10 +1569,11 @@ fn avx_hazards(instructions: &[Instruction], blocks: &[BasicBlock], image: &Load
                 state = Some(false);
                 continue;
             }
+            let encoding = metadata[instr.code() as usize].encoding;
             if state != Some(false) {
                 let flow = instr.flow_control();
-                let legacy_sse = instr.encoding() == EncodingKind::Legacy
-                    && simd_width(instr).is_some_and(|width| width != SimdWidth::Mask);
+                let legacy_sse = encoding == Some(Encoding::Legacy)
+                    && operand_width(instr, false).is_some_and(|width| width != SimdWidth::Mask);
                 let external_call = match flow {
                     FlowControl::IndirectCall => true,
                     FlowControl::Call => {
@@ -1393,7 +1590,13 @@ fn avx_hazards(instructions: &[Instruction], blocks: &[BasicBlock], image: &Load
                     }
                 }
             }
-            if state != Some(true) && wide_avx(instr) {
+            if state != Some(true)
+                && matches!(encoding, Some(Encoding::Vex | Encoding::Evex))
+                && matches!(
+                    operand_width(instr, false),
+                    Some(SimdWidth::W256 | SimdWidth::W512)
+                )
+            {
                 state = Some(true);
             }
         }
@@ -1432,13 +1635,16 @@ fn is_padding(mn: Mnemonic) -> bool {
 }
 
 fn instruction_isa(instr: &Instruction) -> IsaGen {
+    INSTRUCTION_METADATA[instr.code() as usize].isa
+}
+
+fn classify_isa(code: Code) -> IsaGen {
     // iced-x86 reports the historical base feature for these instructions;
     // long-mode LAHF/SAHF availability is a distinct v2 requirement.
-    if matches!(instr.mnemonic(), Mnemonic::Lahf | Mnemonic::Sahf) {
+    if matches!(code.mnemonic(), Mnemonic::Lahf | Mnemonic::Sahf) {
         return IsaGen::V2;
     }
-    instr
-        .cpuid_features()
+    code.cpuid_features()
         .iter()
         .map(|feature| {
             use CpuidFeature::*;
@@ -1460,7 +1666,11 @@ fn instruction_isa(instr: &Instruction) -> IsaGen {
 /// The tensor has no XOP, MVEX, 3DNow!, MMX-only or AMX width/encoding
 /// cells. These instructions remain in the whole-binary ISA histogram.
 fn instruction_encoding(instr: &Instruction) -> Option<Encoding> {
-    match instr.encoding() {
+    INSTRUCTION_METADATA[instr.code() as usize].encoding
+}
+
+fn tensor_encoding(encoding: EncodingKind) -> Option<Encoding> {
+    match encoding {
         EncodingKind::VEX => Some(Encoding::Vex),
         EncodingKind::EVEX => Some(Encoding::Evex),
         EncodingKind::Legacy => Some(Encoding::Legacy),
@@ -1469,6 +1679,13 @@ fn instruction_encoding(instr: &Instruction) -> Option<Encoding> {
 }
 
 fn simd_width(instr: &Instruction) -> Option<SimdWidth> {
+    operand_width(
+        instr,
+        INSTRUCTION_METADATA[instr.code() as usize].simd.scalar,
+    )
+}
+
+fn operand_width(instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
     let mut width = None;
     for op in 0..instr.op_count() {
         if instr.op_kind(op) == OpKind::Register {
@@ -1485,16 +1702,16 @@ fn simd_width(instr: &Instruction) -> Option<SimdWidth> {
             }
         }
     }
-    if width == Some(SimdWidth::W128) && is_scalar(instr.mnemonic()) {
+    if width == Some(SimdWidth::W128) && scalar {
         Some(SimdWidth::Scalar)
     } else {
         width
     }
 }
 
-fn is_zero_idiom(instr: &Instruction) -> bool {
-    if !matches!(
-        instr.mnemonic(),
+fn is_vector_xor(mn: Mnemonic) -> bool {
+    matches!(
+        mn,
         Mnemonic::Xorps
             | Mnemonic::Xorpd
             | Mnemonic::Pxor
@@ -1503,9 +1720,10 @@ fn is_zero_idiom(instr: &Instruction) -> bool {
             | Mnemonic::Vpxor
             | Mnemonic::Vpxord
             | Mnemonic::Vpxorq
-    ) {
-        return false;
-    }
+    )
+}
+
+fn xor_sources_equal(instr: &Instruction) -> bool {
     let (a, b) = if instr.encoding() == EncodingKind::Legacy {
         (0, 1)
     } else {
@@ -1563,7 +1781,16 @@ fn record_fma(
     index: usize,
     window: usize,
 ) {
-    if !observe_fma(instr, info, stats, Some(defs), simd, index, window) {
+    let metadata = INSTRUCTION_METADATA[instr.code() as usize].simd;
+    if !observe_fma(
+        instr,
+        info,
+        stats,
+        defs,
+        (simd.width, metadata),
+        index,
+        window,
+    ) {
         return;
     }
     for used in info.used_registers() {
@@ -1572,7 +1799,7 @@ fn record_fma(
             defs[reg.number()] = None;
         }
     }
-    if let Some((number, def)) = mul_def(instr, simd, index) {
+    if let Some((number, def)) = mul_def(instr, simd.width, metadata, index) {
         defs[number] = Some(def);
     }
 }
@@ -1583,19 +1810,17 @@ fn observe_fma(
     instr: &Instruction,
     info: &InstructionInfo,
     stats: &mut AnalysisStats,
-    defs: Option<&mut impl MulDefSlots>,
-    simd: SimdInstruction,
+    defs: &mut impl MulDefSlots,
+    (width, metadata): (SimdWidth, SimdMetadata),
     index: usize,
     window: usize,
 ) -> bool {
     // All FMA and add/sub mnemonics have a known FP precision. Still let
     // the caller invalidate vector writes for other instructions.
-    let Some(precision) = simd.precision else {
+    let Some(precision) = metadata.precision else {
         return true;
     };
-    let mn = instr.mnemonic();
-    let width = simd.width;
-    if is_fma(mn) {
+    if metadata.fma == FmaKind::Fused {
         match width {
             SimdWidth::Scalar => stats.fma.scalar += 1,
             SimdWidth::W128 => stats.fma.w128 += 1,
@@ -1603,18 +1828,17 @@ fn observe_fma(
             SimdWidth::W512 => stats.fma.w512 += 1,
             SimdWidth::Mask => return false,
         }
-        if is_fma3(instr) {
+        if is_fma3_form(instr) {
             stats.fma.fma3_by_width[width as usize] += 1;
         }
+        let mn = instr.mnemonic();
         *stats
             .fma
             .by_mnemonic
             .entry(format!("{mn:?}").to_ascii_lowercase())
             .or_default() += 1;
     }
-    if let Some(defs) = defs
-        && is_add_sub(mn)
-    {
+    if metadata.fma == FmaKind::AddSub {
         let mut adjacent = false;
         let mut windowed = false;
         // The merge-masked VEX/EVEX destination is not an arithmetic input.
@@ -1650,9 +1874,14 @@ fn observe_fma(
     true
 }
 
-fn mul_def(instr: &Instruction, simd: SimdInstruction, index: usize) -> Option<(usize, MulDef)> {
-    if let Some(precision) = simd.precision
-        && is_mul(instr.mnemonic())
+fn mul_def(
+    instr: &Instruction,
+    width: SimdWidth,
+    metadata: SimdMetadata,
+    index: usize,
+) -> Option<(usize, MulDef)> {
+    if metadata.fma == FmaKind::Multiply
+        && let Some(precision) = metadata.precision
         && instr.op0_kind() == OpKind::Register
         && instr.op0_register().is_vector_register()
     {
@@ -1660,12 +1889,19 @@ fn mul_def(instr: &Instruction, simd: SimdInstruction, index: usize) -> Option<(
             instr.op0_register().number(),
             MulDef {
                 index,
-                width: simd.width,
+                width,
                 precision,
             },
         ));
     }
     None
+}
+
+struct SimdSite<'a> {
+    info: &'a InstructionInfo,
+    width: SimdWidth,
+    op: OpClass,
+    metadata: SimdMetadata,
 }
 
 impl VectorState {
@@ -1678,74 +1914,72 @@ impl VectorState {
     fn record(
         &mut self,
         instr: &Instruction,
-        info: &InstructionInfo,
+        site: SimdSite<'_>,
         stats: &mut AnalysisStats,
-        simd: SimdInstruction,
+        effects: &RegisterEffects,
         index: usize,
         window: usize,
     ) {
-        let defs = (self.mul_defs.valid != 0).then_some(&mut self.mul_defs);
-        observe_fma(instr, info, stats, defs, simd, index, window);
-
-        let mn = instr.mnemonic();
-        let known_domains = self.fp_domains | self.int_domains;
-        let copy = simd.op == OpClass::Move && known_domains != 0;
-        let (opposite, mut write_domain) = match simd.op {
-            OpClass::FpArith => (self.int_domains, Some(Domain::Fp)),
-            OpClass::IntArith => (self.fp_domains, Some(Domain::Int)),
-            OpClass::CmpCvt if is_fp_to_int(mn) => (self.int_domains, Some(Domain::Int)),
-            OpClass::CmpCvt if is_int_to_fp(mn) => (self.fp_domains, Some(Domain::Fp)),
-            OpClass::Logic => match logic_domain(mn) {
-                Some(Domain::Fp) => (self.int_domains, Some(Domain::Fp)),
-                Some(Domain::Int) => (self.fp_domains, Some(Domain::Int)),
-                None => (0, None),
-            },
-            _ => (0, None),
-        };
-        let zero = simd.op == OpClass::ZeroIdiom;
-        // XMM, YMM and ZMM aliases share one bit. Keep all copy sources,
-        // including unknown ones, so mixed lanes cannot acquire a domain.
-        let mut vector_reads = 0;
-        let mut vector_writes = 0;
-        if self.mul_defs.valid != 0 || (!zero && (known_domains != 0 || write_domain.is_some())) {
-            let track_reads = opposite != 0 || copy;
-            for used in info.used_registers() {
-                let reg = used.register();
-                if reg.is_vector_register() {
-                    let bit = 1 << reg.number();
-                    if track_reads && reads(used.access()) {
-                        vector_reads |= bit;
-                    }
-                    if writes(used.access()) {
-                        vector_writes |= bit;
-                    }
-                }
-            }
-            self.mul_defs.valid &= !vector_writes;
+        let SimdSite {
+            info,
+            width,
+            op,
+            metadata,
+        } = site;
+        if metadata.fma == FmaKind::Fused
+            || (metadata.fma == FmaKind::AddSub && self.mul_defs.valid != 0)
+        {
+            observe_fma(
+                instr,
+                info,
+                stats,
+                &mut self.mul_defs,
+                (width, metadata),
+                index,
+                window,
+            );
         }
-        if let Some((number, def)) = mul_def(instr, simd, index) {
+        let vector_reads = (effects.uses >> 16) as u32;
+        let mut vector_writes = (effects.vector_writes >> 16) as u32;
+        self.mul_defs.valid &= !vector_writes;
+        if let Some((number, def)) = mul_def(instr, width, metadata, index) {
             self.mul_defs.insert(number, def);
         }
 
-        if opposite != 0 {
-            stats.hazards.fp_int_cross += u64::from(vector_reads & opposite != 0);
-        }
-        if copy && vector_reads != 0 && vector_writes != 0 && is_domain_copy(instr, info) {
-            write_domain = if vector_reads & !self.fp_domains == 0 {
-                Some(Domain::Fp)
-            } else if vector_reads & !self.int_domains == 0 {
-                Some(Domain::Int)
-            } else {
-                None
-            };
-        }
-        if zero {
+        let mut write_domain = metadata.write_domain;
+        if op == OpClass::ZeroIdiom {
             // A merge-masked zero idiom retains incoming lanes. The XOR
             // sources are irrelevant in either masking mode.
-            if known_domains == 0 || (instr.has_op_mask() && !instr.zeroing_masking()) {
+            if instr.has_op_mask() && !instr.zeroing_masking() {
                 return;
             }
             vector_writes = 1 << instr.op0_register().number();
+            write_domain = None;
+        } else {
+            let opposite = match metadata.read_domain {
+                Some(Domain::Fp) => self.int_domains,
+                Some(Domain::Int) => self.fp_domains,
+                None => 0,
+            };
+            stats.hazards.fp_int_cross += u64::from(vector_reads & opposite != 0);
+            if op == OpClass::Move
+                && metadata.domain_copy
+                && vector_reads != 0
+                && vector_writes != 0
+                && instr.op0_kind() == OpKind::Register
+                && instr.op0_register().is_vector_register()
+                && info.used_memory().is_empty()
+            {
+                // All incoming lanes, including merge-masked lanes, have
+                // to share a known domain for the copy to preserve it.
+                write_domain = if vector_reads & !self.fp_domains == 0 {
+                    Some(Domain::Fp)
+                } else if vector_reads & !self.int_domains == 0 {
+                    Some(Domain::Int)
+                } else {
+                    None
+                };
+            }
         }
 
         // Resolve reads against the incoming domains before applying writes.
@@ -1766,12 +2000,11 @@ impl VectorState {
     }
 }
 
-fn record_expensive(instr: &Instruction, stats: &mut AnalysisStats) {
-    let mn = instr.mnemonic();
-    stats.hazards.div_sqrt += u64::from(is_div_sqrt(mn));
-    stats.hazards.gather_scatter += u64::from(is_gather_scatter(mn));
-    stats.hazards.horiz_ops += u64::from(is_horizontal(mn));
-    if is_gpr_vec_transfer(mn)
+fn record_expensive(instr: &Instruction, stats: &mut AnalysisStats, flags: u8) {
+    stats.hazards.div_sqrt += u64::from(flags & DIV_SQRT != 0);
+    stats.hazards.gather_scatter += u64::from(flags & GATHER_SCATTER != 0);
+    stats.hazards.horiz_ops += u64::from(flags & HORIZONTAL != 0);
+    if flags & GPR_VEC_TRANSFER != 0
         && (0..instr.op_count())
             .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_gpr())
     {
@@ -1792,39 +2025,36 @@ fn logic_domain(mn: Mnemonic) -> Option<Domain> {
     })
 }
 
-fn is_domain_copy(instr: &Instruction, info: &InstructionInfo) -> bool {
+fn domain_copy_mnemonic(mn: Mnemonic) -> bool {
     use Mnemonic::*;
-    instr.op0_kind() == OpKind::Register
-        && instr.op0_register().is_vector_register()
-        && info.used_memory().is_empty()
-        && matches!(
-            instr.mnemonic(),
-            Movapd
-                | Movaps
-                | Movdqa
-                | Movdqu
-                | Movq
-                | Movsd
-                | Movss
-                | Movupd
-                | Movups
-                | Vmovapd
-                | Vmovaps
-                | Vmovdqa
-                | Vmovdqa32
-                | Vmovdqa64
-                | Vmovdqu
-                | Vmovdqu16
-                | Vmovdqu32
-                | Vmovdqu64
-                | Vmovdqu8
-                | Vmovq
-                | Vmovsd
-                | Vmovsh
-                | Vmovss
-                | Vmovupd
-                | Vmovups
-        )
+    matches!(
+        mn,
+        Movapd
+            | Movaps
+            | Movdqa
+            | Movdqu
+            | Movq
+            | Movsd
+            | Movss
+            | Movupd
+            | Movups
+            | Vmovapd
+            | Vmovaps
+            | Vmovdqa
+            | Vmovdqa32
+            | Vmovdqa64
+            | Vmovdqu
+            | Vmovdqu16
+            | Vmovdqu32
+            | Vmovdqu64
+            | Vmovdqu8
+            | Vmovq
+            | Vmovsd
+            | Vmovsh
+            | Vmovss
+            | Vmovupd
+            | Vmovups
+    )
 }
 
 // Exact enum tables: no formatter or mnemonic-string interpretation in the hot path.
@@ -2313,8 +2543,11 @@ fn is_scalar(mn: Mnemonic) -> bool {
 
 /// Three-operand VEX and EVEX fused multiply-add forms.
 fn is_fma3(instr: &Instruction) -> bool {
-    is_fma(instr.mnemonic())
-        && instr.op_count() == 3
+    INSTRUCTION_METADATA[instr.code() as usize].simd.fma == FmaKind::Fused && is_fma3_form(instr)
+}
+
+fn is_fma3_form(instr: &Instruction) -> bool {
+    instr.op_count() == 3
         && matches!(instr.encoding(), EncodingKind::VEX | EncodingKind::EVEX)
         && !matches!(
             instr.mnemonic(),
@@ -2750,10 +2983,12 @@ fn is_int_to_fp(mn: Mnemonic) -> bool {
 }
 
 fn classify_op(instr: &Instruction, precision: Option<FpPrecision>) -> OpClass {
-    let mn = instr.mnemonic();
-    if is_zero_idiom(instr) {
-        return OpClass::ZeroIdiom;
-    }
+    let metadata = INSTRUCTION_METADATA[instr.code() as usize].simd;
+    debug_assert_eq!(metadata.precision, precision);
+    metadata.classify(instr)
+}
+
+fn classify_mnemonic(mn: Mnemonic, precision: Option<FpPrecision>) -> OpClass {
     if precision.is_some() {
         return OpClass::FpArith;
     }
@@ -3415,6 +3650,148 @@ mod tests {
         instruction
     }
 
+    fn liveness(
+        instr: &Instruction,
+        info: &InstructionInfo,
+        abi: CallAbi,
+        excluded: u64,
+    ) -> (u64, u64) {
+        let metadata = INSTRUCTION_METADATA[instr.code() as usize];
+        instruction_liveness(
+            instr,
+            &register_effects::<true, false>(info, &REGISTER_MASKS),
+            instr.flow_control(),
+            call_clobbers(abi),
+            excluded,
+            metadata.simd.zero_idiom(instr),
+        )
+    }
+
+    #[test]
+    fn opcode_metadata_matches_classifiers_for_every_iced_code() {
+        assert_eq!(INSTRUCTION_METADATA.len(), Code::values().len());
+        for code in Code::values() {
+            let entry = INSTRUCTION_METADATA[code as usize];
+            let mn = code.mnemonic();
+            let simd = entry.simd;
+            let precision = fp_precision(mn);
+            assert_eq!(entry.isa, classify_isa(code), "{code:?}");
+            assert_eq!(entry.encoding, tensor_encoding(code.encoding()), "{code:?}");
+            assert_eq!(simd.precision, precision, "{code:?}");
+            assert_eq!(simd.op, classify_mnemonic(mn, precision), "{code:?}");
+            assert_eq!(simd.scalar, is_scalar(mn), "{code:?}");
+            assert_eq!(simd.vector_xor, is_vector_xor(mn), "{code:?}");
+            assert_eq!(simd.fma == FmaKind::Fused, is_fma(mn), "{code:?}");
+            assert_eq!(simd.fma == FmaKind::Multiply, is_mul(mn), "{code:?}");
+            assert_eq!(simd.fma == FmaKind::AddSub, is_add_sub(mn), "{code:?}");
+            assert_eq!(simd.domain_copy, domain_copy_mnemonic(mn), "{code:?}");
+            let domains = match simd.op {
+                OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
+                OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
+                OpClass::CmpCvt if is_fp_to_int(mn) => (Some(Domain::Fp), Some(Domain::Int)),
+                OpClass::CmpCvt if is_int_to_fp(mn) => (Some(Domain::Int), Some(Domain::Fp)),
+                OpClass::Logic => (logic_domain(mn), logic_domain(mn)),
+                _ => (None, None),
+            };
+            assert_eq!((simd.read_domain, simd.write_domain), domains, "{code:?}");
+            assert_eq!(simd.expensive & DIV_SQRT != 0, is_div_sqrt(mn), "{code:?}");
+            assert_eq!(
+                simd.expensive & GATHER_SCATTER != 0,
+                is_gather_scatter(mn),
+                "{code:?}"
+            );
+            assert_eq!(
+                simd.expensive & HORIZONTAL != 0,
+                is_horizontal(mn),
+                "{code:?}"
+            );
+            assert_eq!(
+                simd.expensive & GPR_VEC_TRANSFER != 0,
+                is_gpr_vec_transfer(mn),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn register_masks_match_whole_register_and_partial_write_classifiers() {
+        assert_eq!(REGISTER_MASKS.len(), Register::values().len());
+        for reg in Register::values() {
+            let bit = classify_register(reg);
+            let masks = REGISTER_MASKS[reg as usize];
+            assert_eq!(masks.bits, bit, "{reg:?}");
+            let full_def = if reg.is_gpr8() || reg.is_gpr16() {
+                0
+            } else {
+                bit
+            };
+            assert_eq!(masks.full_def, full_def, "{reg:?}");
+        }
+    }
+
+    #[test]
+    fn combined_accesses_match_separate_walks_for_real_aliases_and_masks() {
+        let mut factory = InstructionInfoFactory::new();
+        for bytes in [
+            &[0x88, 0xc4][..],                     // mov ah,al
+            &[0x44, 0x8b, 0x6c, 0x24, 0x10],       // mov r13d,[rsp+0x10]
+            &[0xc5, 0xfc, 0x59, 0xc1],             // vmulps ymm0,ymm0,ymm1
+            &[0x62, 0x01, 0x04, 0x40, 0x59, 0xff], // vmulps zmm31,zmm31,zmm31
+            &[0x62, 0xf1, 0x7d, 0x09, 0xef, 0xc0], // vpxord xmm0{k1},xmm0,xmm0
+            &[0x62, 0xf1, 0x7d, 0x89, 0xef, 0xc0], // vpxord xmm0{k1}{z},xmm0,xmm0
+            &[0xc4, 0xe2, 0x6d, 0x92, 0x04, 0x88], // vgatherdps
+            &[0xc5, 0xf8, 0x77],                   // vzeroupper
+        ] {
+            let instr = decode(bytes);
+            let info = factory.info(&instr);
+            let mut uses = 0;
+            let mut defs = 0;
+            let mut vector_writes = 0;
+            for used in info.used_registers() {
+                let reg = used.register();
+                let bit = classify_register(reg);
+                if reads(used.access()) {
+                    uses |= bit;
+                }
+                if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite)
+                    && !reg.is_gpr8()
+                    && !reg.is_gpr16()
+                {
+                    defs |= bit;
+                }
+                if reg.is_vector_register() && writes(used.access()) {
+                    vector_writes |= 1 << (16 + reg.number());
+                }
+            }
+            let detailed = register_effects::<true, true>(info, &REGISTER_MASKS);
+            let ordinary = register_effects::<false, true>(info, &REGISTER_MASKS);
+            let scalar = register_effects::<true, false>(info, &REGISTER_MASKS);
+            assert_eq!(
+                (detailed.uses, detailed.defs, detailed.vector_writes),
+                (uses, defs, vector_writes),
+                "{bytes:02x?}"
+            );
+            assert_eq!(
+                (ordinary.uses, ordinary.vector_writes),
+                (uses & VEC_MASK, vector_writes),
+                "{bytes:02x?}"
+            );
+            assert_eq!((scalar.uses, scalar.defs), (uses, defs), "{bytes:02x?}");
+            let without_memory =
+                factory.info_options(&instr, InstructionInfoOptions::NO_MEMORY_USAGE);
+            let without_memory = register_effects::<true, true>(without_memory, &REGISTER_MASKS);
+            assert_eq!(
+                (
+                    without_memory.uses,
+                    without_memory.defs,
+                    without_memory.vector_writes
+                ),
+                (uses, defs, vector_writes),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
     fn image(functions: &[&[u8]]) -> LoadedImage {
         LoadedImage {
             format: BinaryFormat::RyuJit,
@@ -3515,13 +3892,13 @@ mod tests {
         ] {
             let instr = decode(code);
             assert_eq!(
-                instruction_liveness(&instr, factory.info(&instr), CallAbi::SysV, 0),
+                liveness(&instr, factory.info(&instr), CallAbi::SysV, 0),
                 (0, register_bit(dest))
             );
         }
         let partial = decode(&[0xb0, 0x01]); // mov al,1 cannot kill the full RAX
         assert_eq!(
-            instruction_liveness(&partial, factory.info(&partial), CallAbi::SysV, 0).1,
+            liveness(&partial, factory.info(&partial), CallAbi::SysV, 0).1,
             0
         );
         // A dead zeroing instruction does not create live vector pressure.
@@ -3932,8 +4309,8 @@ mod tests {
         let call = decode(&[0xe8, 0, 0, 0, 0]);
         let mut factory = InstructionInfoFactory::new();
         let info = factory.info(&call);
-        let (_, win) = instruction_liveness(&call, info, CallAbi::Win64, 0);
-        let (_, sysv) = instruction_liveness(&call, info, CallAbi::SysV, 0);
+        let (_, win) = liveness(&call, info, CallAbi::Win64, 0);
+        let (_, sysv) = liveness(&call, info, CallAbi::SysV, 0);
         assert_eq!(win & register_bit(Register::XMM6), 0);
         assert_ne!(sysv & register_bit(Register::XMM6), 0);
         assert_eq!(win & register_bit(Register::RSI), 0);
