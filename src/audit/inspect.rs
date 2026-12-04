@@ -10,7 +10,7 @@ use std::process::Command;
 
 use iced_x86::{
     Decoder, DecoderOptions, EncodingKind, Formatter, Instruction, IntelFormatter, MemorySize,
-    OpKind,
+    Mnemonic, OpKind,
 };
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 use regex::Regex;
@@ -445,6 +445,9 @@ fn bridge_args(
             format!("-M=-mcpu={}", opts.mcpu).into(),
             "-M=-bottleneck-analysis".into(),
         ]);
+        if let Some(width) = opts.audit.mca_dispatch_width {
+            args.push(format!("-M=-dispatch={width}").into());
+        }
     }
     args.extend(["--".into(), function.short_name.clone().into()]);
     args
@@ -523,10 +526,38 @@ fn audit_command(
     {
         args.extend(["--fma-obj".into(), path_arg(path)]);
     }
-    if action == "--mca-detail"
-        && let Some(tool) = &opts.audit.llvm_mca
-    {
-        args.extend(["--llvm-mca".into(), path_arg(tool)]);
+    if action == "--mca-detail" {
+        if let Some(tool) = &opts.audit.llvm_mca {
+            args.extend(["--llvm-mca".into(), path_arg(tool)]);
+        }
+        if let Some(width) = opts.audit.mca_dispatch_width {
+            args.extend(["--mca-dispatch-width".into(), width.to_string().into()]);
+        }
+        if opts.audit.mca_all_loops {
+            args.push("--mca-all-loops".into());
+        } else {
+            // A loop selector is specific to one function. For an automatic
+            // summary selection, retain the actual modeled loop when known.
+            let loop_rva = opts.audit.mca_loop.or_else(|| {
+                function.mca.as_ref().and_then(|metrics| {
+                    (metrics.region_is_loop == Some(true)
+                        && metrics.mcpu == opts.mcpu
+                        && opts
+                            .audit
+                            .mca_dispatch_width
+                            .is_none_or(|width| metrics.dispatch_width == Some(width)))
+                    .then_some(metrics.region_rva)
+                    .flatten()
+                })
+            });
+            if let Some(rva) = loop_rva.filter(|&rva| {
+                image_base
+                    .checked_add(rva)
+                    .is_some_and(|va| (function.start_va..function.end_va).contains(&va))
+            }) {
+                args.extend(["--mca-loop".into(), format!("0x{rva:x}").into()]);
+            }
+        }
     }
     args.extend([action.into(), format!("0x{rva:x}").into()]);
     Ok(command_line(&args))
@@ -748,7 +779,7 @@ fn inspect_with_bridge(
                             out.write_span(
                                 InspectRole::Text,
                                 format_args!(
-                                    "  MCA flags forwarded. For built-in MCA results:\n    $ "
+                                    "  MCA flags forwarded to cargo asm (whole function; loop selection is not forwarded). For built-in MCA results:\n    $ "
                                 ),
                             );
                             out.write_line(InspectRole::Command, format_args!("{command}"));
@@ -850,16 +881,20 @@ fn data_comment(image: &LoadedImage, instr: &Instruction) -> Option<String> {
     let (&base, section) = image.rdata_bytes.range(..=va).next_back()?;
     let offset = usize::try_from(va.checked_sub(base)?).ok()?;
     let bytes = section.get(offset..)?;
+    // The string index is heuristic: integer constants and vector masks can
+    // also decode as printable UTF-16. Only annotate a string when the
+    // instruction takes its address, rather than loading or storing data.
+    if instr.mnemonic() == Mnemonic::Lea {
+        return image
+            .rdata_strings
+            .get(&va)
+            .and_then(|&hash| indexed_string(bytes, hash));
+    }
     let size = instr.memory_size();
     let width = match size.element_type() {
         MemorySize::Float32 => 4,
         MemorySize::Float64 => 8,
-        _ => {
-            return image
-                .rdata_strings
-                .get(&va)
-                .and_then(|&hash| indexed_string(bytes, hash));
-        }
+        _ => return None,
     };
     let values = bytes.get(..size.size())?;
     let count = values.len() / width;
@@ -1379,6 +1414,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mca_replay_preserves_dispatch_and_loop_selection() {
+        let binary = Path::new("example.exe");
+        let base = 0x140000000;
+        let mut f = function(base + 0x100, "same", SymbolOrigin::Native);
+        f.end_va = base + 0x140;
+        for (mca_loop, mca_all_loops, expected) in [
+            (Some(0x120), false, "--mca-loop 0x120"),
+            (None, true, "--mca-all-loops"),
+        ] {
+            let audit = AuditConfig {
+                mca_dispatch_width: Some(4),
+                mca_loop,
+                mca_all_loops,
+                ..Default::default()
+            };
+            let opts = InspectOptions {
+                fma_obj: None,
+                mca: true,
+                mcpu: "znver2",
+                fast_mode_hint: false,
+                audit: &audit,
+            };
+            assert!(
+                mca_replay_command(binary, &f, base, &opts)
+                    .unwrap()
+                    .ends_with(&format!(
+                        "--mca-dispatch-width 4 {expected} --mca-detail 0x100"
+                    ))
+            );
+            let inspect = inspect_replay_command(binary, &f, base, &opts).unwrap();
+            assert!(!inspect.contains("--mca-"), "{inspect}");
+            assert!(inspect.ends_with("--inspect 0x100"));
+            assert_eq!(
+                command_line(&bridge_args(binary, &f, &opts)),
+                "cargo asm --file example.exe --intel --no-color --mca -M=-mcpu=znver2 -M=-bottleneck-analysis -M=-dispatch=4 -- same"
+            );
+            let opts = InspectOptions { mca: false, ..opts };
+            assert_eq!(
+                command_line(&bridge_args(binary, &f, &opts)),
+                "cargo asm --file example.exe --intel --no-color -- same"
+            );
+        }
+    }
+
+    #[test]
+    fn mca_replay_scopes_loop_selector_to_function_and_preserves_modeled_loop() {
+        let binary = Path::new("example.exe");
+        let base = 0x140000000;
+        let mut a = function(base + 0x100, "a", SymbolOrigin::Native);
+        a.end_va = base + 0x140;
+        let b = function(base + 0x140, "b", SymbolOrigin::Native);
+        a.mca = Some(crate::audit::model::McaMetrics {
+            mcpu: "znver2".into(),
+            dispatch_width: Some(4),
+            region_rva: Some(0x110),
+            region_is_loop: Some(true),
+            ipc: 2.0,
+            block_rthroughput: 1.0,
+            total_uops: 100,
+            bottleneck: None,
+        });
+        for (mca_loop, mca_all_loops, expected) in [
+            (None, false, "--mca-loop 0x110 --mca-detail 0x100"),
+            (Some(0x100), false, "--mca-loop 0x100 --mca-detail 0x100"),
+            (Some(0x120), false, "--mca-loop 0x120 --mca-detail 0x100"),
+            (Some(0x140), false, "--mca-detail 0x100"),
+            (Some(u64::MAX), false, "--mca-detail 0x100"),
+            (None, true, "--mca-all-loops --mca-detail 0x100"),
+        ] {
+            let audit = AuditConfig {
+                mca_loop,
+                mca_all_loops,
+                ..Default::default()
+            };
+            let opts = InspectOptions {
+                fma_obj: None,
+                mca: true,
+                mcpu: "znver2",
+                fast_mode_hint: false,
+                audit: &audit,
+            };
+            let command = mca_replay_command(binary, &a, base, &opts).unwrap();
+            assert!(command.ends_with(expected), "{command}");
+            assert_eq!(
+                command.contains("--mca-loop"),
+                expected.contains("--mca-loop")
+            );
+            if mca_loop != Some(0x140) {
+                let command = mca_replay_command(binary, &b, base, &opts).unwrap();
+                assert!(!command.contains("--mca-loop"), "{command}");
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn powershell_replays_smart_quotes_and_option_like_paths() {
@@ -1718,6 +1848,40 @@ mod tests {
     }
 
     #[test]
+    fn numeric_memory_operands_do_not_inherit_heuristic_string_comments() {
+        let mut image = LoadedImage::default();
+        // A scalar integer mask may be indexed as a one-character wide
+        // string, and a vector mask can contain an entire printable run.
+        for (constant, indexed) in [
+            (0xffu32.to_le_bytes().to_vec(), "ÿ"),
+            (b"ABCD\0".to_vec(), "ABCD"),
+            (
+                [0x65e5u16, 0x672c, 0x8a9e, 0]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                "日本語",
+            ),
+        ] {
+            let mut constant = constant;
+            constant.resize(32, 0);
+            image.rdata_strings.insert(0x1020, string_hash(indexed));
+            image.rdata_bytes.insert(0x1020, constant);
+            for bytes in [
+                &[0x8b, 0x05, 0x1a, 0, 0, 0][..],             // mov eax,[rip+0x1a]
+                &[0x89, 0x05, 0x1a, 0, 0, 0][..],             // mov [rip+0x1a],eax
+                &[0xc5, 0xfd, 0x6f, 0x05, 0x18, 0, 0, 0][..], // vmovdqa ymm0,[rip+0x18]
+                &[0xc4, 0xe2, 0x7d, 0x00, 0x05, 0x17, 0, 0, 0][..], // vpshufb ymm0,ymm0,[rip+0x17]
+            ] {
+                let instr = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
+                assert!(!instr.is_invalid());
+                assert_eq!(instr.ip_rel_memory_address(), 0x1020);
+                assert_eq!(data_comment(&image, &instr), None, "{instr:?}");
+            }
+        }
+    }
+
+    #[test]
     fn bridge_success_and_failure_preserve_origin_and_fallback() {
         let audit = AuditConfig::default();
         let opts = InspectOptions {
@@ -1745,6 +1909,7 @@ mod tests {
         .plain_text();
         assert!(output.contains("origin=Pdb") && output.contains(assembly));
         assert!(output.contains("MCA flags forwarded") && !output.contains("Option A Fallback"));
+        assert!(output.contains("whole function; loop selection is not forwarded"));
         let error = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
             Err("cargo asm requires disasm feature".into())
         })

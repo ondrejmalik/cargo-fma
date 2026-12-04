@@ -18,8 +18,9 @@ use crate::audit::{
 const MAX_REGION_INSTRUCTIONS: usize = 256;
 
 /// The original address and sanitized instruction sequence of a modeled region.
-/// A natural loop with several blocks is emitted in address order; MCA models
-/// the resulting linear instruction stream, not dynamic branch probabilities.
+/// A natural loop with several blocks is emitted in cyclic address order
+/// starting at its header; MCA models the resulting linear instruction stream,
+/// not dynamic branch probabilities.
 #[derive(Debug)]
 pub(crate) struct McaRegion {
     pub start_va: u64,
@@ -31,6 +32,23 @@ impl McaRegion {
     pub fn instruction_count(&self) -> usize {
         self.instructions.len()
     }
+}
+
+/// A detected natural loop, including loops outside the MCA modeling limits.
+#[derive(Debug)]
+pub(crate) struct LoopInfo {
+    pub start_va: u64,
+    /// Decoded instruction count, before the MCA sanitizer removes branches.
+    pub instruction_count: usize,
+    /// Meets the static region size and instruction requirements; actual
+    /// LLVM scheduling support remains a separate runtime check.
+    pub modelable: bool,
+}
+
+struct NaturalLoop {
+    head: usize,
+    info: LoopInfo,
+    region: Option<McaRegion>,
 }
 
 #[derive(Default)]
@@ -222,7 +240,11 @@ fn keep(instr: &Instruction) -> bool {
         )
 }
 
-fn natural_loops(instructions: &[Instruction], blocks: &[Block]) -> Vec<(McaRegion, usize)> {
+fn natural_loops(
+    instructions: &[Instruction],
+    blocks: &[Block],
+    innermost_only: bool,
+) -> Vec<NaturalLoop> {
     if !blocks
         .iter()
         .enumerate()
@@ -268,35 +290,46 @@ fn natural_loops(instructions: &[Instruction], blocks: &[Block]) -> Vec<(McaRegi
         }
         // The size limit applies to the decoded loop before stripping its
         // branch terminators and padding from the assembly sent to MCA.
-        if !(3..=MAX_REGION_INSTRUCTIONS).contains(&count) {
-            continue;
-        }
-        members.sort_unstable();
-        let body: Vec<_> = members
-            .iter()
-            .flat_map(|&i| instructions[blocks[i].start..blocks[i].end].iter().copied())
-            .filter(keep)
-            .collect();
-        if !body.is_empty() {
-            candidates.push((head, body, count));
-        }
+        let start_va = instructions[blocks[head].start].ip();
+        let region = if (3..=MAX_REGION_INSTRUCTIONS).contains(&count) {
+            members.sort_unstable();
+            // A compiler can place a dominated latch before its header in the
+            // function's address layout. Begin the linearized iteration at the
+            // actual header even in that case.
+            let header_index = members
+                .binary_search(&head)
+                .expect("loop contains its header");
+            members.rotate_left(header_index);
+            let body: Vec<_> = members
+                .iter()
+                .flat_map(|&i| instructions[blocks[i].start..blocks[i].end].iter().copied())
+                .filter(keep)
+                .collect();
+            (!body.is_empty()).then_some(McaRegion {
+                start_va,
+                is_loop: true,
+                instructions: body,
+            })
+        } else {
+            None
+        };
+        candidates.push(NaturalLoop {
+            head,
+            info: LoopInfo {
+                start_va,
+                instruction_count: count,
+                modelable: region.is_some(),
+            },
+            region,
+        });
     }
     let max_depth = depth.iter().copied().max().unwrap_or(0);
-    // Only the deepest loop headers qualify; an oversized inner loop must
-    // not silently turn its containing outer loop into the modeled region.
+    // For default selection only the deepest loop headers qualify; an
+    // oversized inner loop must not silently turn its containing outer loop
+    // into the modeled region.
     candidates
         .into_iter()
-        .filter(|(head, _, _)| depth[*head] == max_depth)
-        .map(|(head, body, count)| {
-            (
-                McaRegion {
-                    start_va: instructions[blocks[head].start].ip(),
-                    is_loop: true,
-                    instructions: body,
-                },
-                count,
-            )
-        })
+        .filter(|candidate| !innermost_only || depth[candidate.head] == max_depth)
         .collect()
 }
 
@@ -651,8 +684,7 @@ fn straight_line(instructions: &[Instruction], blocks: &[Block]) -> Option<McaRe
         .map(|(_, region)| region)
 }
 
-/// Decode from the loaded bytes, without requiring source or symbols.
-pub(crate) fn select_region(span: &FunctionSpan) -> Result<McaRegion, String> {
+fn decode_region_blocks(span: &FunctionSpan) -> Result<(Vec<Instruction>, Vec<Block>), String> {
     let instructions: Vec<_> =
         Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE)
             .into_iter()
@@ -664,7 +696,21 @@ pub(crate) fn select_region(span: &FunctionSpan) -> Result<McaRegion, String> {
         ));
     }
     let blocks = blocks(&instructions);
-    best_loop(span, natural_loops(&instructions, &blocks))?
+    Ok((instructions, blocks))
+}
+
+/// Decode from the loaded bytes, without requiring source or symbols.
+pub(crate) fn select_region(span: &FunctionSpan) -> Result<McaRegion, String> {
+    let (instructions, blocks) = decode_region_blocks(span)?;
+    let candidates = natural_loops(&instructions, &blocks, true)
+        .into_iter()
+        .filter_map(|candidate| {
+            candidate
+                .region
+                .map(|region| (region, candidate.info.instruction_count))
+        })
+        .collect();
+    best_loop(span, candidates)?
         .or_else(|| straight_line(&instructions, &blocks))
         .ok_or_else(|| {
             format!(
@@ -672,6 +718,37 @@ pub(crate) fn select_region(span: &FunctionSpan) -> Result<McaRegion, String> {
                 span.start_va
             )
         })
+}
+
+/// Enumerate every modelable natural loop, including enclosing and disjoint
+/// loops, in increasing header address order. If no loop can be modeled, use
+/// the same bounded straight-line fallback as the default selection.
+pub(crate) fn select_regions(span: &FunctionSpan) -> Result<Vec<McaRegion>, String> {
+    let (instructions, blocks) = decode_region_blocks(span)?;
+    let regions: Vec<_> = natural_loops(&instructions, &blocks, false)
+        .into_iter()
+        .filter_map(|candidate| candidate.region)
+        .collect();
+    if !regions.is_empty() {
+        return Ok(regions);
+    }
+    straight_line(&instructions, &blocks)
+        .map(|region| vec![region])
+        .ok_or_else(|| {
+            format!(
+                "no modelable instructions in function at {:#x}",
+                span.start_va
+            )
+        })
+}
+
+/// Enumerate detected loop headers even when their bodies cannot be modeled.
+pub(crate) fn loop_inventory(span: &FunctionSpan) -> Result<Vec<LoopInfo>, String> {
+    let (instructions, blocks) = decode_region_blocks(span)?;
+    Ok(natural_loops(&instructions, &blocks, false)
+        .into_iter()
+        .map(|candidate| candidate.info)
+        .collect())
 }
 
 fn render_regions(regions: &[McaRegion]) -> String {
@@ -828,11 +905,27 @@ fn diagnostic_error(diagnostics: &str, message: String) -> RunError {
     }
 }
 
-fn run(tool: &Path, mcpu: &str, regions: &[McaRegion], mode: &[&str]) -> Result<String, RunError> {
+fn run(
+    tool: &Path,
+    mcpu: &str,
+    dispatch_width: Option<u32>,
+    regions: &[McaRegion],
+    mode: &[&str],
+) -> Result<String, RunError> {
+    if dispatch_width == Some(0) {
+        return Err(RunError::Global(
+            "llvm-mca dispatch width must be positive".into(),
+        ));
+    }
     let assembly = render_regions(regions);
-    let mut child = Command::new(tool)
+    let mut command = Command::new(tool);
+    command
         .arg("-mtriple=x86_64-unknown-linux-gnu")
-        .arg(format!("-mcpu={mcpu}"))
+        .arg(format!("-mcpu={mcpu}"));
+    if let Some(width) = dispatch_width {
+        command.arg(format!("-dispatch={width}"));
+    }
+    let mut child = command
         .arg("-skip-unsupported-instructions=any")
         .args(mode)
         .stdin(Stdio::piped())
@@ -916,6 +1009,8 @@ struct JsonRegion {
 
 #[derive(Deserialize)]
 struct JsonSummary {
+    #[serde(rename = "DispatchWidth", default)]
+    dispatch_width: Option<u32>,
     #[serde(rename = "IPC")]
     ipc: f64,
     #[serde(rename = "BlockRThroughput")]
@@ -958,6 +1053,9 @@ fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetr
             return Err(RunError::Region(format!("llvm-mca returned an invalid instruction count for {expected}: {n} (emitted {count})")));
         }
         let summary = region.summary_view;
+        if summary.dispatch_width == Some(0) {
+            return Err(RunError::Global("llvm-mca reported a zero dispatch width".into()));
+        }
         if !summary.ipc.is_finite() || summary.ipc < 0.0 || !summary.block_rthroughput.is_finite() || summary.block_rthroughput < 0.0 {
             return Err(RunError::Region(format!("invalid llvm-mca summary metrics for {expected}")));
         }
@@ -984,6 +1082,9 @@ fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetr
         }
         Ok(McaMetrics {
             mcpu: mcpu.to_owned(),
+            dispatch_width: summary.dispatch_width,
+            region_rva: None,
+            region_is_loop: None,
             ipc: summary.ipc,
             block_rthroughput: summary.block_rthroughput,
             total_uops: summary.total_uops,
@@ -1034,6 +1135,7 @@ fn isolate_summary(
 pub(crate) fn run_summary(
     tool: &Path,
     mcpu: &str,
+    dispatch_width: Option<u32>,
     regions: &[McaRegion],
 ) -> Result<Vec<Result<McaMetrics, String>>, String> {
     let mut results = Vec::with_capacity(regions.len());
@@ -1041,18 +1143,34 @@ pub(crate) fn run_summary(
         regions,
         &mut |slice| {
             let counts: Vec<_> = slice.iter().map(McaRegion::instruction_count).collect();
-            let output = run(tool, mcpu, slice, &["-json"])?;
-            parse_summary(&output, mcpu, &counts)
+            let output = run(tool, mcpu, dispatch_width, slice, &["-json"])?;
+            let metrics = parse_summary(&output, mcpu, &counts)?;
+            if let Some(width) = dispatch_width
+                && metrics
+                    .iter()
+                    .any(|metric| metric.dispatch_width != Some(width))
+            {
+                return Err(RunError::Global(format!(
+                    "llvm-mca did not report the requested dispatch width {width}"
+                )));
+            }
+            Ok(metrics)
         },
         &mut results,
     )?;
     Ok(results)
 }
 
-pub(crate) fn run_detail(tool: &Path, mcpu: &str, region: &McaRegion) -> Result<String, String> {
+pub(crate) fn run_detail(
+    tool: &Path,
+    mcpu: &str,
+    dispatch_width: Option<u32>,
+    region: &McaRegion,
+) -> Result<String, String> {
     let output = run(
         tool,
         mcpu,
+        dispatch_width,
         std::slice::from_ref(region),
         &["-bottleneck-analysis", "-timeline"],
     )
@@ -1107,6 +1225,144 @@ mod tests {
             mnemonics(&region),
             [Mnemonic::Addps, Mnemonic::Mulps, Mnemonic::Dec]
         );
+        let regions = select_regions(&function).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].start_va, BASE + 5);
+        assert_eq!(regions[1].start_va, BASE + 10);
+        assert_eq!(
+            mnemonics(&regions[0]),
+            [
+                Mnemonic::Mov,
+                Mnemonic::Addps,
+                Mnemonic::Mulps,
+                Mnemonic::Dec,
+                Mnemonic::Dec
+            ]
+        );
+        assert_eq!(mnemonics(&regions[1]), mnemonics(&region));
+    }
+
+    #[test]
+    fn enumerates_disjoint_loops_even_at_different_depths() {
+        let function = span(&[
+            0xb9, 3, 0, 0, 0, // outer: mov ecx,3
+            0x0f, 0x58, 0xc1, // inner: addps xmm0,xmm1
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf9, // jne inner
+            0xff, 0xc8, // dec eax
+            0x75, 0xf0, // jne outer
+            0x0f, 0x59, 0xc2, // disjoint: mulps xmm0,xmm2
+            0xff, 0xca, // dec edx
+            0x75, 0xf9, // jne disjoint
+            0xc3,
+        ]);
+        let regions = select_regions(&function).unwrap();
+        assert!(regions.iter().all(|region| region.is_loop));
+        assert_eq!(
+            regions
+                .iter()
+                .map(|region| region.start_va)
+                .collect::<Vec<_>>(),
+            [BASE, BASE + 5, BASE + 16]
+        );
+        assert_eq!(mnemonics(&regions[2]), [Mnemonic::Mulps, Mnemonic::Dec]);
+        assert_eq!(select_region(&function).unwrap().start_va, BASE + 5);
+    }
+
+    #[test]
+    fn linearizes_from_actual_header_excluding_nonmembers() {
+        let function = span(&[
+            0xeb, 0x0a, // entry: jmp header
+            0x0f, 0x58, 0xc1, // body: addps xmm0,xmm1
+            0xff, 0xc9, // dec ecx
+            0xeb, 0x03, // jmp header (forward latch)
+            0x0f, 0x57, 0xc0, // unreachable gap: xorps xmm0,xmm0
+            0x85, 0xc9, // header: test ecx,ecx
+            0x75, 0xf2, // jne body
+            0xc3,
+        ]);
+        let regions = select_regions(&function).unwrap();
+        assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        assert!(region.is_loop);
+        assert_eq!(region.start_va, BASE + 12);
+        assert_eq!(
+            mnemonics(region),
+            [Mnemonic::Test, Mnemonic::Addps, Mnemonic::Dec]
+        );
+        assert_eq!(
+            mnemonics(&select_region(&function).unwrap()),
+            mnemonics(region)
+        );
+    }
+
+    #[test]
+    fn unions_multiple_latches_into_one_header_region() {
+        let function = span(&[
+            0x85, 0xc0, // header: test eax,eax
+            0x74, 0x05, // je second latch
+            0x0f, 0x58, 0xc1, // first: addps xmm0,xmm1
+            0xeb, 0xf7, // jmp header
+            0x0f, 0x59, 0xc2, // second: mulps xmm0,xmm2
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf0, // jne header
+            0xc3,
+        ]);
+        let regions = select_regions(&function).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_va, BASE);
+        assert_eq!(
+            mnemonics(&regions[0]),
+            [
+                Mnemonic::Test,
+                Mnemonic::Addps,
+                Mnemonic::Mulps,
+                Mnemonic::Dec
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_only_header_keeps_exact_address() {
+        let function = span(&[
+            0xeb, 0x05, // entry: jmp header
+            0x0f, 0x58, 0xc1, // body: addps xmm0,xmm1
+            0xeb, 0x00, // jmp header
+            0x75, 0xf9, // header: jne body
+            0xc3,
+        ]);
+        let regions = select_regions(&function).unwrap();
+        let inventory = loop_inventory(&function).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(regions[0].start_va, BASE + 7);
+        assert_eq!(inventory[0].start_va, BASE + 7);
+        assert_eq!(inventory[0].instruction_count, 3);
+        assert!(inventory[0].modelable);
+        assert_eq!(mnemonics(&regions[0]), [Mnemonic::Addps]);
+    }
+
+    #[test]
+    fn inventory_reports_unmodelable_headers_and_keeps_modelable_siblings() {
+        let function = span(&[
+            0xff, 0xc8, // short loop: dec eax
+            0x75, 0xfc, // jne short loop
+            0x0f, 0x58, 0xc1, // modelable loop: addps xmm0,xmm1
+            0xff, 0xc9, // dec ecx
+            0x75, 0xf9, // jne modelable loop
+            0xc3,
+        ]);
+        let inventory = loop_inventory(&function).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].start_va, BASE);
+        assert_eq!(inventory[0].instruction_count, 2);
+        assert!(!inventory[0].modelable);
+        assert_eq!(inventory[1].start_va, BASE + 4);
+        assert_eq!(inventory[1].instruction_count, 3);
+        assert!(inventory[1].modelable);
+        let regions = select_regions(&function).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start_va, BASE + 4);
     }
 
     #[test]
@@ -1174,7 +1430,17 @@ mod tests {
         bytes.extend([0xff, 0xcf]);
         jne(&mut bytes, 0);
         bytes.push(0xc3);
-        let region = select_region(&span(&bytes)).unwrap();
+        let function = span(&bytes);
+        let inventory = loop_inventory(&function).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].start_va, BASE);
+        assert_eq!(inventory[1].start_va, BASE + inner as u64);
+        assert!(inventory.iter().all(|entry| !entry.modelable));
+        assert_eq!(inventory[1].instruction_count, 258);
+        let regions = select_regions(&function).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert!(!regions[0].is_loop);
+        let region = select_region(&function).unwrap();
         assert!(!region.is_loop);
         assert_eq!(region.start_va, BASE + inner as u64);
         assert_eq!(region.instruction_count(), 256);
@@ -1268,7 +1534,7 @@ mod tests {
         json!({
             "Name": name,
             "Instructions": ["addps %xmm1, %xmm0", "mulps %xmm2, %xmm0"],
-            "SummaryView": {"IPC": 2.5, "BlockRThroughput": 1.25, "TotaluOps": 300},
+            "SummaryView": {"DispatchWidth": 4, "IPC": 2.5, "BlockRThroughput": 1.25, "TotaluOps": 300},
             "ResourcePressureView": {"ResourcePressureInfo": [
                 {"InstructionIndex": 0, "ResourceIndex": 2, "ResourceUsage": 99.0},
                 {"InstructionIndex": 2, "ResourceIndex": 1, "ResourceUsage": 0.75},
@@ -1296,6 +1562,9 @@ mod tests {
                 metric,
                 McaMetrics {
                     mcpu: "znver2".into(),
+                    dispatch_width: Some(4),
+                    region_rva: None,
+                    region_is_loop: None,
                     ipc: 2.5,
                     block_rthroughput: 1.25,
                     total_uops: 300,
@@ -1303,6 +1572,25 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn summary_dispatch_width_is_actual_and_missing_width_is_unknown() {
+        let mut region = mocked_region("region0");
+        region["SummaryView"]["DispatchWidth"] = json!(6);
+        let metrics = parse_summary(&mocked_json(vec![region.clone()]), "znver2", &[2]).unwrap();
+        assert_eq!(metrics[0].dispatch_width, Some(6));
+        region["SummaryView"]
+            .as_object_mut()
+            .unwrap()
+            .remove("DispatchWidth");
+        let metrics = parse_summary(&mocked_json(vec![region.clone()]), "znver2", &[2]).unwrap();
+        assert_eq!(metrics[0].dispatch_width, None);
+        region["SummaryView"]["DispatchWidth"] = json!(0);
+        assert!(matches!(
+            parse_summary(&mocked_json(vec![region]), "znver2", &[2]),
+            Err(RunError::Global(_))
+        ));
     }
 
     #[test]
@@ -1558,16 +1846,25 @@ mod tests {
         );
         let region = select_region(&span(&[0x0f, 0x58, 0xc1, 0xc3])).unwrap();
         assert!(
-            run_detail(&missing, "znver2", &region)
+            run_detail(&missing, "znver2", Some(0), &region)
+                .unwrap_err()
+                .contains("dispatch width must be positive")
+        );
+        assert!(
+            run_detail(&missing, "znver2", None, &region)
                 .unwrap_err()
                 .contains("failed to start llvm-mca")
         );
         assert!(
-            run_summary(&missing, "znver2", &[region])
+            run_summary(&missing, "znver2", None, &[region])
                 .unwrap_err()
                 .contains("failed to start llvm-mca")
         );
-        assert!(run_summary(&missing, "znver2", &[]).unwrap().is_empty());
+        assert!(
+            run_summary(&missing, "znver2", None, &[])
+                .unwrap()
+                .is_empty()
+        );
         let current_exe = env::current_exe().unwrap();
         assert_eq!(discover_llvm_mca(Some(&current_exe)).unwrap(), current_exe);
     }
@@ -1583,14 +1880,35 @@ mod tests {
             ]))
             .unwrap(),
         ];
-        let metrics = run_summary(&tool, "znver2", &regions).unwrap();
+        let metrics = run_summary(&tool, "znver2", None, &regions).unwrap();
         assert_eq!(metrics.len(), 2);
         assert!(metrics.iter().all(|m| {
             m.as_ref()
                 .is_ok_and(|m| m.ipc > 0.0 && m.total_uops > 0 && m.bottleneck.is_some())
         }));
-        let detail = run_detail(&tool, "znver2", &regions[0]).unwrap();
+        assert!(
+            metrics
+                .iter()
+                .all(|m| m.as_ref().unwrap().dispatch_width.is_some())
+        );
+        let detail = run_detail(&tool, "znver2", None, &regions[0]).unwrap();
         assert!(detail.contains("Timeline view"), "{detail}");
+        for width in [2, 6] {
+            let metrics = run_summary(&tool, "znver2", Some(width), &regions).unwrap();
+            assert!(
+                metrics
+                    .iter()
+                    .all(|m| m.as_ref().unwrap().dispatch_width == Some(width))
+            );
+            let detail = run_detail(&tool, "znver2", Some(width), &regions[0]).unwrap();
+            assert!(
+                detail.lines().any(|line| {
+                    line.strip_prefix("Dispatch Width:")
+                        .is_some_and(|value| value.trim().parse::<u32>() == Ok(width))
+                }),
+                "{detail}"
+            );
+        }
     }
 
     #[test]
@@ -1617,7 +1935,8 @@ mod tests {
             if region.instruction_count() != 2 {
                 return None;
             }
-            let mut outcomes = run_summary(&tool, "znver2", std::slice::from_ref(&region)).unwrap();
+            let mut outcomes =
+                run_summary(&tool, "znver2", None, std::slice::from_ref(&region)).unwrap();
             match outcomes.pop().unwrap() {
                 Ok(_) => None,
                 Err(reason) => {
@@ -1627,22 +1946,22 @@ mod tests {
             }
         })
         .expect("installed LLVM must reject at least one decoded unsupported-region fixture");
-        let baseline = run_summary(&tool, "znver2", std::slice::from_ref(&good))
+        let baseline = run_summary(&tool, "znver2", None, std::slice::from_ref(&good))
             .unwrap()
             .pop()
             .unwrap()
             .unwrap();
-        let other_baseline = run_summary(&tool, "znver2", std::slice::from_ref(&other))
+        let other_baseline = run_summary(&tool, "znver2", None, std::slice::from_ref(&other))
             .unwrap()
             .pop()
             .unwrap()
             .unwrap();
         let regions = [good, bad, other];
-        let results = run_summary(&tool, "znver2", &regions).unwrap();
+        let results = run_summary(&tool, "znver2", None, &regions).unwrap();
         assert_eq!(results.len(), regions.len());
         assert_eq!(results[0].as_ref().unwrap(), &baseline);
         assert!(results[1].is_err(), "{results:?}");
         assert_eq!(results[2].as_ref().unwrap(), &other_baseline);
-        assert!(run_summary(&tool, "cargo-fma-invalid-test-cpu", &regions).is_err());
+        assert!(run_summary(&tool, "cargo-fma-invalid-test-cpu", None, &regions).is_err());
     }
 }

@@ -170,6 +170,16 @@ struct Mark<'a> {
 }
 
 impl<'a> Document<'a> {
+    pub(crate) fn append(&mut self, mut other: Self) {
+        let offset = self.text.len();
+        self.text.push_str(&other.text);
+        for mark in &mut other.marks {
+            mark.range.start += offset;
+            mark.range.end += offset;
+        }
+        self.marks.append(&mut other.marks);
+    }
+
     /// Append trusted text. Escape external values before formatting them
     /// into a span.
     pub(crate) fn span(

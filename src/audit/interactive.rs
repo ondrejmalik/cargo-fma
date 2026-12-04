@@ -761,7 +761,8 @@ impl Prompt {
     }
 
     fn key(&mut self, key: KeyEvent, history: &[String], session: &impl Session) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let altgr = altgr_text(key);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
         match key.code {
             KeyCode::Up | KeyCode::Char('p') if ctrl || key.code == KeyCode::Up => {
                 self.history(history, true)
@@ -788,7 +789,8 @@ impl Prompt {
                 self.edited();
             }
             KeyCode::Char(ch)
-                if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && !ch.is_control() =>
+                if (altgr || (!ctrl && !key.modifiers.contains(KeyModifiers::ALT)))
+                    && !ch.is_control() =>
             {
                 self.input.insert(self.caret, ch);
                 self.caret += ch.len_utf8();
@@ -859,6 +861,17 @@ enum Key {
 
 fn pressed(key: KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
+}
+
+// Windows exposes AltGr (including characters synthesized by ConPTY on
+// international layouts) as Ctrl+Alt. Crossterm loses the left/right modifier
+// distinction, so allow printable text with both modifiers in the prompt.
+fn altgr_text(key: KeyEvent) -> bool {
+    cfg!(windows)
+        && key
+            .modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
 }
 
 fn interrupt(key: KeyEvent) -> bool {
@@ -1145,7 +1158,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
             if !pressed(key) {
                 continue;
             }
-            if interrupt(key) {
+            if interrupt(key) && !altgr_text(key) {
                 return Ok(());
             }
             match key.code {
@@ -1640,6 +1653,36 @@ mod tests {
             &Fake,
         );
         assert_eq!(prompt.input, "é");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_accepts_altgr_text_and_keeps_ctrl_history() {
+        let mut prompt = Prompt::new(PromptKind::Search);
+        let history = vec!["previous".into()];
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let hash = KeyEvent::new(KeyCode::Char('#'), altgr);
+        assert!(altgr_text(hash));
+        prompt.key(hash, &history, &Fake);
+        prompt.key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT),
+            &history,
+            &Fake,
+        );
+        assert_eq!(prompt.input, "#1");
+
+        let mut prompt = Prompt::new(PromptKind::Command);
+        prompt.key(KeyEvent::new(KeyCode::Char('p'), altgr), &history, &Fake);
+        assert_eq!(prompt.input, "p");
+        prompt.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &history,
+            &Fake,
+        );
+        assert_eq!(prompt.input, "previous");
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(interrupt(quit));
+        assert!(!altgr_text(quit));
     }
 
     #[test]

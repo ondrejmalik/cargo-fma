@@ -4,11 +4,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::PathBuf;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::{
     AnalysisStats, AuditReport, BinaryFormat, CallAbi, FilterSpec, FunctionReport, IsaGen,
-    MatchFingerprint, OpClass, SortKey, SymbolOrigin,
+    MatchFingerprint, McaMetrics, OpClass, SortKey, SymbolOrigin,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -54,6 +55,19 @@ impl From<&FunctionReport> for FunctionIdentity {
     }
 }
 
+impl FunctionIdentity {
+    fn matches_symbol(&self, regex: &Regex) -> bool {
+        let matches_name = |name: &str| {
+            regex.is_match(name)
+                || (self.symbol_origin == SymbolOrigin::DbgHelp
+                    && name.strip_prefix('~').is_some_and(|n| regex.is_match(n)))
+        };
+        matches_name(&self.full_name)
+            || matches_name(&self.short_name)
+            || regex.is_match(&self.raw_name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CountDelta {
     pub baseline: u64,
@@ -77,6 +91,17 @@ pub struct FloatDelta {
     pub baseline: f64,
     pub candidate: f64,
     pub delta: f64,
+}
+
+impl FloatDelta {
+    fn between(baseline: f64, candidate: f64) -> Option<Self> {
+        let delta = candidate - baseline;
+        (baseline.is_finite() && candidate.is_finite() && delta.is_finite()).then_some(Self {
+            baseline,
+            candidate,
+            delta,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,11 +151,27 @@ pub struct FunctionDelta {
     pub fma: CountDelta,
     pub unfused: CountDelta,
     pub spills: Option<CountDelta>,
+    #[serde(default)]
+    pub direct_spills: Option<CountDelta>,
+    #[serde(default)]
+    pub folded_spills: Option<CountDelta>,
+    /// Always measured for new reports; absent in historical JSON.
+    #[serde(default)]
+    pub gpr_vec_cross: Option<CountDelta>,
     pub packed_fp: CountDelta,
     /// Peak live vector registers in a loop, as shown by the prototype.
     pub loop_peak_vec: Option<CountDelta>,
-    /// IPC is comparable only when both sides were modeled for the same CPU.
+    /// IPC is comparable only for the same CPU and dispatch-width setting.
     pub ipc: Option<FloatDelta>,
+    #[serde(default)]
+    pub total_uops: Option<CountDelta>,
+    #[serde(default)]
+    pub block_rthroughput: Option<FloatDelta>,
+    /// Per-side modeled region and metrics, even if a delta is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mca: Option<McaMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_mca: Option<McaMetrics>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -138,6 +179,9 @@ pub struct DiffReport {
     pub baseline: BinaryIdentity,
     pub candidate: BinaryIdentity,
     pub summary: BinaryDelta,
+    /// Regex applied to the function rows, not the binary-wide summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_filter: Option<String>,
     pub pairs: Vec<FunctionDelta>,
     pub unmatched_baseline: Vec<FunctionIdentity>,
     pub unmatched_candidate: Vec<FunctionIdentity>,
@@ -203,15 +247,11 @@ impl BinaryDelta {
 
 impl FunctionDelta {
     fn between(a: &FunctionReport, b: &FunctionReport, tier: MatchTier) -> Self {
-        let ipc = a.mca.as_ref().zip(b.mca.as_ref()).and_then(|(a, b)| {
-            let delta = b.ipc - a.ipc;
-            (a.mcpu == b.mcpu && a.ipc.is_finite() && b.ipc.is_finite() && delta.is_finite())
-                .then_some(FloatDelta {
-                    baseline: a.ipc,
-                    candidate: b.ipc,
-                    delta,
-                })
-        });
+        let mca = a
+            .mca
+            .as_ref()
+            .zip(b.mca.as_ref())
+            .filter(|(a, b)| a.mcpu == b.mcpu && a.dispatch_width == b.dispatch_width);
         Self {
             baseline: a.into(),
             candidate: b.into(),
@@ -223,12 +263,29 @@ impl FunctionDelta {
                 b.stats.unfused.windowed_total(),
             ),
             spills: optional_delta(spills(a), spills(b)),
+            direct_spills: optional_delta(
+                a.pressure.as_ref().map(|p| p.direct_spills),
+                b.pressure.as_ref().map(|p| p.direct_spills),
+            ),
+            folded_spills: optional_delta(
+                a.pressure.as_ref().map(|p| p.folded_spills),
+                b.pressure.as_ref().map(|p| p.folded_spills),
+            ),
+            gpr_vec_cross: Some(CountDelta::new(
+                a.stats.hazards.gpr_vec_cross,
+                b.stats.hazards.gpr_vec_cross,
+            )),
             packed_fp: CountDelta::new(packed_fp(&a.stats), packed_fp(&b.stats)),
             loop_peak_vec: optional_delta(
                 a.pressure.as_ref().map(|p| u64::from(p.loop_peak_vec)),
                 b.pressure.as_ref().map(|p| u64::from(p.loop_peak_vec)),
             ),
-            ipc,
+            ipc: mca.and_then(|(a, b)| FloatDelta::between(a.ipc, b.ipc)),
+            total_uops: mca.map(|(a, b)| CountDelta::new(a.total_uops, b.total_uops)),
+            block_rthroughput: mca
+                .and_then(|(a, b)| FloatDelta::between(a.block_rthroughput, b.block_rthroughput)),
+            baseline_mca: a.mca.clone(),
+            candidate_mca: b.mca.clone(),
         }
     }
 }
@@ -514,6 +571,7 @@ impl DiffReport {
             baseline: a.into(),
             candidate: b.into(),
             summary: BinaryDelta::between(a, b),
+            symbol_filter: None,
             pairs: matches
                 .pairs
                 .into_iter()
@@ -534,6 +592,23 @@ impl DiffReport {
         };
         report.sort_by_key(|p| Some(p.fma.delta.unsigned_abs()));
         report
+    }
+
+    /// Restrict function rows after global matching, preserving the original
+    /// pair even when only one side's name matches. Binary totals are unchanged.
+    /// Apply to a fresh comparison; rows removed by a filter cannot be restored.
+    pub fn filter_symbols(&mut self, pattern: Option<&str>) -> Result<(), String> {
+        let Some(pattern) = pattern else {
+            return Ok(());
+        };
+        let regex = Regex::new(pattern).map_err(|e| format!("invalid --sym regex: {e}"))?;
+        self.pairs
+            .retain(|p| p.baseline.matches_symbol(&regex) || p.candidate.matches_symbol(&regex));
+        self.unmatched_baseline.retain(|f| f.matches_symbol(&regex));
+        self.unmatched_candidate
+            .retain(|f| f.matches_symbol(&regex));
+        self.symbol_filter = Some(pattern.to_owned());
+        Ok(())
     }
 
     fn sort_by_key(&mut self, key: impl Fn(&FunctionDelta) -> Option<u128>) {
@@ -566,8 +641,8 @@ impl DiffReport {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        AuditConfig, Encoding, FpPrecision, FunctionSpan, LoadedImage, McaMetrics, MemMode,
-        RegisterPressure, SimdInstruction, SimdWidth,
+        AuditConfig, Encoding, FpPrecision, FunctionSpan, LoadedImage, MemMode, RegisterPressure,
+        SimdInstruction, SimdWidth,
     };
     use super::*;
     use crate::audit::analyze::analyze_image;
@@ -641,6 +716,88 @@ mod tests {
         fp.iat_calls = imports.iter().map(|x| (*x).to_owned()).collect();
         fp.bb_count = blocks;
         f
+    }
+
+    #[test]
+    fn symbol_filter_keeps_global_matches_and_filters_unmatched_sides() {
+        let mut old = anchors(1, &[1], &[], 2);
+        old.full_name = "ns::old_kernel".into();
+        old.short_name = "old_kernel".into();
+        let mut new = anchors(101, &[1], &[], 2);
+        new.full_name = "ns::new_kernel".into();
+        new.short_name = "new_kernel".into();
+        let a = report(vec![
+            old,
+            function(
+                2,
+                "kernel_removed",
+                "kernel_removed",
+                SymbolOrigin::Native,
+                4,
+            ),
+            function(3, "unrelated", "unrelated", SymbolOrigin::Native, 8),
+            function(4, "gone", "gone", SymbolOrigin::Native, 16),
+        ]);
+        let b = report(vec![
+            new,
+            function(102, "kernel_added", "kernel_added", SymbolOrigin::Native, 6),
+            function(103, "unrelated", "unrelated", SymbolOrigin::Native, 10),
+            function(104, "extra", "extra", SymbolOrigin::Native, 20),
+        ]);
+        let original = DiffReport::compare(&a, &b);
+        let mut d = original.clone();
+        d.filter_symbols(None).unwrap();
+        assert_eq!(d, original);
+        assert!(d.filter_symbols(Some("[")).is_err());
+        assert_eq!(d, original);
+
+        d.filter_symbols(Some("kernel")).unwrap();
+        assert_eq!(d.symbol_filter.as_deref(), Some("kernel"));
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["symbol_filter"], "kernel");
+        assert_eq!(serde_json::from_value::<DiffReport>(json).unwrap(), d);
+        assert!(
+            serde_json::to_value(&original)
+                .unwrap()
+                .get("symbol_filter")
+                .is_none()
+        );
+        assert_eq!(d.summary, original.summary);
+        assert_eq!(d.pairs.len(), 1);
+        assert_eq!(d.pairs[0].tier, MatchTier::Anchor);
+        assert_eq!(d.pairs[0].baseline.start_va, 1);
+        assert_eq!(d.pairs[0].candidate.start_va, 101);
+        assert_eq!(d.unmatched_baseline.len(), 1);
+        assert_eq!(d.unmatched_baseline[0].start_va, 2);
+        assert_eq!(d.unmatched_candidate.len(), 1);
+        assert_eq!(d.unmatched_candidate[0].start_va, 102);
+
+        for pattern in ["^ns::old_kernel$", "^new_kernel$"] {
+            let mut d = original.clone();
+            d.filter_symbols(Some(pattern)).unwrap();
+            assert_eq!(d.pairs.len(), 1);
+            assert_eq!(d.pairs[0].candidate.start_va, 101);
+            assert!(d.unmatched_baseline.is_empty());
+            assert!(d.unmatched_candidate.is_empty());
+        }
+        let mut d = original;
+        d.filter_symbols(Some("^absent$")).unwrap();
+        assert!(d.pairs.is_empty());
+        assert!(d.unmatched_baseline.is_empty());
+        assert!(d.unmatched_candidate.is_empty());
+    }
+
+    #[test]
+    fn symbol_filter_matches_raw_names_and_normalizes_inferred_names() {
+        let mut inferred = function(1, "~kernel", "~ns::kernel", SymbolOrigin::DbgHelp, 4);
+        inferred.raw_name = "raw_kernel".into();
+        let a = report(vec![inferred]);
+        let b = report(vec![]);
+        for pattern in ["^kernel$", "^ns::kernel$", "^~kernel$", "^raw_kernel$"] {
+            let mut d = DiffReport::compare(&a, &b);
+            d.filter_symbols(Some(pattern)).unwrap();
+            assert_eq!(d.unmatched_baseline.len(), 1, "{pattern}");
+        }
     }
 
     #[test]
@@ -917,6 +1074,8 @@ mod tests {
         a.stats.unfused.windowed[1] = 3;
         b.stats.unfused.windowed[3] = 5;
         a.stats.hazards.sse_avx_hazards = 2;
+        a.stats.hazards.gpr_vec_cross = 8;
+        b.stats.hazards.gpr_vec_cross = 3;
         a.stats.record_instruction(
             IsaGen::V3,
             Some(SimdInstruction {
@@ -940,6 +1099,9 @@ mod tests {
         });
         let mca = |ipc| McaMetrics {
             mcpu: "znver2".into(),
+            dispatch_width: None,
+            region_rva: None,
+            region_is_loop: None,
             ipc,
             block_rthroughput: 1.0,
             total_uops: 1,
@@ -962,8 +1124,13 @@ mod tests {
         assert_eq!(d.summary.isa[&IsaGen::V3].delta, -1);
         assert!(d.summary.spills.is_none()); // one function was not analyzed
         assert_eq!(d.pairs[0].spills.unwrap().delta, -2);
+        assert_eq!(d.pairs[0].direct_spills, Some(CountDelta::new(2, 1)));
+        assert_eq!(d.pairs[0].folded_spills, Some(CountDelta::new(1, 0)));
+        assert_eq!(d.pairs[0].gpr_vec_cross, Some(CountDelta::new(8, 3)));
         assert_eq!(d.pairs[0].loop_peak_vec.unwrap().delta, -5);
         assert_eq!(d.pairs[0].ipc.unwrap().delta, 1.5);
+        assert_eq!(d.pairs[0].total_uops, Some(CountDelta::new(1, 1)));
+        assert_eq!(d.pairs[0].block_rthroughput.unwrap().delta, 0.0);
         for key in [
             SortKey::FmaDelta,
             SortKey::UnfusedDelta,
@@ -978,5 +1145,97 @@ mod tests {
         assert_eq!(d.pairs[0].baseline.start_va, 2);
         assert!(d.sort(SortKey::Insns).is_err());
         assert_eq!(CountDelta::new(u64::MAX, 0).delta, -i128::from(u64::MAX));
+    }
+
+    #[test]
+    fn ipc_delta_requires_equal_cpu_and_dispatch_width_setting() {
+        let mut a = function(1, "kernel", "kernel", SymbolOrigin::Native, 4);
+        let mut b = function(2, "kernel", "kernel", SymbolOrigin::Native, 4);
+        let metrics = |mcpu: &str, dispatch_width, ipc| McaMetrics {
+            mcpu: mcpu.into(),
+            dispatch_width,
+            region_rva: Some(0x1000),
+            region_is_loop: Some(true),
+            ipc,
+            block_rthroughput: 1.0,
+            total_uops: 1,
+            bottleneck: None,
+        };
+        a.mca = Some(metrics("znver2", Some(6), 1.0));
+        for (cpu, width, expected) in [
+            ("znver2", Some(6), Some(1.0)),
+            ("znver2", Some(4), None),
+            ("znver2", None, None),
+            ("znver3", Some(6), None),
+        ] {
+            let mut candidate = metrics(cpu, width, 2.0);
+            candidate.region_rva = Some(0x2000);
+            candidate.total_uops = 4;
+            candidate.block_rthroughput = 2.5;
+            b.mca = Some(candidate);
+            let delta = FunctionDelta::between(&a, &b, MatchTier::Name);
+            assert_eq!(delta.ipc.map(|ipc| ipc.delta), expected);
+            assert_eq!(delta.baseline_mca, a.mca);
+            assert_eq!(delta.candidate_mca, b.mca);
+            assert_eq!(delta.total_uops, expected.map(|_| CountDelta::new(1, 4)));
+            assert_eq!(
+                delta.block_rthroughput.map(|d| d.delta),
+                expected.map(|_| 1.5)
+            );
+        }
+        b.mca = Some(metrics("znver2", Some(6), f64::NAN));
+        b.mca.as_mut().unwrap().block_rthroughput = f64::INFINITY;
+        let delta = FunctionDelta::between(&a, &b, MatchTier::Name);
+        assert!(delta.ipc.is_none());
+        assert!(delta.block_rthroughput.is_none());
+        assert!(delta.direct_spills.is_none());
+        assert!(delta.folded_spills.is_none());
+    }
+
+    #[test]
+    fn diff_json_preserves_selected_regions_and_accepts_older_rows() {
+        let mut a = function(1, "kernel", "kernel", SymbolOrigin::Native, 4);
+        let b = function(2, "kernel", "kernel", SymbolOrigin::Native, 4);
+        a.mca = Some(McaMetrics {
+            mcpu: "znver2".into(),
+            dispatch_width: Some(6),
+            region_rva: Some(0x1234),
+            region_is_loop: Some(true),
+            ipc: 2.0,
+            block_rthroughput: 1.0,
+            total_uops: 4,
+            bottleneck: None,
+        });
+        let delta = FunctionDelta::between(&a, &b, MatchTier::Name);
+        assert!(delta.ipc.is_none());
+        assert_eq!(delta.baseline_mca, a.mca);
+        assert!(delta.candidate_mca.is_none());
+        let mut json = serde_json::to_value(&delta).unwrap();
+        assert_eq!(json["baseline_mca"]["region_rva"], 0x1234);
+        assert_eq!(json["baseline_mca"]["region_is_loop"], true);
+        assert_eq!(json["baseline_mca"]["dispatch_width"], 6);
+        assert_eq!(
+            serde_json::from_value::<FunctionDelta>(json.clone()).unwrap(),
+            delta
+        );
+        for field in [
+            "direct_spills",
+            "folded_spills",
+            "gpr_vec_cross",
+            "total_uops",
+            "block_rthroughput",
+            "baseline_mca",
+            "candidate_mca",
+        ] {
+            json.as_object_mut().unwrap().remove(field);
+        }
+        let legacy = serde_json::from_value::<FunctionDelta>(json).unwrap();
+        assert!(legacy.direct_spills.is_none());
+        assert!(legacy.folded_spills.is_none());
+        assert!(legacy.gpr_vec_cross.is_none());
+        assert!(legacy.total_uops.is_none());
+        assert!(legacy.block_rthroughput.is_none());
+        assert!(legacy.baseline_mca.is_none());
+        assert!(legacy.candidate_mca.is_none());
     }
 }

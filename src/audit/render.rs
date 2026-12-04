@@ -722,6 +722,45 @@ fn render_top<'a>(
             ],
         );
     }
+    if config.mca {
+        out.wrapped_line(Style::Muted, layout.width, 4, "  MCA estimates use a static LLVM scheduling model; modeled dispatch width is not measured hardware capacity.");
+        for (i, function) in ranked.iter().enumerate() {
+            if let Some(metrics) = function.mca.as_ref().filter(|metrics| {
+                !failures.contains_key(&function.start_va)
+                    && metrics.mcpu == config.mcpu
+                    && config
+                        .mca_dispatch_width
+                        .is_none_or(|width| metrics.dispatch_width == Some(width))
+            }) {
+                let region = metrics.region_rva.map_or_else(
+                    || "unknown region".into(),
+                    |rva| {
+                        format!(
+                            "{} RVA {rva:#x}",
+                            if metrics.region_is_loop == Some(true) {
+                                "loop"
+                            } else {
+                                "region"
+                            }
+                        )
+                    },
+                );
+                let width = metrics
+                    .dispatch_width
+                    .map_or_else(|| "N/A".into(), |width| width.to_string());
+                out.wrapped_line(
+                    Style::Muted,
+                    layout.width,
+                    4,
+                    &format!(
+                        "  Rank {}: {region}, dispatch width {width}, total uOps {}",
+                        i + 1,
+                        metrics.total_uops
+                    ),
+                );
+            }
+        }
+    }
     if config.print_asm_cmds {
         render_asm_commands(out, report, config, &ranked)?;
     }
@@ -737,7 +776,12 @@ fn mca_cells<'a>(
     if failed {
         return std::array::from_fn(|_| Cell::new("ERR", Style::Warning));
     }
-    let Some(metrics) = function.mca.as_ref().filter(|m| m.mcpu == config.mcpu) else {
+    let Some(metrics) = function.mca.as_ref().filter(|m| {
+        m.mcpu == config.mcpu
+            && config
+                .mca_dispatch_width
+                .is_none_or(|width| m.dispatch_width == Some(width))
+    }) else {
         return std::array::from_fn(|_| Cell::new("N/A", Style::Muted));
     };
     let action = target.map(|function| ActionTarget::McaDetail {
@@ -1443,6 +1487,17 @@ pub(crate) fn diff_document_with_mca_failures<'a>(
             report.baseline.decode_ms + report.candidate.decode_ms
         ),
     );
+    if let Some(pattern) = &report.symbol_filter {
+        out.wrapped_line(
+            Style::Muted,
+            layout.width,
+            2,
+            &format!(
+                "  Symbol filter: {} (function rows only; summary and CI gates remain binary-wide)",
+                safe_inline(pattern)
+            ),
+        );
+    }
     let percent = d
         .text_percent
         .map_or_else(|| "N/A".into(), |v| format!("{v:+.1}%"));
@@ -1620,6 +1675,133 @@ pub(crate) fn diff_document_with_mca_failures<'a>(
         let packed = show_packed.then(|| count_delta(Some(pair.packed_fp), true));
         table.row(&mut out, None, name, &[&cells, packed.as_slice()]);
     }
+    if report.symbol_filter.is_some() || layout.expanded {
+        for pair in report.pairs.iter().take(limit) {
+            let count = |value: Option<super::model::diff::CountDelta>| {
+                value.map_or_else(
+                    || "N/A".into(),
+                    |v| format!("{} -> {} ({:+})", v.baseline, v.candidate, v.delta),
+                )
+            };
+            let float = |value: Option<super::model::diff::FloatDelta>| {
+                value.map_or_else(
+                    || "N/A".into(),
+                    |v| format!("{:.2} -> {:.2} ({:+.2})", v.baseline, v.candidate, v.delta),
+                )
+            };
+            out.wrapped_line(
+                Style::Heading,
+                layout.width,
+                2,
+                &format!("  {}", safe_inline(&pair.candidate.short_name)),
+            );
+            out.wrapped_line(
+                Style::Plain,
+                layout.width,
+                4,
+                &format!(
+                    "    Instructions: {} | GPR<->VEC: {}",
+                    count(Some(pair.insns)),
+                    count(pair.gpr_vec_cross)
+                ),
+            );
+            out.wrapped_line(
+                Style::Plain,
+                layout.width,
+                4,
+                &format!(
+                    "    Direct spills: {} | Folded spills: {}",
+                    count(pair.direct_spills),
+                    count(pair.folded_spills)
+                ),
+            );
+            if config.mca {
+                let region = |m: Option<&super::model::McaMetrics>| {
+                    m.map_or_else(
+                        || "N/A".into(),
+                        |m| {
+                            let rva = m
+                                .region_rva
+                                .map_or_else(|| "unknown".into(), |rva| format!("{rva:#x}"));
+                            let width = m
+                                .dispatch_width
+                                .map_or_else(|| "unknown".into(), |w| w.to_string());
+                            format!(
+                                "{} RVA {rva}, width {width}",
+                                if m.region_is_loop == Some(true) {
+                                    "loop"
+                                } else {
+                                    "region"
+                                }
+                            )
+                        },
+                    )
+                };
+                if baseline_failures.contains_key(&pair.baseline.start_va)
+                    || candidate_failures.contains_key(&pair.candidate.start_va)
+                {
+                    out.wrapped_line(
+                        Style::Warning,
+                        layout.width,
+                        4,
+                        "    MCA delta: ERR (one or both regions failed)",
+                    );
+                    continue;
+                }
+                out.wrapped_line(
+                    Style::Plain,
+                    layout.width,
+                    4,
+                    &format!(
+                        "    MCA IPC: {} | Total uOps: {} | Block RThroughput: {}",
+                        float(pair.ipc),
+                        count(pair.total_uops),
+                        float(pair.block_rthroughput)
+                    ),
+                );
+                out.wrapped_line(
+                    Style::Muted,
+                    layout.width,
+                    4,
+                    &format!(
+                        "    Modeled: {} -> {}",
+                        region(pair.baseline_mca.as_ref()),
+                        region(pair.candidate_mca.as_ref())
+                    ),
+                );
+            }
+        }
+        if report.symbol_filter.is_some() {
+            for (label, functions, base) in [
+                (
+                    "Unmatched baseline",
+                    &report.unmatched_baseline,
+                    report.baseline.image_base,
+                ),
+                (
+                    "Unmatched candidate",
+                    &report.unmatched_candidate,
+                    report.candidate.image_base,
+                ),
+            ] {
+                for function in functions {
+                    let rva = function
+                        .start_va
+                        .checked_sub(base)
+                        .map_or_else(|| "N/A".into(), |rva| format!("{rva:#x}"));
+                    out.wrapped_line(
+                        Style::Muted,
+                        layout.width,
+                        4,
+                        &format!(
+                            "  {label}: {} (RVA {rva})",
+                            safe_inline(&function.short_name)
+                        ),
+                    );
+                }
+            }
+        }
+    }
     out
 }
 
@@ -1795,6 +1977,9 @@ mod tests {
         function.symbol_origin = SymbolOrigin::DbgHelp;
         function.mca = Some(super::super::model::McaMetrics {
             mcpu: "znver2".into(),
+            dispatch_width: Some(4),
+            region_rva: None,
+            region_is_loop: None,
             ipc: 2.25,
             block_rthroughput: 1.5,
             total_uops: 30,
@@ -1900,6 +2085,9 @@ mod tests {
         }
         report.functions[1].mca = Some(super::super::model::McaMetrics {
             mcpu: "znver2".into(),
+            dispatch_width: Some(4),
+            region_rva: None,
+            region_is_loop: None,
             ipc: 2.25,
             block_rthroughput: 1.5,
             total_uops: 30,
@@ -2333,6 +2521,9 @@ mod tests {
         }
         report.functions[1].mca = Some(super::super::model::McaMetrics {
             mcpu: "znver2".into(),
+            dispatch_width: Some(4),
+            region_rva: None,
+            region_is_loop: None,
             ipc: 2.25,
             block_rthroughput: 1.5,
             total_uops: 30,
@@ -2381,6 +2572,9 @@ mod tests {
         }
         let metrics = super::super::model::McaMetrics {
             mcpu: "znver2".into(),
+            dispatch_width: Some(4),
+            region_rva: None,
+            region_is_loop: None,
             ipc: 2.25,
             block_rthroughput: 1.5,
             total_uops: 30,
@@ -2450,6 +2644,9 @@ mod tests {
             function.start_va = 0x1010 + index as u64 * 0x10;
             function.mca = Some(super::super::model::McaMetrics {
                 mcpu: "znver2".into(),
+                dispatch_width: Some(4),
+                region_rva: None,
+                region_is_loop: None,
                 ipc: 1.0,
                 block_rthroughput: 2.0,
                 total_uops: 20,
