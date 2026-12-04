@@ -3,8 +3,8 @@ use std::{sync::LazyLock, time::Instant};
 
 use iced_x86::{
     Code, CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
-    InstructionInfo, InstructionInfoFactory, InstructionInfoOptions, Mnemonic, OpAccess,
-    OpCodeOperandKind, OpKind, Register,
+    InstructionInfo, InstructionInfoFactory, InstructionInfoOptions, Mnemonic, OpAccess, OpKind,
+    Register,
 };
 use rayon::prelude::*;
 
@@ -263,7 +263,6 @@ struct InstructionMetadata {
     isa: IsaGen,
     encoding: Option<Encoding>,
     flow: FlowControl,
-    width: OperandWidth,
     padding: bool,
     save_restore: bool,
     lane_clear: Option<LaneClear>,
@@ -274,56 +273,6 @@ struct InstructionMetadata {
 enum LaneClear {
     Upper,
     All,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OperandWidth {
-    Fixed(Option<SimdWidth>),
-    Dynamic,
-}
-
-impl OperandWidth {
-    fn for_code(code: Code, scalar: bool) -> Self {
-        use OpCodeOperandKind::*;
-        // Only explicit register operands contribute. An optional register
-        // can change the width only if it outranks all required registers.
-        let mut required = 0;
-        let mut possible = 0;
-        for kind in code.op_code().op_kinds() {
-            match kind {
-                k_or_mem => possible = possible.max(1),
-                xmm_or_mem => possible = possible.max(2),
-                ymm_or_mem => possible = possible.max(3),
-                zmm_or_mem => possible = possible.max(4),
-                k_reg | kp1_reg | k_rm | k_vvvv => required = required.max(1),
-                xmm_reg | xmm_rm | xmm_vvvv | xmmp3_vvvv | xmm_is4 | xmm_is5 => {
-                    required = required.max(2);
-                }
-                ymm_reg | ymm_rm | ymm_vvvv | ymm_is4 | ymm_is5 => required = required.max(3),
-                zmm_reg | zmm_rm | zmm_vvvv | zmmp3_vvvv => required = 4,
-                _ => {}
-            }
-        }
-        if possible > required {
-            Self::Dynamic
-        } else {
-            Self::Fixed(match required {
-                1 => Some(SimdWidth::Mask),
-                2 if scalar => Some(SimdWidth::Scalar),
-                2 => Some(SimdWidth::W128),
-                3 => Some(SimdWidth::W256),
-                4 => Some(SimdWidth::W512),
-                _ => Option::None,
-            })
-        }
-    }
-
-    fn get(self, instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
-        match self {
-            Self::Fixed(width) => width,
-            Self::Dynamic => operand_width(instr, scalar),
-        }
-    }
 }
 
 // iced's Code and Mnemonic values are dense and ordered by discriminant.
@@ -338,7 +287,6 @@ static INSTRUCTION_METADATA: LazyLock<Box<[InstructionMetadata]>> = LazyLock::ne
                 isa: classify_isa(code),
                 encoding: tensor_encoding(code.encoding()),
                 flow: code.flow_control(),
-                width: OperandWidth::for_code(code, simd.scalar),
                 padding: is_padding(mnemonic),
                 save_restore: code.is_save_restore_instruction(),
                 lane_clear: match mnemonic {
@@ -471,7 +419,7 @@ impl Worker {
             if metadata.padding {
                 continue;
             }
-            let width = metadata.width.get(instr, metadata.simd.scalar);
+            let width = operand_width(instr, metadata.simd.scalar);
             if let (Some(width), Some(enc)) = (width, metadata.encoding) {
                 let info = self.factory.info(instr);
                 let op = metadata.simd.classify(instr);
@@ -1710,10 +1658,7 @@ fn avx_hazards(
             if state != Some(false) {
                 let flow = metadata.flow;
                 let legacy_sse = encoding == Some(Encoding::Legacy)
-                    && metadata
-                        .width
-                        .get(instr, metadata.simd.scalar)
-                        .is_some_and(|width| width != SimdWidth::Mask);
+                    && operand_width(instr, false).is_some_and(|width| width != SimdWidth::Mask);
                 let external_call = match flow {
                     FlowControl::IndirectCall => true,
                     FlowControl::Call => {
@@ -1733,7 +1678,7 @@ fn avx_hazards(
             if state != Some(true)
                 && matches!(encoding, Some(Encoding::Vex | Encoding::Evex))
                 && matches!(
-                    metadata.width.get(instr, metadata.simd.scalar),
+                    operand_width(instr, false),
                     Some(SimdWidth::W256 | SimdWidth::W512)
                 )
             {
@@ -1820,10 +1765,74 @@ fn tensor_encoding(encoding: EncodingKind) -> Option<Encoding> {
 
 fn simd_width(instr: &Instruction) -> Option<SimdWidth> {
     let metadata = &INSTRUCTION_METADATA[instr.code() as usize];
-    metadata.width.get(instr, metadata.simd.scalar)
+    operand_width(instr, metadata.simd.scalar)
 }
 
+// Exact iced register ranges, checked against every Register value in tests.
+// The ordinal table avoids constructing iced's full formatted opcode-info table
+// on first use. Only actual decoded register operands contribute to the width.
+const REGISTER_WIDTHS: [u8; 256] = {
+    let mut widths = [0; 256];
+    let mut i = Register::XMM0 as usize;
+    while i <= Register::XMM31 as usize {
+        widths[i] = 2;
+        i += 1;
+    }
+    i = Register::YMM0 as usize;
+    while i <= Register::YMM31 as usize {
+        widths[i] = 3;
+        i += 1;
+    }
+    i = Register::ZMM0 as usize;
+    while i <= Register::ZMM31 as usize {
+        widths[i] = 4;
+        i += 1;
+    }
+    i = Register::K0 as usize;
+    while i <= Register::K7 as usize {
+        widths[i] = 1;
+        i += 1;
+    }
+    widths
+};
+
 fn operand_width(instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
+    // Iced stores four register slots; operand 4 is never a register.
+    // Quickly reject scalar-only slots, then check the actual count and kind
+    // before using any slot. This also handles unused or non-register slots.
+    let a = REGISTER_WIDTHS[instr.op0_register() as usize];
+    let b = REGISTER_WIDTHS[instr.op1_register() as usize];
+    let c = REGISTER_WIDTHS[instr.op2_register() as usize];
+    let d = REGISTER_WIDTHS[instr.op3_register() as usize];
+    if a | b | c | d == 0 {
+        return None;
+    }
+    let count = instr.op_count();
+    let mut width = 0;
+    if count > 0 && instr.op0_kind() == OpKind::Register {
+        width = a;
+    }
+    if count > 1 && instr.op1_kind() == OpKind::Register {
+        width = width.max(b);
+    }
+    if count > 2 && instr.op2_kind() == OpKind::Register {
+        width = width.max(c);
+    }
+    if count > 3 && instr.op3_kind() == OpKind::Register {
+        width = width.max(d);
+    }
+    match width {
+        1 => Some(SimdWidth::Mask),
+        2 if scalar => Some(SimdWidth::Scalar),
+        2 => Some(SimdWidth::W128),
+        3 => Some(SimdWidth::W256),
+        4 => Some(SimdWidth::W512),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn reference_operand_width(instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
     let mut width = None;
     for op in 0..instr.op_count() {
         if instr.op_kind(op) == OpKind::Register {
@@ -3859,8 +3868,8 @@ mod tests {
     }
 
     #[test]
-    fn cached_operand_width_matches_dynamic_scan_for_every_opcode_form() {
-        use OpCodeOperandKind::*;
+    fn operand_width_matches_reference_scan_for_every_opcode_form() {
+        use iced_x86::OpCodeOperandKind::{self, *};
         // Model the registers admitted by each iced operand kind. Force
         // operand-kind additions to be evaluated when iced is upgraded.
         let register = |kind| match kind {
@@ -3889,7 +3898,6 @@ mod tests {
         }
         for code in Code::values() {
             let kinds = code.op_code().op_kinds();
-            let mut observed = Vec::new();
             for memory in 0..1 << kinds.len() {
                 let mut instr = Instruction::default();
                 instr.set_code(code);
@@ -3902,24 +3910,37 @@ mod tests {
                         instr.set_op_register(i as u32, register(kind));
                     }
                 }
-                let expected = operand_width(&instr, is_scalar(code.mnemonic()));
+                let expected = reference_operand_width(&instr, is_scalar(code.mnemonic()));
                 assert_eq!(simd_width(&instr), expected, "{code:?} {memory:b}");
-                observed.push(expected);
             }
-            assert_eq!(
-                INSTRUCTION_METADATA[code as usize].width,
-                if observed.iter().all(|&width| width == observed[0]) {
-                    OperandWidth::Fixed(observed[0])
-                } else {
-                    OperandWidth::Dynamic
-                },
-                "{code:?}"
-            );
         }
     }
 
     #[test]
-    fn cached_width_preserves_real_register_and_memory_operands() {
+    fn register_width_table_matches_every_iced_register() {
+        for reg in Register::values() {
+            let expected = if reg.is_zmm() {
+                4
+            } else if reg.is_ymm() {
+                3
+            } else if reg.is_xmm() {
+                2
+            } else if reg.is_k() {
+                1
+            } else {
+                0
+            };
+            assert_eq!(REGISTER_WIDTHS[reg as usize], expected, "{reg:?}");
+        }
+        let mut instr = decode(&[0x48, 0x8b, 0x04, 0x24]); // mov rax,[rsp]
+        instr.set_op1_register(Register::ZMM31); // memory slot, not a register operand
+        instr.set_op3_register(Register::YMM31); // absent operand
+        assert_eq!(simd_width(&instr), None);
+        assert_eq!(simd_width(&instr), reference_operand_width(&instr, false));
+    }
+
+    #[test]
+    fn width_preserves_real_register_and_memory_operands() {
         for (bytes, expected) in [
             (&[0x48, 0x8b, 0x04, 0x24][..], None), // mov rax,[rsp]
             (&[0x0f, 0xef, 0xc0], None),           // pxor mm0,mm0
@@ -3936,7 +3957,7 @@ mod tests {
             assert_eq!(simd_width(&instr), expected, "{bytes:02x?}");
             assert_eq!(
                 simd_width(&instr),
-                operand_width(&instr, is_scalar(instr.mnemonic()))
+                reference_operand_width(&instr, is_scalar(instr.mnemonic()))
             );
         }
     }
