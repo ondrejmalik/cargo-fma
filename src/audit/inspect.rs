@@ -42,6 +42,7 @@ pub(in crate::audit) enum InspectRole {
     Comment,
     Command,
     Diagnostic,
+    ExternalDiagnostic,
     ExternalAssembly,
 }
 
@@ -56,6 +57,13 @@ impl InspectDocument {
         let start = self.text.len();
         let _ = self.text.write_fmt(args);
         self.spans.push((role, start..self.text.len()));
+    }
+
+    // Keep trusted line separators out of interpolated text spans. The
+    // terminal renderer must escape even trailing newlines in inline values.
+    fn write_line(&mut self, role: InspectRole, args: std::fmt::Arguments<'_>) {
+        self.write_span(role, args);
+        self.write_span(InspectRole::Text, format_args!("\n"));
     }
 
     pub(in crate::audit) fn spans(&self) -> impl Iterator<Item = (InspectRole, &str)> {
@@ -682,6 +690,7 @@ impl BridgeBody {
 /// Inspect the selected function from the original audit image; the optional
 /// object is only passed to the symbol-aware external viewer. Its addresses
 /// cannot be assumed to match those of the linked binary.
+#[cfg(test)]
 pub(in crate::audit) fn inspect_function(
     binary: &Path,
     image: &LoadedImage,
@@ -732,18 +741,18 @@ fn inspect_with_bridge(
         InspectRole::Symbol(origin),
         format_args!("origin={origin:?}{inferred}"),
     );
-    out.write_span(InspectRole::Heading, format_args!(") ===\n"));
+    out.write_line(InspectRole::Heading, format_args!(") ==="));
     if native_symbol(function) {
         match check_bridge_artifact(binary, &path, image, function) {
-            Err(reason) => out.write_span(InspectRole::Diagnostic, format_args!("  {reason}\n")),
+            Err(reason) => out.write_line(InspectRole::Diagnostic, format_args!("  {reason}")),
             Ok(body) => {
                 out.write_span(
                     InspectRole::Heading,
                     format_args!("  [Option A] Spawning: "),
                 );
-                out.write_span(
+                out.write_line(
                     InspectRole::Command,
-                    format_args!("{}\n", command_line(&bridge_args(&path, function, opts))),
+                    format_args!("{}", command_line(&bridge_args(&path, function, opts))),
                 );
                 match bridge(&path, function, opts) {
                     Ok(output) if body.verifies(&output.assembly) => {
@@ -757,35 +766,38 @@ fn inspect_with_bridge(
                                     "  MCA flags forwarded. For built-in MCA results:\n    $ "
                                 ),
                             );
-                            out.write_span(InspectRole::Command, format_args!("{command}\n"));
+                            out.write_line(InspectRole::Command, format_args!("{command}"));
                         }
                         out.write_span(
                             InspectRole::ExternalAssembly,
                             format_args!("{}", output.assembly),
                         );
                         if !output.diagnostics.trim().is_empty() {
-                            out.write_span(
+                            out.write_span(InspectRole::Text, format_args!("\n"));
+                            out.write_line(
                                 InspectRole::Diagnostic,
-                                format_args!(
-                                    "\n  cargo asm diagnostics:\n{}\n",
-                                    output.diagnostics
-                                ),
+                                format_args!("  cargo asm diagnostics:"),
+                            );
+                            out.write_line(
+                                InspectRole::ExternalDiagnostic,
+                                format_args!("{}", output.diagnostics),
                             );
                         }
                         return Ok(out);
                     }
-                    Ok(_) => out.write_span(
+                    Ok(_) => out.write_line(
                         InspectRole::Diagnostic,
                         format_args!(
-                            "  cargo asm output could not be verified against the selected body\n"
+                            "  cargo asm output could not be verified against the selected body"
                         ),
                     ),
-                    Err(error) => out.write_span(
-                        InspectRole::Diagnostic,
-                        format_args!(
-                            "  {error}\n  Hint: cargo install cargo-show-asm --features disasm\n"
-                        ),
-                    ),
+                    Err(error) => {
+                        out.write_line(InspectRole::Diagnostic, format_args!("  {error}"));
+                        out.write_line(
+                            InspectRole::Diagnostic,
+                            format_args!("  Hint: cargo install cargo-show-asm --features disasm"),
+                        );
+                    }
                 }
             }
         }
@@ -797,12 +809,13 @@ fn inspect_with_bridge(
             out.plain_text()
         ));
     }
-    out.write_span(
+    out.write_line(
         InspectRole::Heading,
         format_args!(
-            "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n\n"
+            "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image)."
         ),
     );
+    out.write_span(InspectRole::Text, format_args!("\n"));
     annotated_disassembly(&mut out, image, function, opts.audit.fma_window)?;
     Ok(out)
 }
@@ -968,7 +981,7 @@ fn annotated_disassembly(
             CallAbi::Unknown => summary.push_str(" | ABI unknown"),
         }
     }
-    out.write_span(InspectRole::Comment, format_args!("{summary}\n"));
+    out.write_line(InspectRole::Comment, format_args!("{summary}"));
     let mut text = String::new();
     for (instr, annotation) in instructions.iter().zip(annotations) {
         let offset = usize::try_from(
@@ -988,9 +1001,9 @@ fn annotated_disassembly(
             )
             .ok_or("instruction bytes outside span")?;
         if annotation.block_start {
-            out.write_span(
+            out.write_line(
                 InspectRole::BlockLabel,
-                format_args!("  .L{:x}:\n", instr.ip()),
+                format_args!("  .L{:x}:", instr.ip()),
             );
         }
         let hex = bytes
@@ -1730,6 +1743,41 @@ mod tests {
                 && output.contains("ret")
                 && output.contains("Peak Vec=0")
         );
+        let hostile_error = "bridge failed\n[FMA3]\u{1b}[2J\n";
+        let document = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+            Err(hostile_error.into())
+        })
+        .unwrap();
+        let spans: Vec<_> = document.spans().collect();
+        let diagnostic = spans
+            .iter()
+            .position(|(role, text)| {
+                *role == InspectRole::Diagnostic && text.contains(hostile_error)
+            })
+            .unwrap();
+        assert_eq!(spans[diagnostic + 1], (InspectRole::Text, "\n"));
+        let rendered = crate::audit::render::inspection_document(&document).into_text(false);
+        assert!(rendered.contains(concat!(
+            r"  bridge failed\n[FMA3]\u{1b}[2J\n",
+            "\n  Hint: cargo install cargo-show-asm --features disasm\n"
+        )));
+        assert!(!rendered.contains("\n[FMA3]"));
+        assert!(rendered.contains("\n  [Option A Fallback]"));
+
+        let document = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+            Ok(BridgeOutput {
+                assembly: assembly.into(),
+                diagnostics: "first diagnostic\nsecond\u{1b}[2J\n".into(),
+            })
+        })
+        .unwrap();
+        let rendered = crate::audit::render::inspection_document(&document).into_text(false);
+        assert!(rendered.contains(concat!(
+            "\n  cargo asm diagnostics:\nfirst diagnostic\n",
+            r"second\u{1b}[2J",
+            "\n\n"
+        )));
+        assert!(!rendered.contains('\x1b'));
         for assembly in [
             "140001001: c3  ret\n",
             "140001000: 90  nop\n",

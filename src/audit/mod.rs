@@ -602,22 +602,16 @@ fn audit_output_with_options(
         }
         let function = inspect::resolve_query(&ranked, report.image_base, query)?;
         if config.inspect.is_some() {
-            // The legacy formatter joins structural newlines and inline values
-            // into one string. Escape all newlines when those values can supply one.
+            // Errors still arrive as flattened strings. Successful inspection
+            // uses typed spans and preserves structural newlines independently.
             let preserve_newlines = !function.short_name.contains('\n')
                 && !config.mcpu.contains('\n')
                 && ![Some(path), config.fma_obj.as_deref()]
                     .into_iter()
                     .flatten()
                     .any(|value| value.to_string_lossy().contains('\n'));
-            return inspect::inspect_function(path, &image, function, &inspect_options(config))
-                .map(|text| {
-                    let text = safe_legacy_output(text, preserve_newlines);
-                    (
-                        options.text(render::inspection_document(&text, function)),
-                        Ok(()),
-                    )
-                })
+            return inspect::inspect_document(path, &image, function, &inspect_options(config))
+                .map(|document| (options.text(render::inspection_document(&document)), Ok(())))
                 .map_err(|error| safe_legacy_output(error, preserve_newlines));
         }
         let region = mca::select_region(function_span(&image, function)?)?;
@@ -991,6 +985,66 @@ mod tests {
     }
 
     #[test]
+    fn native_inspection_styles_diagnostics_and_fallback_independently() {
+        let base = 0x1_4000_0000;
+        let start = base + 0x10;
+        let code = [0xc5, 0xf8, 0x59, 0xc1, 0xc5, 0xf8, 0x58, 0xd8, 0xc3];
+        let config = AuditConfig::default();
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        for (path, name) in [
+            ("program.exe", "math::rotate"),
+            ("program\n[SPILL].exe", "math::rotate\n[FMA3]\u{1b}[2J"),
+        ] {
+            let image = model::LoadedImage {
+                format: model::BinaryFormat::Pe64,
+                abi: model::CallAbi::Win64,
+                image_base: base,
+                native_symbols: [(start, name.to_owned()), (base + 0x20, name.to_owned())].into(),
+                functions: vec![model::FunctionSpan {
+                    start_va: start,
+                    end_va: start + code.len() as u64,
+                    bytes: code.to_vec(),
+                    raw_name: Some(name.to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let report = analyze::analyze_image(&image, &config).unwrap();
+            let function = inspect::resolve_query(&[&report.functions[0]], base, "0x10").unwrap();
+            // The duplicate native symbol forces the bridge preflight to
+            // reject the selector before reading a file or spawning cargo.
+            let binary = Path::new(path);
+            let document =
+                inspect::inspect_document(binary, &image, function, &inspect_options(&config))
+                    .unwrap();
+            let plain = render::inspection_document(&document).into_text(false);
+            let colored = render::inspection_document(&document).into_text(true);
+            assert_eq!(sgr.replace_all(&colored, ""), plain);
+            if !name.contains('\n') {
+                let legacy =
+                    inspect::inspect_function(binary, &image, function, &inspect_options(&config))
+                        .unwrap();
+                assert_eq!(plain, legacy);
+            } else {
+                assert!(plain.contains(r"program\n[SPILL].exe"));
+                assert!(plain.contains(r"math::rotate\n[FMA3]\u{1b}[2J"));
+                assert!(!plain.contains("\n[FMA3]"));
+                assert!(!plain.contains("\n[SPILL]"));
+                assert!(!plain.contains('\x1b'));
+                assert!(!colored.contains("\x1b[32m [FMA3]"));
+            }
+            assert!(plain.contains("rva=0x000010 | origin=Native"));
+            let diagnostic = plain.find("also matches a symbol at RVA 0x20").unwrap();
+            let fallback = plain.find("[Option A Fallback]").unwrap();
+            assert!(diagnostic < fallback);
+            assert!(colored.contains("\x1b[33m  cargo asm selector"));
+            assert!(colored.contains("\x1b[1;34m  [Option A Fallback]"));
+            assert!(colored.contains("\x1b[2m    0x0000000140000010  \x1b[0m"));
+            assert!(colored.contains("\x1b[33m [UNFUSED-FMA]\x1b[0m"));
+        }
+    }
+
+    #[test]
     fn replay_generated_rvas_through_cli_dispatch_with_duplicate_jit_names() {
         let path = std::env::temp_dir().join(format!(
             "cargo-fma-replay-{}-{}.asm",
@@ -1049,6 +1103,8 @@ mod tests {
         let sgr = regex::Regex::new(r"\x1b\[[0-9;]+m").unwrap();
         assert!(colored.starts_with("\x1b[1;34m=== cargo-fma audit --inspect:"));
         assert!(colored.contains("\x1b[2m    0x0000000000001020  \x1b[0m"));
+        assert!(colored.contains("\x1b[1;34m  [Option A Fallback]"));
+        assert!(colored.contains("\x1b[1;36m  .L1020:\x1b[0m"));
         assert_eq!(sgr.replace_all(&colored, ""), plain);
         assert!(
             plain.contains(r"Other.Type:Update\u{202e}\u{9b}4m"),

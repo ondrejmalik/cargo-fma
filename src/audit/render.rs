@@ -1,3 +1,4 @@
+use super::inspect::{AnnotationTag, InspectDocument, InspectRole};
 use super::model::diff::{CountDelta, DiffReport, MatchTier};
 use super::model::{
     AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, DbgHelpConfig, Encoding,
@@ -5,8 +6,8 @@ use super::model::{
     RegisterPressure, SimdAggregate, SimdWidth, SortKey, SymbolOrigin,
 };
 use super::presentation::{
-    ActionTarget, Document, FunctionTarget, Layout, Style, has_terminal_controls, safe_inline,
-    text_width, truncate_middle,
+    ActionTarget, Document, FunctionTarget, Layout, Style, has_terminal_controls, safe_block,
+    safe_inline, text_width, truncate_middle,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -902,100 +903,49 @@ fn report_heading(out: &mut Document<'_>, layout: Layout, subject: &str, detail:
     }
 }
 
-/// Adapt the sanitized legacy inspection output until the inspection producer
-/// can emit typed spans. The selected function already supplies its identity.
-pub(super) fn inspection_document(text: &str, function: &FunctionReport) -> Document<'static> {
-    const HEADING: &str = "=== cargo-fma audit --inspect:";
-    const BRIDGE: &str = "  [Option A] Spawning: ";
-    const FALLBACK: &str =
-        "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n\n";
-
+/// Render the inspector's typed roles directly. Only the producer determines
+/// which text represents an annotation; symbol and diagnostic text cannot
+/// masquerade as an instruction tag.
+pub(super) fn inspection_document(document: &InspectDocument) -> Document<'static> {
     let mut out = Document::default();
-    let Some((heading, body)) = text.split_once('\n') else {
-        // A newline in an inline argument causes the caller to escape all
-        // newlines. Style the fixed prefix without interpreting the rest.
-        if let Some(rest) = text.strip_prefix(HEADING) {
-            out.span(Style::Heading, None, format_args!("{HEADING}"));
-            let _ = out.write_str(rest);
-        } else {
-            let _ = out.write_str(text);
-        }
-        return out;
-    };
-    if let Some((title, detail)) = heading.rsplit_once(" (rva=") {
-        out.span(Style::Heading, None, format_args!("{title}"));
-        out.span(Style::Muted, None, format_args!(" (rva={detail}"));
-    } else {
-        out.span(Style::Heading, None, format_args!("{heading}"));
-    }
-    let _ = out.write_char('\n');
-
-    if let Some(annotated) = body.strip_prefix(FALLBACK) {
-        out.span(Style::Label, None, format_args!("{}", FALLBACK.trim_end()));
-        let _ = out.write_str("\n\n");
-        let name = safe_inline(&function.short_name);
-        if let Some(summary) = annotated
-            .strip_prefix("  ")
-            .and_then(|line| line.strip_prefix(name.as_ref()))
-            .and_then(|line| line.strip_prefix(':'))
-        {
-            let _ = out.write_str("  ");
-            out.span(
-                name_style(function.symbol_origin),
-                None,
-                format_args!("{name}:"),
-            );
-            let (metrics, listing) = summary.split_once('\n').unwrap_or((summary, ""));
-            out.span(Style::Muted, None, format_args!("{metrics}"));
-            if summary.contains('\n') {
-                let _ = out.write_char('\n');
+    for (role, text) in document.spans() {
+        let style = match role {
+            InspectRole::Text | InspectRole::Instruction | InspectRole::ExternalAssembly => {
+                Style::Plain
             }
-            for line in listing.split_inclusive('\n') {
-                inspection_instruction(&mut out, line);
-            }
+            InspectRole::Heading => Style::Heading,
+            InspectRole::Symbol(origin) => name_style(origin),
+            InspectRole::BlockLabel | InspectRole::LoopDepth => Style::Label,
+            InspectRole::Address | InspectRole::Bytes | InspectRole::Comment => Style::Muted,
+            InspectRole::Command => Style::Emphasis,
+            InspectRole::Diagnostic | InspectRole::ExternalDiagnostic => Style::Warning,
+            InspectRole::Annotation(tag) => match tag {
+                AnnotationTag::UnfusedFma
+                | AnnotationTag::DivSqrt
+                | AnnotationTag::GprVecTransfer
+                | AnnotationTag::Spill
+                | AnnotationTag::FoldedSpill
+                | AnnotationTag::SseAvxHazard => Style::Warning,
+                AnnotationTag::Fma3 | AnnotationTag::V3 => Style::Positive,
+                AnnotationTag::Evex => Style::Label,
+                AnnotationTag::Prologue | AnnotationTag::Epilogue | AnnotationTag::ZeroIdiom => {
+                    Style::Muted
+                }
+            },
+        };
+        // The producer emits structural separators as separate Text spans.
+        // Only explicitly multiline external output can preserve its newlines.
+        let safe = if matches!(
+            role,
+            InspectRole::Text | InspectRole::ExternalAssembly | InspectRole::ExternalDiagnostic
+        ) {
+            safe_block(text)
         } else {
-            let _ = out.write_str(annotated);
-        }
-    } else if let Some(rest) = body.strip_prefix(BRIDGE) {
-        out.span(Style::Label, None, format_args!("{BRIDGE}"));
-        // The bridge may return arbitrary assembly or diagnostics.
-        let _ = out.write_str(rest);
-    } else {
-        let _ = out.write_str(body);
+            safe_inline(text)
+        };
+        out.span(style, None, format_args!("{safe}"));
     }
     out
-}
-
-fn inspection_instruction(out: &mut Document<'_>, line: &str) {
-    let Some((address, remaining)) = line
-        .strip_prefix("    0x")
-        .and_then(|text| text.split_once("  "))
-        .filter(|(address, _)| {
-            address.len() == 16 && address.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-    else {
-        let _ = out.write_str(line);
-        return;
-    };
-    out.span(Style::Muted, None, format_args!("    0x{address}  "));
-    // Data comments may contain user-supplied strings with bracketed text.
-    let (instruction, comment) = remaining
-        .split_once(" #")
-        .map_or((remaining, None), |(asm, comment)| (asm, Some(comment)));
-    for token in instruction.split_inclusive(' ') {
-        let style = match token.trim_end() {
-            "[UNFUSED-FMA]" | "[SSE-AVX-HAZARD]" | "[SPILL]" | "[FOLDED-SPILL]" | "[DIV/SQRT]" => {
-                Style::Warning
-            }
-            "[FMA3]" | "[V3]" => Style::Positive,
-            "[ZERO-IDIOM]" => Style::Muted,
-            _ => Style::Plain,
-        };
-        out.span(style, None, format_args!("{token}"));
-    }
-    if let Some(comment) = comment {
-        out.span(Style::Muted, None, format_args!(" #{comment}"));
-    }
 }
 
 #[cfg(test)]
