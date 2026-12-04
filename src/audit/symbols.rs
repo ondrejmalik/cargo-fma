@@ -38,15 +38,21 @@ pub(super) fn resolve_symbols(
     // The analyzer can discard or reorder reports; use the original span at its VA.
     let spans: BTreeMap<_, _> = image.functions.iter().map(|s| (s.start_va, s)).collect();
     #[cfg(windows)]
-    let inferred = if let Some(dll) = &options.dbghelp {
+    let (inferred, diagnostics) = if let Some(dll) = &options.dbghelp {
         let unresolved = report.functions.iter().filter_map(|f| {
             let span = spans.get(&f.start_va).copied();
             (native_name(image, span, f.start_va).is_none() && !pdb.contains_key(&f.start_va))
                 .then_some(f.start_va)
         });
-        windows::resolve(path, image, dll, options, unresolved)?
+        let mut diagnostics = windows::Diagnostics::default();
+        let inferred = windows::resolve(path, image, dll, options, unresolved, &mut diagnostics)
+            .inspect_err(|_| {
+                diagnostics.report_queries(path, options);
+                eprintln!("warning: DbgHelp resolution failed for {path:?}");
+            })?;
+        (inferred, Some(diagnostics))
     } else {
-        Names::new()
+        (Names::new(), None)
     };
     #[cfg(not(windows))]
     let inferred = Names::new();
@@ -59,6 +65,11 @@ pub(super) fn resolve_symbols(
             &pdb,
             &inferred,
         );
+    }
+    #[cfg(windows)]
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.report_queries(path, options);
+        diagnostics.report_coverage(&report.functions);
     }
     Ok(())
 }
@@ -398,18 +409,24 @@ fn collect_pdb(
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use libloading::Library;
+    use libloading::os::windows::Library;
     use std::{
-        ffi::c_void,
+        error::Error as _,
+        ffi::{OsString, c_void},
         mem::size_of,
-        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+            io::AsRawHandle,
+        },
         ptr,
     };
     use windows_sys::Win32::{
         Foundation::{FreeLibrary, HANDLE, HMODULE},
         System::{
             LibraryLoader::{
-                DONT_RESOLVE_DLL_REFERENCES, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
+                DONT_RESOLVE_DLL_REFERENCES, GetModuleFileNameW, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+                LoadLibraryExW,
             },
             Threading::GetCurrentProcess,
         },
@@ -442,7 +459,7 @@ mod windows {
     }
 
     #[link(name = "kernel32")]
-    // SAFETY: declaration matches the Windows SDK GetFileInformationByHandleEx ABI.
+    // SAFETY: declarations match the Windows SDK ABIs.
     unsafe extern "system" {
         fn GetFileInformationByHandleEx(
             file: HANDLE,
@@ -450,6 +467,7 @@ mod windows {
             info: *mut c_void,
             size: u32,
         ) -> i32;
+        fn GetSystemDirectoryW(path: *mut u16, size: u32) -> u32;
     }
 
     fn file_identity(file: &File) -> Result<FileIdInfo, String> {
@@ -470,18 +488,18 @@ mod windows {
         Ok(info)
     }
 
+    fn open_for_reading(path: &Path) -> Result<File, String> {
+        // Deny deletion and writes while the provider and target are in use.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(path)
+            .map_err(|e| format!("DbgHelp {path:?}: {e}"))
+    }
+
     fn distinct_files(provider: &Path, binary: &Path) -> Result<(File, File), String> {
-        // Share reads only while the DLL is loaded and the image is mapped;
-        // deny deletion/writes so these identities cannot be swapped out.
-        let open = |path: &Path| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1) // FILE_SHARE_READ
-                .open(path)
-                .map_err(|e| format!("DbgHelp {}: {e}", path.display()))
-        };
-        let provider_file = open(provider)?;
-        let binary_file = open(binary)?;
+        let provider_file = open_for_reading(provider)?;
+        let binary_file = open_for_reading(binary)?;
         if file_identity(&provider_file)? == file_identity(&binary_file)? {
             return Err("DbgHelp provider must not be the audited target".into());
         }
@@ -489,6 +507,125 @@ mod windows {
     }
 
     const MAX_NAME: usize = 2048;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct QueryTally {
+        queried: usize,
+        resolved: usize,
+        rejected_displacement: usize,
+        failed: usize,
+        invalid: usize,
+        invalid_addresses: usize,
+    }
+
+    impl QueryTally {
+        fn query_address(&mut self, address: u64, image_base: u64, base: u64) -> Option<u64> {
+            let query = address
+                .checked_sub(image_base)
+                .and_then(|rva| base.checked_add(rva));
+            if query.is_none() {
+                self.invalid_addresses += 1;
+            }
+            query
+        }
+
+        fn record(&mut self, ok: bool, displacement: u64, fuzzy: bool, len: usize) -> bool {
+            self.queried += 1;
+            if !ok {
+                self.failed += 1;
+            } else if !fuzzy && displacement != 0 {
+                self.rejected_displacement += 1;
+            } else if !(1..MAX_NAME).contains(&len) {
+                self.invalid += 1;
+            } else {
+                self.resolved += 1;
+                return true;
+            }
+            false
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct SymbolCoverage {
+        native: usize,
+        pdb: usize,
+        dbghelp: usize,
+        ryu_jit: usize,
+        synthetic: usize,
+    }
+
+    impl SymbolCoverage {
+        fn count(functions: &[FunctionReport]) -> Self {
+            let mut coverage = Self::default();
+            for f in functions {
+                match f.symbol_origin {
+                    SymbolOrigin::Native => coverage.native += 1,
+                    SymbolOrigin::Pdb => coverage.pdb += 1,
+                    SymbolOrigin::DbgHelp => coverage.dbghelp += 1,
+                    SymbolOrigin::RyuJit => coverage.ryu_jit += 1,
+                    SymbolOrigin::Synthetic => coverage.synthetic += 1,
+                }
+            }
+            coverage
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Diagnostics {
+        provider: Option<PathBuf>,
+        queries: QueryTally,
+    }
+
+    impl Diagnostics {
+        pub(super) fn report_queries(&self, binary: &Path, options: &SymbolOptions) {
+            let provider = self
+                .provider
+                .as_ref()
+                .map_or_else(|| "unavailable".to_owned(), |path| format!("{path:?}"));
+            let mapping = if options.dbghelp_no_map {
+                "no-map"
+            } else {
+                "mapped"
+            };
+            let matching = if options.dbghelp_fuzzy {
+                "fuzzy"
+            } else {
+                "exact"
+            };
+            let q = &self.queries;
+            eprintln!(
+                "DbgHelp target={binary:?} provider={provider} mode={mapping}/{matching} queried={} resolved={} rejected_nonzero_displacement={} failed={} invalid={} invalid_addresses={}",
+                q.queried,
+                q.resolved,
+                q.rejected_displacement,
+                q.failed,
+                q.invalid,
+                q.invalid_addresses
+            );
+        }
+
+        pub(super) fn report_coverage(&self, functions: &[FunctionReport]) {
+            let coverage = SymbolCoverage::count(functions);
+            eprintln!(
+                "DbgHelp symbol origins total={} native={} pdb={} dbghelp={} ryu_jit={} synthetic={}",
+                functions.len(),
+                coverage.native,
+                coverage.pdb,
+                coverage.dbghelp,
+                coverage.ryu_jit,
+                coverage.synthetic
+            );
+            if coverage.dbghelp == 0 {
+                if self.queries.queried == 0 && self.queries.invalid_addresses == 0 {
+                    eprintln!(
+                        "warning: DbgHelp supplied zero inferred names (no functions needed a lookup)"
+                    );
+                } else {
+                    eprintln!("warning: DbgHelp supplied zero inferred names");
+                }
+            }
+        }
+    }
 
     // SYMBOL_INFOW has a trailing flexible buffer (Name[1] in the SDK).
     // The one-element form supplies SizeOfStruct; the larger form provides
@@ -561,42 +698,88 @@ mod windows {
     fn wide(path: &Path) -> Result<Vec<u16>, String> {
         let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
         if units.contains(&0) {
-            return Err(format!("path contains NUL: {}", path.display()));
+            return Err(format!("DbgHelp path contains NUL: {path:?}"));
         }
         units.push(0);
         Ok(units)
     }
 
+    fn system_directory() -> Option<PathBuf> {
+        let mut path = [0; 260];
+        // SAFETY: path is a writable UTF-16 buffer with the supplied capacity.
+        let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if (1..path.len()).contains(&len) {
+            return Some(OsString::from_wide(&path[..len]).into());
+        }
+        None
+    }
+
+    fn find_provider(
+        cwd: &Path,
+        binary: &Path,
+        executable: Option<&Path>,
+        path_dirs: impl IntoIterator<Item = PathBuf>,
+        system_dir: Option<PathBuf>,
+        mut is_file: impl FnMut(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        [
+            Some(cwd),
+            binary.parent(),
+            executable.and_then(Path::parent),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .chain(path_dirs)
+        .chain(system_dir)
+        .map(|dir| dir.join("dbghelp.dll"))
+        .find(|path| is_file(path))
+    }
+
+    fn canonicalize(path: &Path) -> Result<PathBuf, String> {
+        std::fs::canonicalize(path).map_err(|e| format!("DbgHelp {path:?}: {e}"))
+    }
+
     fn dll_path(binary: &Path, requested: &DbgHelpPath) -> Result<PathBuf, String> {
         if let DbgHelpPath::Explicit(path) = requested {
-            // Resolve relative explicit paths to an absolute filename to avoid
-            // invoking Windows' implicit DLL search order.
-            return std::fs::canonicalize(path)
-                .map_err(|e| format!("DbgHelp {}: {e}", path.display()));
+            // An explicit path bypasses discovery and the implicit loader search order.
+            return canonicalize(path);
         }
         let cwd = std::env::current_dir().map_err(|e| format!("DbgHelp CWD: {e}"))?;
-        let mut dirs = vec![
-            cwd,
-            binary
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf(),
-        ];
-        if let Some(path) = std::env::var_os("PATH") {
-            dirs.extend(std::env::split_paths(&path));
-        }
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            dirs.push(PathBuf::from(root).join("System32"));
-        }
-        dirs.into_iter()
-            .map(|dir| dir.join("dbghelp.dll"))
-            .find(|path| path.is_file())
+        let executable = std::env::current_exe().ok();
+        let path = std::env::var_os("PATH");
+        find_provider(
+            &cwd,
+            binary,
+            executable.as_deref(),
+            path.as_ref().into_iter().flat_map(std::env::split_paths),
+            system_directory(),
+            |candidate| candidate.is_file(),
+        )
             .ok_or_else(|| {
-                "dbghelp.dll not found in CWD, binary directory, PATH or System32".to_owned()
+                "dbghelp.dll not found in CWD, target directory, cargo-fma executable directory, PATH or System32".to_owned()
             })
-            .and_then(|path| {
-                std::fs::canonicalize(&path).map_err(|e| format!("DbgHelp {}: {e}", path.display()))
-            })
+            .and_then(|path| canonicalize(&path))
+    }
+
+    fn loaded_provider_path(module: HMODULE) -> Result<PathBuf, String> {
+        let mut path = vec![0; 260];
+        loop {
+            // SAFETY: module is kept loaded by the caller and path is writable
+            // for the supplied number of UTF-16 code units.
+            let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) }
+                as usize;
+            if len == 0 {
+                return Err(win_error("GetModuleFileNameW"));
+            }
+            if len < path.len() {
+                return canonicalize(&PathBuf::from(OsString::from_wide(&path[..len])));
+            }
+            if path.len() == 32_768 {
+                return Err("DbgHelp loaded provider path exceeds the Windows path limit".into());
+            }
+            path.resize((path.len() * 2).min(32_768), 0);
+        }
     }
 
     fn win_error(operation: &str) -> String {
@@ -609,6 +792,7 @@ mod windows {
         requested: &DbgHelpPath,
         options: &SymbolOptions,
         addresses: impl Iterator<Item = u64>,
+        diagnostics: &mut Diagnostics,
     ) -> Result<Names, String> {
         if image.format != BinaryFormat::Pe64 {
             return Err("--dbghelp requires a PE64 binary".into());
@@ -617,29 +801,51 @@ mod windows {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = LOCK.lock().map_err(|_| "DbgHelp session lock poisoned")?;
         let dll = dll_path(binary, requested)?;
-        let binary = std::fs::canonicalize(binary).map_err(|e| format!("DbgHelp target: {e}"))?;
-        let _files = distinct_files(&dll, &binary)?;
-        // SAFETY: the user selected this DbgHelp provider (or requested its
-        // documented search order). Only this provider is loaded as code.
-        // The analyzed PE itself is always mapped as a non-executable resource.
-        let library = unsafe { Library::new(&dll) };
-        let library = library.map_err(|e| format!("DbgHelp {}: {e}", dll.display()))?;
+        let binary = canonicalize(binary)?;
+        let (provider_file, _binary_file) = distinct_files(&dll, &binary)?;
+        // SAFETY: --dbghelp opts in to executing the selected provider.
+        // The guarded file identities rule out loading a direct target alias.
+        let library = unsafe { Library::new(&dll) }.map_err(|e| {
+            let detail = e
+                .source()
+                .map_or_else(|| e.to_string(), ToString::to_string);
+            format!("DbgHelp could not load provider {dll:?}: {detail}")
+        })?;
+        let module = library.into_raw();
+        // SAFETY: into_raw transferred ownership of the live library to this
+        // scope. Restore the RAII guard before any operations that can fail.
+        let library = unsafe { Library::from_raw(module) };
+        let loaded_path = diagnostics
+            .provider
+            .insert(loaded_provider_path(module as HMODULE)?)
+            .as_path();
+        if loaded_path != dll
+            && file_identity(&open_for_reading(loaded_path)?)? != file_identity(&provider_file)?
+        {
+            return Err(format!(
+                "DbgHelp loaded provider {loaded_path:?} instead of {dll:?}"
+            ));
+        }
         // SAFETY: these names and signatures match the DbgHelp SDK ABI; the
         // library remains alive for all calls and the cleanup guard.
         let (initialize, cleanup, load, from_addr) = unsafe {
             (
                 *library
                     .get::<SymInitialize>(b"SymInitializeW\0")
-                    .map_err(|e| e.to_string())?,
-                *library
-                    .get::<SymCleanup>(b"SymCleanup\0")
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| {
+                        format!("DbgHelp provider {loaded_path:?} is missing SymInitializeW: {e}")
+                    })?,
+                *library.get::<SymCleanup>(b"SymCleanup\0").map_err(|e| {
+                    format!("DbgHelp provider {loaded_path:?} is missing SymCleanup: {e}")
+                })?,
                 *library
                     .get::<SymLoadModule>(b"SymLoadModuleExW\0")
-                    .map_err(|e| e.to_string())?,
-                *library
-                    .get::<SymFromAddr>(b"SymFromAddrW\0")
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| {
+                        format!("DbgHelp provider {loaded_path:?} is missing SymLoadModuleExW: {e}")
+                    })?,
+                *library.get::<SymFromAddr>(b"SymFromAddrW\0").map_err(|e| {
+                    format!("DbgHelp provider {loaded_path:?} is missing SymFromAddrW: {e}")
+                })?,
             )
         };
         let image_path = wide(&binary)?;
@@ -705,9 +911,9 @@ mod windows {
         }
         let mut result = Names::new();
         for address in addresses {
-            let Some(query) = address
-                .checked_sub(image.image_base)
-                .and_then(|rva| base.checked_add(rva))
+            let Some(query) = diagnostics
+                .queries
+                .query_address(address, image.image_base, base)
             else {
                 continue;
             };
@@ -723,18 +929,94 @@ mod windows {
                     (&mut symbol as *mut SymbolInfo<MAX_NAME>).cast(),
                 )
             };
-            if ok == 0 || (!options.dbghelp_fuzzy && displacement != 0) {
-                continue;
-            }
             let len = symbol.name_len as usize;
-            if len > 0 && len < MAX_NAME {
+            if diagnostics
+                .queries
+                .record(ok != 0, displacement, options.dbghelp_fuzzy, len)
+            {
                 let name = String::from_utf16_lossy(&symbol.name[..len]);
-                if !name.is_empty() {
-                    result.insert(address, name);
-                }
+                result.insert(address, name);
             }
         }
         Ok(result)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn provider_search_precedence() {
+        let dirs = ["cwd", "target", "fma", "path1", "path2", "system32"];
+        let providers = dirs.map(|dir| Path::new(dir).join("dbghelp.dll"));
+        let binary = Path::new("target").join("target.exe");
+        let executable = Path::new("fma").join("cargo-fma.exe");
+        for first in 0..=providers.len() {
+            let mut visited = Vec::new();
+            let result = find_provider(
+                Path::new("cwd"),
+                &binary,
+                Some(&executable),
+                [PathBuf::from("path1"), PathBuf::from("path2")],
+                Some("system32".into()),
+                |candidate| {
+                    visited.push(candidate.to_path_buf());
+                    providers[first..].iter().any(|path| path == candidate)
+                },
+            );
+            assert_eq!(result.as_ref(), providers.get(first));
+            assert_eq!(visited, providers[..(first + 1).min(providers.len())]);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lookup_tally_preserves_exact_and_fuzzy_matching() {
+        let mut tally = QueryTally::default();
+        assert_eq!(tally.query_address(0x1020, 0x1000, 0x2000), Some(0x2020));
+        assert_eq!(tally.query_address(0xfff, 0x1000, 0x2000), None);
+        assert_eq!(tally.query_address(0x1020, 0x1000, u64::MAX), None);
+        assert!(tally.record(true, 0, false, 1));
+        assert!(!tally.record(true, 16, false, 1));
+        assert!(tally.record(true, 16, true, MAX_NAME - 1));
+        assert!(!tally.record(false, 16, false, 0));
+        assert!(!tally.record(true, 0, false, 0));
+        assert!(!tally.record(true, 16, true, MAX_NAME));
+        assert_eq!(
+            tally,
+            QueryTally {
+                queried: 6,
+                resolved: 2,
+                rejected_displacement: 1,
+                failed: 1,
+                invalid: 2,
+                invalid_addresses: 2,
+            }
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn coverage_counts_final_symbol_origins() {
+        let functions = [
+            SymbolOrigin::Native,
+            SymbolOrigin::Pdb,
+            SymbolOrigin::DbgHelp,
+            SymbolOrigin::RyuJit,
+            SymbolOrigin::Synthetic,
+            SymbolOrigin::Synthetic,
+        ]
+        .map(|symbol_origin| FunctionReport {
+            symbol_origin,
+            ..Default::default()
+        });
+        assert_eq!(
+            SymbolCoverage::count(&functions),
+            SymbolCoverage {
+                native: 1,
+                pdb: 1,
+                dbghelp: 1,
+                ryu_jit: 1,
+                synthetic: 2,
+            }
+        );
     }
 
     #[cfg(test)]
