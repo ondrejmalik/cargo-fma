@@ -1,4 +1,5 @@
 mod analyze;
+mod interactive;
 mod loader;
 mod mca;
 #[expect(
@@ -11,6 +12,7 @@ mod render;
 mod symbols;
 
 use analyze::inspect;
+use interactive::{CommandOutcome, OwnedAction, OwnedDocument, Session};
 use model::{
     AuditConfig, DbgHelpConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth, SortKey,
 };
@@ -20,8 +22,9 @@ use presentation::{
 };
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use symbols::{DbgHelpPath, SymbolOptions};
 
 fn axis(value: &str) -> Result<MatrixAxis, String> {
@@ -60,13 +63,14 @@ fn sort_key(value: &str) -> Result<SortKey, String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OutputOptions {
     baseline: Option<PathBuf>,
     json: bool,
     color: ColorChoice,
     width: Option<usize>,
     expanded: bool,
+    interactive: bool,
     max_unfused: Option<u64>,
     max_hazards: Option<u64>,
 }
@@ -205,6 +209,10 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             }
             "--expanded" => {
                 output.expanded = true;
+                f
+            }
+            "--interactive" => {
+                output.interactive = true;
                 f
             }
             "--diff" => {
@@ -391,6 +399,9 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     if output.json && !config.diff && config.top.is_none() {
         config.top = Some(5);
     }
+    if output.interactive && (output.json || output.has_thresholds()) {
+        return Err("--interactive cannot be combined with --json or threshold gates".into());
+    }
     Ok((
         path.ok_or("usage: cargo fma audit <binary_or_object_path> [OPTIONS]")?,
         config,
@@ -403,8 +414,448 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, AuditConfig), String> {
     parse_cli(args).map(|(path, config, _)| (path, config))
 }
 
+// Completion follows the audit parser's actual option arity, including the
+// optional --dbghelp path and the two required --diff paths.
+const AUDIT_FLAGS: &[&str] = &[
+    "--scalar",
+    "--128",
+    "--256",
+    "--512",
+    "--mask",
+    "--packed",
+    "--fp",
+    "--int",
+    "--logic",
+    "--zero",
+    "--shuffle",
+    "--mov",
+    "--cvt",
+    "--arith",
+    "--compute",
+    "--no-zero",
+    "--no-mov",
+    "--reg",
+    "--mem",
+    "--load",
+    "--store",
+    "--spill",
+    "--leg",
+    "--vex",
+    "--evex",
+    "--isa",
+    "--matrix",
+    "--fma-window",
+    "--sym",
+    "--crate",
+    "--top",
+    "--sort",
+    "--pressure",
+    "--by-crate",
+    "--pdb",
+    "--dbghelp",
+    "--dbghelp-no-map",
+    "--dbghelp-fuzzy",
+    "--mca",
+    "--mca-detail",
+    "--mcpu",
+    "--cpu",
+    "--llvm-mca",
+    "--inspect",
+    "--asm",
+    "--fma-obj",
+    "--print-asm-cmds",
+    "--fast-mode-hint",
+    "--diff",
+    "--color",
+    "--width",
+    "--expanded",
+    "--json",
+    "--interactive",
+    "--fail-on-unfused",
+    "--fail-on-hazards",
+    "--help",
+    "-h",
+    "--",
+];
+const SORT_VALUES: &[&str] = &[
+    "insns",
+    "filtered",
+    "packed-fp",
+    "fma",
+    "unfused",
+    "spills",
+    "pressure",
+    "vex",
+    "legacy",
+    "hazards",
+    "fma-delta",
+    "unfused-delta",
+    "packed-fp-delta",
+    "spill-delta",
+    "insn-delta",
+    "pressure-delta",
+];
+const MATRIX_VALUES: &[&str] = &["width", "op", "mem", "enc"];
+
+fn value_arity(flag: &str) -> usize {
+    match flag {
+        "--diff" => 2,
+        "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort"
+        | "--mca-detail" | "--mcpu" | "--cpu" | "--llvm-mca" | "--inspect" | "--asm"
+        | "--fma-obj" | "--pdb" | "--color" | "--width" | "--fail-on-unfused"
+        | "--fail-on-hazards" => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct CompletionState<'a> {
+    pending: Option<(&'a str, usize)>,
+    optional_dbghelp: bool,
+    ambiguous_dbghelp: bool,
+    path: bool,
+    diff: bool,
+    end: bool,
+}
+
+fn completion_state(args: &[String]) -> CompletionState<'_> {
+    let mut state = CompletionState::default();
+    for arg in args {
+        if let Some((flag, remaining)) = state.pending {
+            state.pending = (remaining > 1).then_some((flag, remaining - 1));
+            if flag == "--diff" && remaining == 1 {
+                state.path = true;
+            }
+            continue;
+        }
+        if state.end {
+            state.path = true;
+            continue;
+        }
+        if state.optional_dbghelp {
+            state.optional_dbghelp = false;
+            if !arg.starts_with('-') {
+                if !state.path {
+                    state.path = true;
+                    state.ambiguous_dbghelp = true;
+                }
+                continue;
+            }
+        }
+        match arg.as_str() {
+            "--" => state.end = true,
+            "--dbghelp" => state.optional_dbghelp = true,
+            "--diff" => {
+                state.diff = true;
+                state.path = false;
+                state.ambiguous_dbghelp = false;
+                state.pending = Some(("--diff", 2));
+            }
+            flag if value_arity(flag) != 0 => {
+                state.pending = Some((flag, value_arity(flag)));
+            }
+            flag if !flag.starts_with('-') => {
+                state.path = true;
+                state.ambiguous_dbghelp = false;
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+fn complete_paths(prefix: &str) -> Vec<String> {
+    // Keep the spelling/separator the user typed. The returned values are raw
+    // arguments, not shell-escaped text.
+    let split = prefix
+        .rfind(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+        .map_or_else(
+            || {
+                if cfg!(windows) && prefix.as_bytes().get(1) == Some(&b':') {
+                    2
+                } else {
+                    0
+                }
+            },
+            |index| index + 1,
+        );
+    let (parent, leaf) = prefix.split_at(split);
+    let directory = if parent.is_empty() { "." } else { parent };
+    let separator = if parent.ends_with('/') {
+        '/'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let matches = if cfg!(windows) {
+            name.to_lowercase().starts_with(&leaf.to_lowercase())
+        } else {
+            name.starts_with(leaf)
+        };
+        if matches && !has_terminal_controls(name) {
+            let mut value = format!("{parent}{name}");
+            if entry.path().is_dir() {
+                value.push(separator);
+            }
+            values.push(value);
+        }
+    }
+    values.sort();
+    values
+}
+
+fn prefixed(values: &[&str], prefix: &str) -> Vec<String> {
+    values
+        .iter()
+        .filter(|value| value.starts_with(prefix))
+        .map(|value| (*value).to_owned())
+        .collect()
+}
+
+fn complete_value(flag: &str, prefix: &str, diff: bool) -> Vec<String> {
+    match flag {
+        "--sort" => SORT_VALUES
+            .iter()
+            .filter(|value| {
+                value.starts_with(prefix)
+                    && sort_key(value).is_ok_and(|key| is_delta_sort(key) == diff)
+            })
+            .map(|value| (*value).to_owned())
+            .collect(),
+        "--matrix" => MATRIX_VALUES
+            .iter()
+            .flat_map(|a| {
+                MATRIX_VALUES
+                    .iter()
+                    .filter(move |b| a != *b)
+                    .map(move |b| format!("{a},{b}"))
+            })
+            .filter(|value| value.starts_with(prefix))
+            .collect(),
+        "--isa" => prefixed(&["v1", "v2", "v3", "v4", "ext"], prefix),
+        "--color" => prefixed(&["auto", "always", "never"], prefix),
+        "--mcpu" | "--cpu" => prefixed(
+            &["znver2", "znver3", "znver4", "skylake", "haswell", "native"],
+            prefix,
+        ),
+        "--top" => prefixed(&["1", "5", "10", "20", "50"], prefix),
+        "--width" => prefixed(&["40", "80", "100", "120"], prefix),
+        "--fma-window" => prefixed(&["0", "1", "4", "8", "16"], prefix),
+        "--fail-on-unfused" | "--fail-on-hazards" => prefixed(&["0", "1", "5", "10"], prefix),
+        "--inspect" | "--asm" | "--mca-detail" => prefixed(&["#1", "#2", "0x0"], prefix),
+        "--diff" | "--pdb" | "--dbghelp" | "--fma-obj" | "--llvm-mca" => complete_paths(prefix),
+        _ => Vec::new(),
+    }
+}
+
+/// Return raw argument candidates for the current (last) token, including an
+/// empty prefix. Shell-specific quoting is handled by the completion caller.
+/// The first argument is the subcommand, e.g. ["audit", "--sort", "un"].
+pub fn complete_cli(args: &[String]) -> Vec<String> {
+    let Some((prefix, prior)) = args.split_last() else {
+        return vec!["audit".into()];
+    };
+    if prior.is_empty() {
+        return prefixed(&["audit"], prefix);
+    }
+    if prior[0] != "audit" {
+        return Vec::new();
+    }
+    let state = completion_state(&prior[1..]);
+    if let Some((flag, _)) = state.pending {
+        return complete_value(flag, prefix, state.diff);
+    }
+    if state.end {
+        return if state.path && !state.ambiguous_dbghelp {
+            Vec::new()
+        } else {
+            complete_paths(prefix)
+        };
+    }
+    if let Some((flag @ ("--color" | "--width"), value)) = prefix.split_once('=') {
+        return complete_value(flag, value, state.diff)
+            .into_iter()
+            .map(|value| format!("{flag}={value}"))
+            .collect();
+    }
+    let mut values = if prefix.is_empty() || prefix.starts_with('-') {
+        prefixed(AUDIT_FLAGS, prefix)
+    } else {
+        Vec::new()
+    };
+    if !prefix.starts_with('-')
+        && (!state.path || state.optional_dbghelp || state.ambiguous_dbghelp)
+    {
+        values.extend(complete_paths(prefix));
+    }
+    values.sort();
+    values.dedup();
+    values
+}
+
+// Prompt parsing is deliberately not shell evaluation. Backslashes are
+// ordinary path/regex characters. Quoted tokens allow spaces and doubled
+// quotes; #rank is never treated as a comment. No expansion or subprocesses.
+fn split_prompt(line: &str, partial: bool) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                if chars.peek() == Some(&delimiter) {
+                    chars.next();
+                    word.push(ch);
+                } else {
+                    quote = None;
+                }
+            } else if cfg!(windows)
+                && delimiter == '\''
+                && matches!(ch, '‘' | '’' | '‚' | '‛')
+                && chars.peek() == Some(&ch)
+            {
+                chars.next();
+                word.push(ch);
+            } else {
+                word.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else if !cfg!(windows) && ch == '\\' && chars.peek() == Some(&'\'') {
+            chars.next();
+            word.push('\'');
+            started = true;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            started = true;
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() && !partial {
+        return Err("unclosed quoted argument".into());
+    }
+    if started || partial {
+        args.push(word);
+    }
+    Ok(args)
+}
+
+fn strip_cargo_prefix(args: &[String]) -> &[String] {
+    match args {
+        [cargo, fma, rest @ ..] if cargo == "cargo" && fma == "fma" => rest,
+        [fma, rest @ ..] if matches!(fma.as_str(), "fma" | "cargo-fma") => rest,
+        _ => args,
+    }
+}
+
+fn prompt_quote(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"'))
+    {
+        let mut quoted = String::from("'");
+        for ch in value.chars() {
+            if ch == '\'' || (cfg!(windows) && matches!(ch, '‘' | '’' | '‚' | '‛')) {
+                quoted.push(ch);
+            }
+            quoted.push(ch);
+        }
+        quoted.push('\'');
+        quoted
+    } else {
+        value.to_owned()
+    }
+}
+
+fn complete_prompt(line: &str, diff: bool) -> Vec<String> {
+    let Ok(args) = split_prompt(line, true) else {
+        return Vec::new();
+    };
+    let stripped = strip_cargo_prefix(&args);
+    let Some((prefix, prior)) = stripped.split_last() else {
+        return Vec::new();
+    };
+    let values = match prior {
+        [] if !prefix.starts_with('-') => prefixed(
+            &[
+                "audit",
+                "inspect",
+                "mca-detail",
+                "preset",
+                "ls",
+                "back",
+                "help",
+                "quit",
+            ],
+            prefix,
+        ),
+        [cmd] if cmd == "preset" => prefixed(&["pressure", "matrix", "mca", "diff"], prefix),
+        [cmd, kind, rest @ ..] if cmd == "preset" && kind == "diff" && rest.len() < 2 => {
+            complete_paths(prefix)
+        }
+        [cmd] if cmd == "ls" => complete_paths(prefix),
+        [cmd] if matches!(cmd.as_str(), "inspect" | "mca-detail") => {
+            complete_value("--inspect", prefix, false)
+        }
+        [cmd, rest @ ..] if cmd == "audit" => {
+            let state = completion_state(rest);
+            if diff && !state.diff && !state.path && rest.last().is_some_and(|arg| arg == "--sort")
+            {
+                complete_value("--sort", prefix, true)
+            } else {
+                complete_cli(stripped)
+            }
+        }
+        _ if stripped.first().is_some_and(|arg| arg.starts_with('-')) => {
+            let state = completion_state(prior);
+            if diff && !state.diff && !state.path && prior.last().is_some_and(|arg| arg == "--sort")
+            {
+                complete_value("--sort", prefix, true)
+            } else {
+                let mut audit = vec!["audit".into()];
+                audit.extend_from_slice(stripped);
+                complete_cli(&audit)
+            }
+        }
+        _ => Vec::new(),
+    };
+    values
+        .into_iter()
+        .map(|value| {
+            args[..args.len() - 1]
+                .iter()
+                .map(|arg| prompt_quote(arg))
+                .chain(std::iter::once(prompt_quote(&value)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let (path, config, output) = parse_cli(args)?;
+    if output.interactive {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err("--interactive requires terminal input and output".into());
+        }
+        let mut session = AuditSession::new(&path, config, output)?;
+        interactive::run(&mut session)?;
+        return combine_mca_gate(Ok(()), session.failed_regions);
+    }
     run_audit(&path, &config, &output)
 }
 
@@ -437,6 +888,15 @@ fn load_report(
     }
     let image = loader::load_image(path, require_jit_footer)
         .map_err(|error| safe_legacy_output(error, !path.to_string_lossy().contains('\n')))?;
+    let report = analyze_loaded_image(path, &image, config)?;
+    Ok((image, report))
+}
+
+fn analyze_loaded_image(
+    path: &Path,
+    image: &model::LoadedImage,
+    config: &AuditConfig,
+) -> Result<model::AuditReport, String> {
     // The CFG pass is opt-in. Ranking by spills/pressure and rolling up spills
     // need it even when the user has not requested the pressure columns.
     let mut report = if !config.pressure && config.needs_pressure_analysis() {
@@ -444,13 +904,13 @@ fn load_report(
             pressure: true,
             ..config.clone()
         };
-        analyze::analyze_image(&image, &analysis_config)?
+        analyze::analyze_image(image, &analysis_config)?
     } else {
-        analyze::analyze_image(&image, config)?
+        analyze::analyze_image(image, config)?
     };
-    self::symbols::resolve_symbols(path, &image, &mut report, &symbol_options(config))?;
+    self::symbols::resolve_symbols(path, image, &mut report, &symbol_options(config))?;
     report.binary = path.to_path_buf();
-    Ok((image, report))
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -921,9 +1381,772 @@ fn run_audit(path: &Path, config: &AuditConfig, options: &OutputOptions) -> Resu
     presentation::write_output(std::io::stdout().lock(), &rendered, gate)
 }
 
+// The interactive session owns the audited bytes and report. View changes can
+// reuse them; navigation never substitutes a displayed name or rank for an RVA.
+struct LoadedAudit {
+    image: Arc<model::LoadedImage>,
+    report: model::AuditReport,
+    failures: McaFailures,
+}
+
+impl LoadedAudit {
+    fn prepare(
+        path: &Path,
+        config: &AuditConfig,
+        previous: Option<(&Self, &AuditConfig)>,
+    ) -> Result<Self, String> {
+        let (image, mut report) = if let Some((old, old_config)) =
+            previous.filter(|(old, _)| old.report.binary == path)
+        {
+            let image = Arc::clone(&old.image);
+            let report = if old_config.fma_window == config.fma_window
+                && old_config.diff == config.diff
+                && old_config.needs_pressure_analysis() == config.needs_pressure_analysis()
+                && symbol_options(old_config) == symbol_options(config)
+            {
+                old.report.clone()
+            } else {
+                analyze_loaded_image(path, &image, config)?
+            };
+            (image, report)
+        } else {
+            let (image, report) = load_report(path, config, false)?;
+            (Arc::new(image), report)
+        };
+        // A newly requested view/CPU must not advertise old MCA results.
+        for function in &mut report.functions {
+            function.mca = None;
+        }
+        Ok(Self {
+            image,
+            report,
+            failures: McaFailures::new(),
+        })
+    }
+
+    fn function(&self, rva: u64) -> Result<&model::FunctionReport, String> {
+        let va = self
+            .report
+            .image_base
+            .checked_add(rva)
+            .ok_or("function RVA overflows image address")?;
+        let mut matches = self.report.functions.iter().filter(|f| f.start_va == va);
+        let function = matches
+            .next()
+            .ok_or_else(|| format!("no audited function starts at RVA {rva:#x}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous audited function at RVA {rva:#x}"));
+        }
+        function_span(&self.image, function)?;
+        Ok(function)
+    }
+}
+
+struct AuditSession {
+    candidate: LoadedAudit,
+    baseline: Option<LoadedAudit>,
+    diff: Option<model::diff::DiffReport>,
+    config: AuditConfig,
+    options: OutputOptions,
+    cols: usize,
+    pages: Vec<(OwnedAction, OwnedDocument)>,
+    current: Option<usize>,
+    back: Vec<Option<usize>>,
+    failed_regions: usize,
+}
+
+impl AuditSession {
+    fn new(path: &Path, config: AuditConfig, options: OutputOptions) -> Result<Self, String> {
+        Self::prepare(path, config, options, None)
+    }
+
+    fn prepare(
+        path: &Path,
+        mut config: AuditConfig,
+        options: OutputOptions,
+        previous: Option<&Self>,
+    ) -> Result<Self, String> {
+        if options.json || options.has_thresholds() {
+            return Err("interactive mode cannot use JSON or threshold gates".into());
+        }
+        let old_image = |path: &Path| {
+            previous.and_then(|old| {
+                std::iter::once(&old.candidate)
+                    .chain(old.baseline.iter())
+                    .find(|side| side.report.binary == path)
+                    .map(|side| (side, &old.config))
+            })
+        };
+        // An interactive report needs a visible function list even when the
+        // ordinary audit would have displayed only a summary.
+        if !config.diff && config.effective_top().is_none() {
+            config.top = Some(5);
+        }
+        let mut candidate = LoadedAudit::prepare(path, &config, old_image(path))?;
+        let mut baseline = options
+            .baseline
+            .as_deref()
+            .map(|path| LoadedAudit::prepare(path, &config, old_image(path)))
+            .transpose()?;
+        let mut diff = None;
+        if let Some(base) = &mut baseline {
+            let mut comparison = model::diff::DiffReport::compare(&base.report, &candidate.report);
+            comparison.sort(config.diff_sort())?;
+            if config.mca {
+                let pairs = comparison
+                    .pairs
+                    .iter()
+                    .take(config.effective_top().unwrap_or(5));
+                let old: Vec<_> = pairs.clone().map(|p| p.baseline.start_va).collect();
+                let new: Vec<_> = pairs.map(|p| p.candidate.start_va).collect();
+                base.failures =
+                    populate_mca_addresses(&base.image, &mut base.report, &config, &old)?;
+                candidate.failures =
+                    populate_mca_addresses(&candidate.image, &mut candidate.report, &config, &new)?;
+                comparison = model::diff::DiffReport::compare(&base.report, &candidate.report);
+                comparison.sort(config.diff_sort())?;
+            }
+            diff = Some(comparison);
+        } else if config.mca {
+            candidate.failures = populate_mca(&candidate.image, &mut candidate.report, &config)?;
+        }
+        let failed_regions =
+            candidate.failures.len() + baseline.as_ref().map_or(0, |base| base.failures.len());
+        let inspect = config.inspect.take();
+        let detail = config.mca_detail.take();
+        let cols = previous.map_or_else(|| options.layout().width, |old| old.cols);
+        let mut session = Self {
+            candidate,
+            baseline,
+            diff,
+            config,
+            options,
+            cols,
+            pages: Vec::new(),
+            current: None,
+            back: Vec::new(),
+            failed_regions,
+        };
+        if let Some(query) = inspect {
+            session.navigate_query(&query, false)?;
+        } else if let Some(query) = detail {
+            session.navigate_query(&query, true)?;
+        }
+        Ok(session)
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::from_widths(
+            self.options.width,
+            Some(self.cols),
+            None,
+            self.options.expanded,
+        )
+    }
+
+    fn target(
+        &self,
+        action: &OwnedAction,
+    ) -> Result<(&LoadedAudit, &model::FunctionReport), String> {
+        let (binary, rva) = match action {
+            OwnedAction::Inspect { binary, rva } | OwnedAction::McaDetail { binary, rva, .. } => {
+                (binary, *rva)
+            }
+        };
+        let side = std::iter::once(&self.candidate)
+            .chain(self.baseline.iter())
+            .find(|side| &side.report.binary == binary)
+            .ok_or("action belongs to a different audited binary")?;
+        Ok((side, side.function(rva)?))
+    }
+
+    fn navigate_query(&mut self, query: &str, mca: bool) -> Result<(), String> {
+        if self.diff.is_some() && query.starts_with('#') {
+            return Err("diff rows have no ranks; select a candidate symbol or exact RVA".into());
+        }
+        let mut ranked = render::ranked_functions(&self.candidate.report, &self.config)?;
+        if query.starts_with('#')
+            && let Some(limit) = self.config.effective_top()
+        {
+            ranked.truncate(limit);
+        }
+        let function = inspect::resolve_query(&ranked, self.candidate.report.image_base, query)?;
+        let rva = function
+            .start_va
+            .checked_sub(self.candidate.report.image_base)
+            .ok_or("function VA precedes image base")?;
+        let binary = self.candidate.report.binary.clone();
+        let action = if mca {
+            OwnedAction::McaDetail {
+                binary,
+                rva,
+                mcpu: self.config.mcpu.clone(),
+            }
+        } else {
+            OwnedAction::Inspect { binary, rva }
+        };
+        self.activate(&action)
+    }
+
+    fn action_config(&self, action: &OwnedAction) -> Result<AuditConfig, String> {
+        let mut config = self.config.clone();
+        // These are detail views of one side, not a second diff invocation.
+        config.diff = false;
+        config.inspect = None;
+        config.mca_detail = None;
+        // A report modeled with --mca still has an ordinary disassembly
+        // action. The explicit MCA action runs the distinct detail mode.
+        config.mca = false;
+        if let OwnedAction::McaDetail { mcpu, .. } = action
+            && mcpu != &config.mcpu
+        {
+            return Err("action uses a different CPU model than the active audit".into());
+        }
+        Ok(config)
+    }
+
+    fn implicit_args(&self, args: &[String], single: bool) -> Vec<String> {
+        let mut result = Vec::new();
+        let path_arg = |path: &Path| {
+            if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+                Path::new(".").join(path).to_string_lossy().into_owned()
+            } else {
+                path.to_string_lossy().into_owned()
+            }
+        };
+        if !single && let Some(base) = &self.baseline {
+            result.extend(["--diff".into(), path_arg(&base.report.binary)]);
+        }
+        result.push(path_arg(&self.candidate.report.binary));
+        // View-only changes retain the symbol source and analysis settings
+        // unless explicitly overridden. An explicit new audit path resets
+        // configuration as normal, so this never opts another image into a DLL.
+        let has = |flag: &str| args.iter().any(|arg| arg == flag);
+        if !has("--pdb")
+            && let Some(path) = &self.config.pdb
+        {
+            result.extend(["--pdb".into(), path_arg(path)]);
+        }
+        if !has("--dbghelp")
+            && let Some(provider) = &self.config.dbghelp
+        {
+            result.push("--dbghelp".into());
+            if let DbgHelpConfig::Explicit(path) = provider {
+                result.push(path_arg(path));
+            }
+            if self.config.dbghelp_no_map && !has("--dbghelp-no-map") {
+                result.push("--dbghelp-no-map".into());
+            }
+            if self.config.dbghelp_fuzzy && !has("--dbghelp-fuzzy") {
+                result.push("--dbghelp-fuzzy".into());
+            }
+        }
+        if !has("--fma-obj")
+            && let Some(path) = &self.config.fma_obj
+        {
+            result.extend(["--fma-obj".into(), path_arg(path)]);
+        }
+        if !has("--llvm-mca")
+            && let Some(path) = &self.config.llvm_mca
+        {
+            result.extend(["--llvm-mca".into(), path_arg(path)]);
+        }
+        if !has("--mcpu") && !has("--cpu") {
+            result.extend(["--mcpu".into(), self.config.mcpu.clone()]);
+        }
+        if !has("--fma-window") {
+            result.extend(["--fma-window".into(), self.config.fma_window.to_string()]);
+        }
+        result.extend_from_slice(args);
+        result
+    }
+
+    fn replace_audit(
+        &mut self,
+        args: &[String],
+        single: bool,
+        prefer_current: bool,
+    ) -> Result<(), String> {
+        let state = completion_state(args);
+        let implicit = (!state.path && !state.diff && !state.end)
+            || (prefer_current && state.ambiguous_dbghelp && !state.end)
+            || single;
+        let (path, config, mut options) = if implicit {
+            parse_cli(&self.implicit_args(args, single))?
+        } else {
+            parse_cli(args)?
+        };
+        options.interactive = true;
+        if !args
+            .iter()
+            .any(|arg| arg == "--color" || arg.starts_with("--color="))
+        {
+            options.color = self.options.color;
+        }
+        if !args
+            .iter()
+            .any(|arg| arg == "--width" || arg.starts_with("--width="))
+        {
+            options.width = self.options.width;
+        }
+        let mut next = Self::prepare(&path, config, options, Some(self))?;
+        next.failed_regions = next.failed_regions.saturating_add(self.failed_regions);
+        *self = next;
+        Ok(())
+    }
+}
+
+const SESSION_HELP: &str = "\
+audit [BINARY] [FLAGS]       replace the audit/view; omit paths to reuse current ones\n\
+--top 10 --sort unfused      replace view flags on current binary\n\
+inspect QUERY / --inspect QUERY       inspect by #rank, name or 0xRVA\n\
+mca-detail QUERY / --mca-detail QUERY  model that exact function\n\
+preset pressure | matrix | mca        apply a view preset\n\
+preset diff BASE NEW                  compare two actual files\n\
+ls [DIRECTORY]                       list files (no shell commands)\n\
+back                                 previous detail or report\n\
+help                                 show these commands\n\
+quit                                 end session\n\
+Use keyboard or mouse actions, paging and search to navigate the visible report.";
+
+impl Session for AuditSession {
+    fn frame(&mut self, cols: usize) -> Result<OwnedDocument, String> {
+        self.cols = cols;
+        if let Some(index) = self.current {
+            return Ok(self.pages[index].1.clone());
+        }
+        let layout = self.layout();
+        let doc = if let (Some(diff), Some(base)) = (&self.diff, &self.baseline) {
+            render::diff_document_with_mca_failures(
+                diff,
+                &self.config,
+                layout,
+                &base.failures,
+                &self.candidate.failures,
+            )
+        } else {
+            render::report_document_with_mca_failures(
+                &self.candidate.report,
+                &self.config,
+                layout,
+                &self.candidate.failures,
+            )?
+        };
+        Ok(OwnedDocument::from_document(&doc))
+    }
+
+    fn activate(&mut self, action: &OwnedAction) -> Result<(), String> {
+        let index = if let Some(index) = self.pages.iter().position(|(key, _)| key == action) {
+            index
+        } else {
+            let (side, function) = self.target(action)?;
+            let config = self.action_config(action)?;
+            let document = match action {
+                OwnedAction::Inspect { .. } => {
+                    inspection_output_document(&side.report.binary, &side.image, function, &config)?
+                }
+                OwnedAction::McaDetail { .. } => mca_detail_document(
+                    &side.report.binary,
+                    &side.image,
+                    function,
+                    &config,
+                    self.layout(),
+                )?,
+            };
+            let owned = OwnedDocument::from_document(&document);
+            self.pages.push((action.clone(), owned));
+            self.pages.len() - 1
+        };
+        if self.current != Some(index) {
+            self.back.push(self.current);
+            self.current = Some(index);
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, line: &str) -> Result<CommandOutcome, String> {
+        let args = split_prompt(line, false)?;
+        let args = strip_cargo_prefix(&args);
+        match args {
+            [] => Ok(CommandOutcome::Redraw),
+            [cmd] if matches!(cmd.as_str(), "quit" | "exit" | "q") => Ok(CommandOutcome::Quit),
+            [cmd] if matches!(cmd.as_str(), "help" | "--help" | "-h") => Ok(
+                CommandOutcome::Message(format!("{SESSION_HELP}\n\n{}", crate::AUDIT_HELP)),
+            ),
+            [cmd, flag] if cmd == "audit" && matches!(flag.as_str(), "--help" | "-h") => {
+                Ok(CommandOutcome::Message(crate::AUDIT_HELP.into()))
+            }
+            [cmd] if cmd == "back" => {
+                self.current = self.back.pop().flatten();
+                Ok(CommandOutcome::Redraw)
+            }
+            [cmd, query]
+                if matches!(
+                    cmd.as_str(),
+                    "inspect" | "--inspect" | "--asm" | "mca-detail" | "--mca-detail"
+                ) =>
+            {
+                self.navigate_query(query, cmd.contains("mca"))?;
+                Ok(CommandOutcome::Redraw)
+            }
+            [audit, cmd, query]
+                if audit == "audit"
+                    && matches!(cmd.as_str(), "--inspect" | "--asm" | "--mca-detail") =>
+            {
+                self.navigate_query(query, cmd.contains("mca"))?;
+                Ok(CommandOutcome::Redraw)
+            }
+            [cmd, rest @ ..] if cmd == "ls" => {
+                let directory = match rest {
+                    [] => ".",
+                    [path] => path.as_str(),
+                    _ => return Err("ls accepts at most one directory".into()),
+                };
+                let entries = complete_paths(&format!("{directory}/"));
+                Ok(CommandOutcome::Message(
+                    entries
+                        .iter()
+                        .map(|s| safe_inline(s))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ))
+            }
+            [cmd, rest @ ..] if cmd == "preset" => {
+                let flags: Vec<String> = match rest {
+                    [name] if name == "pressure" => {
+                        ["--top", "5", "--pressure"].map(str::to_owned).into()
+                    }
+                    [name] if name == "matrix" => {
+                        ["--fp", "--arith", "--no-zero", "--matrix", "width,op"]
+                            .map(str::to_owned)
+                            .into()
+                    }
+                    [name] if name == "mca" => ["--top", "5", "--pressure", "--mca"]
+                        .map(str::to_owned)
+                        .into(),
+                    [name, base, candidate] if name == "diff" => vec![
+                        "--diff".into(),
+                        base.clone(),
+                        candidate.clone(),
+                        "--top".into(),
+                        "5".into(),
+                    ],
+                    _ => return Err("preset pressure|matrix|mca or preset diff BASE NEW".into()),
+                };
+                self.replace_audit(&flags, !matches!(rest, [name, ..] if name == "diff"), false)?;
+                Ok(CommandOutcome::Redraw)
+            }
+            [cmd, rest @ ..] if cmd == "audit" => {
+                self.replace_audit(rest, false, false)?;
+                Ok(CommandOutcome::Redraw)
+            }
+            [first, ..] if first.starts_with('-') => {
+                self.replace_audit(args, false, true)?;
+                Ok(CommandOutcome::Redraw)
+            }
+            _ => Err("unknown interactive command; type help".into()),
+        }
+    }
+
+    fn complete(&self, line: &str) -> Vec<String> {
+        complete_prompt(line, self.diff.is_some())
+    }
+
+    fn replay(&self, action: &OwnedAction) -> Result<String, String> {
+        let (side, function) = self.target(action)?;
+        let config = self.action_config(action)?;
+        let opts = inspect_options(&config);
+        let replay = match action {
+            OwnedAction::Inspect { .. } => inspect::inspect_replay_command(
+                &side.report.binary,
+                function,
+                side.report.image_base,
+                &opts,
+            )?,
+            OwnedAction::McaDetail { .. } => inspect::mca_replay_command(
+                &side.report.binary,
+                function,
+                side.report.image_base,
+                &opts,
+            )?,
+        };
+        if has_terminal_controls(&replay) {
+            return Err("replay unavailable for arguments containing terminal controls".into());
+        }
+        Ok(replay)
+    }
+
+    fn color(&self) -> bool {
+        self.options.color.for_stdout(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arguments(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn interactive_is_explicit_and_never_uses_json_or_threshold_gates() {
+        let (_, _, ordinary) = parse_cli(&arguments(&["file.asm"])).unwrap();
+        assert!(!ordinary.interactive);
+        let (_, _, interactive) = parse_cli(&arguments(&["--interactive", "file.asm"])).unwrap();
+        assert!(interactive.interactive);
+        for flags in [
+            &["file.asm", "--interactive", "--json"][..],
+            &["file.asm", "--interactive", "--fail-on-unfused", "0"][..],
+            &["file.asm", "--interactive", "--fail-on-hazards", "0"][..],
+        ] {
+            assert!(parse_cli(&arguments(flags)).is_err());
+        }
+        let (path, _, options) = parse_cli(&arguments(&["--", "--interactive"])).unwrap();
+        assert_eq!(path, Path::new("--interactive"));
+        assert!(!options.interactive);
+    }
+
+    #[test]
+    fn completion_matches_parser_values_and_real_path_positions() {
+        let complete = |values: &[&str]| complete_cli(&arguments(values));
+        assert!(complete(&["audit", "--inter"]).contains(&"--interactive".into()));
+        assert!(complete(&["audit", "--"]).contains(&"--asm".into()));
+        assert_eq!(
+            complete(&["audit", "--color=a"]),
+            ["--color=auto", "--color=always"]
+        );
+        assert_eq!(complete(&["audit", "--width", "8"]), ["80"]);
+        assert_eq!(complete(&["audit", "--isa", "v"]), ["v1", "v2", "v3", "v4"]);
+        assert_eq!(
+            complete(&["audit", "--matrix", "width,"]),
+            ["width,op", "width,mem", "width,enc"]
+        );
+        assert_eq!(complete(&["audit", "--sort", "fma"]), ["fma"]);
+        assert_eq!(
+            complete(&["audit", "--diff", "old.exe", "new.exe", "--sort", "fma"]),
+            ["fma-delta"]
+        );
+        assert!(complete(&["audit", "--sort", "fma-delta"]).is_empty());
+        assert!(
+            complete(&["audit", "file.asm", "--dbghelp", "--dbghelp-f"])
+                .contains(&"--dbghelp-fuzzy".into())
+        );
+
+        // Existing repository files provide deterministic path candidates
+        // without creating timestamp-based scratch directories.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("audit");
+        let prefix = path.join("rend").to_string_lossy().into_owned();
+        let expected = path.join("render.rs").to_string_lossy().into_owned();
+        for prior in [
+            vec!["audit"],
+            vec!["audit", "--diff"],
+            vec!["audit", "--diff", "base.exe"],
+            vec!["audit", "--pdb"],
+            vec!["audit", "file.exe", "--dbghelp"],
+            vec!["audit", "--dbghelp"],
+            vec!["audit", "--dbghelp", "proxy.dll"],
+            vec!["audit", "--fma-obj"],
+            vec!["audit", "--llvm-mca"],
+            vec!["audit", "--"],
+        ] {
+            let mut args = arguments(&prior);
+            args.push(prefix.clone());
+            assert!(complete_cli(&args).contains(&expected), "{args:?}");
+        }
+        assert!(complete(&["audit", "--", "file.exe", "--"]).is_empty());
+        assert!(complete(&["audit", "file.exe", "rend"]).is_empty());
+        assert_eq!(complete_prompt("--sort fma", true), ["--sort fma-delta"]);
+        assert_eq!(
+            complete_prompt("audit --matrix width,o", false),
+            ["audit --matrix width,op"]
+        );
+    }
+
+    #[test]
+    fn prompt_tokenization_preserves_paths_regexes_and_rank_without_shell_expansion() {
+        let line = r#"cargo fma audit "C:\Game Files\fixture.asm" --sym 'Game\..*' --inspect #2"#;
+        let args = split_prompt(line, false).unwrap();
+        assert_eq!(
+            strip_cargo_prefix(&args),
+            arguments(&[
+                "audit",
+                r"C:\Game Files\fixture.asm",
+                "--sym",
+                r"Game\..*",
+                "--inspect",
+                "#2"
+            ])
+        );
+        assert_eq!(
+            split_prompt(
+                r#"audit 'O''Brien\a file.asm' --color="never" --sym '$HOME;not-a-command'"#,
+                false
+            )
+            .unwrap(),
+            arguments(&[
+                "audit",
+                r"O'Brien\a file.asm",
+                "--color=never",
+                "--sym",
+                "$HOME;not-a-command"
+            ])
+        );
+        assert!(split_prompt("audit 'unterminated", false).is_err());
+        assert_eq!(
+            split_prompt("audit 'partial", true).unwrap(),
+            ["audit", "partial"]
+        );
+        assert_eq!(split_prompt("audit ", true).unwrap(), ["audit", ""]);
+        for value in [
+            r"C:\a path\test.asm",
+            r#"O'Brien "x".asm"#,
+            "smart’ quote.asm",
+            "#2",
+            "",
+        ] {
+            assert_eq!(split_prompt(&prompt_quote(value), false).unwrap(), [value]);
+        }
+    }
+
+    fn interactive_fixture() -> AuditSession {
+        let image = Arc::new(model::LoadedImage {
+            image_base: 0x1000,
+            format: model::BinaryFormat::RyuJit,
+            functions: [
+                (0x10, &[0xb8, 1, 0, 0, 0, 0xc3][..]),
+                (0x20, &[0x0f, 0x58, 0xc1, 0xc3][..]),
+            ]
+            .into_iter()
+            .map(|(rva, bytes)| model::FunctionSpan {
+                start_va: 0x1000 + rva,
+                end_va: 0x1000 + rva + bytes.len() as u64,
+                bytes: bytes.to_vec(),
+                raw_name: Some("Duplicate".into()),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        });
+        let config = AuditConfig {
+            top: Some(2),
+            ..Default::default()
+        };
+        let report =
+            analyze_loaded_image(Path::new("fixture with spaces.asm"), &image, &config).unwrap();
+        AuditSession {
+            candidate: LoadedAudit {
+                image,
+                report,
+                failures: McaFailures::new(),
+            },
+            baseline: None,
+            diff: None,
+            config,
+            options: OutputOptions {
+                interactive: true,
+                ..Default::default()
+            },
+            cols: 80,
+            pages: Vec::new(),
+            current: None,
+            back: Vec::new(),
+            failed_regions: 0,
+        }
+    }
+
+    #[test]
+    fn session_navigation_retains_exact_images_and_cached_pages() {
+        let mut session = interactive_fixture();
+        let retained = Arc::clone(&session.candidate.image);
+        let inspect = |rva| OwnedAction::Inspect {
+            binary: PathBuf::from("fixture with spaces.asm"),
+            rva,
+        };
+        // A report with MCA columns must still allow non-MCA disassembly;
+        // this RyuJIT fixture cannot use the external assembly bridge.
+        session.config.mca = true;
+        assert!(session.navigate_query("Duplicate", false).is_err());
+        session.activate(&inspect(0x20)).unwrap();
+        assert_eq!(session.pages.len(), 1);
+        let first = session.current;
+        session.frame(48).unwrap();
+        session.frame(120).unwrap();
+        session.activate(&inspect(0x20)).unwrap();
+        assert_eq!(session.pages.len(), 1);
+        assert_eq!(session.current, first);
+        assert!(Arc::ptr_eq(&retained, &session.candidate.image));
+        assert_eq!(session.target(&inspect(0x20)).unwrap().1.start_va, 0x1020);
+        assert!(session.activate(&inspect(0x21)).is_err());
+        assert!(session.activate(&inspect(u64::MAX)).is_err());
+        assert!(
+            session
+                .activate(&OwnedAction::Inspect {
+                    binary: PathBuf::from("other.asm"),
+                    rva: 0x20,
+                })
+                .is_err()
+        );
+        assert!(
+            session
+                .replay(&OwnedAction::McaDetail {
+                    binary: PathBuf::from("fixture with spaces.asm"),
+                    rva: 0x20,
+                    mcpu: "wrong-cpu".into(),
+                })
+                .is_err()
+        );
+        let replay = session.replay(&inspect(0x20)).unwrap();
+        let replay_args = split_prompt(&replay, false).unwrap();
+        let (path, config, _) = parse_cli(&strip_cargo_prefix(&replay_args)[1..]).unwrap();
+        assert_eq!(path, session.candidate.report.binary);
+        assert_eq!(config.inspect.as_deref(), Some("0x20"));
+        assert!(matches!(
+            session.command("back").unwrap(),
+            CommandOutcome::Redraw
+        ));
+        assert!(session.current.is_none());
+        assert!(matches!(
+            session.command("--top 1 --sort insns").unwrap(),
+            CommandOutcome::Redraw
+        ));
+        assert!(Arc::ptr_eq(&retained, &session.candidate.image));
+        assert_eq!(session.config.top, Some(1));
+        assert!(session.command("inspect #2").is_err());
+        assert!(session.command("audit --inspect 0x20").is_ok());
+        assert_eq!(session.pages[session.current.unwrap()].0, inspect(0x20));
+        assert!(session.command("--json").is_err());
+        assert!(session.command("preset diff").is_err());
+        assert!(matches!(
+            session.command("quit").unwrap(),
+            CommandOutcome::Quit
+        ));
+    }
+
+    #[test]
+    fn session_diff_actions_select_the_exact_binary_not_the_shared_rva() {
+        let mut session = interactive_fixture();
+        let mut base = interactive_fixture().candidate;
+        base.report.binary = PathBuf::from("baseline.asm");
+        let mut diff = model::diff::DiffReport::compare(&base.report, &session.candidate.report);
+        diff.sort(SortKey::FmaDelta).unwrap();
+        session.baseline = Some(base);
+        session.diff = Some(diff);
+        session.config.diff = true;
+        let target = OwnedAction::Inspect {
+            binary: session.candidate.report.binary.clone(),
+            rva: 0x20,
+        };
+        assert_eq!(
+            session.target(&target).unwrap().0.report.binary,
+            session.candidate.report.binary
+        );
+        session.activate(&target).unwrap();
+        assert!(session.replay(&target).unwrap().contains("--inspect 0x20"));
+        assert!(session.command("inspect #1").is_err());
+    }
 
     #[test]
     fn partial_mca_results_keep_addresses_metrics_and_fail_closed_output() {

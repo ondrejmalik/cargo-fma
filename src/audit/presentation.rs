@@ -44,7 +44,14 @@ pub(crate) struct Layout {
 impl Layout {
     pub(crate) fn for_stdout(explicit: Option<usize>, expanded: bool) -> Self {
         let columns = std::env::var("COLUMNS").ok();
-        Self::from_widths(explicit, None, columns.as_deref(), expanded)
+        // A pipe/redirect must not consult the terminal attached to stdin.
+        // Explicit width wins; otherwise use the actual stdout terminal.
+        let terminal = if explicit.is_none() && io::stdout().is_terminal() {
+            stdout_terminal_size().map(|(cols, _)| usize::from(cols))
+        } else {
+            None
+        };
+        Self::from_widths(explicit, terminal, columns.as_deref(), expanded)
     }
 
     pub(crate) fn from_widths(
@@ -59,6 +66,26 @@ impl Layout {
             .or_else(|| columns?.parse().ok().filter(|&n| n > 0))
             .unwrap_or(FALLBACK_WIDTH);
         Self { width, expanded }
+    }
+}
+
+#[cfg(unix)]
+fn terminal_size_for(fd: impl std::os::fd::AsFd) -> Option<(u16, u16)> {
+    let size = rustix::termios::tcgetwinsize(fd).ok()?;
+    (size.ws_col != 0 && size.ws_row != 0).then_some((size.ws_col, size.ws_row))
+}
+
+pub(super) fn stdout_terminal_size() -> Option<(u16, u16)> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        terminal_size_for(io::stdout())
+    }
+    #[cfg(not(unix))]
+    {
+        crossterm::terminal::size().ok()
     }
 }
 
@@ -77,7 +104,7 @@ pub(crate) enum Style {
 }
 
 impl Style {
-    fn sgr(self, actionable: bool) -> &'static str {
+    pub(crate) fn sgr(self, actionable: bool) -> &'static str {
         match (self, actionable) {
             (Self::Plain, false) => "",
             (Self::Plain, true) => "\x1b[4m",
@@ -402,7 +429,9 @@ fn char_width(ch: char) -> usize {
 }
 
 // Keep combining marks and variation selectors with their base when slicing.
-fn display_units(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+pub(crate) fn display_units(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         let (start, ch) = chars.next()?;
@@ -499,6 +528,48 @@ mod tests {
             assert_eq!(width(None, Some(0), columns).width, FALLBACK_WIDTH);
         }
         assert!(width(None, None, None).expanded);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_size_is_specific_to_the_requested_pty() {
+        use rustix::fs::{Mode, OFlags, open};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::{Winsize, tcsetwinsize};
+        let make_terminal = |cols, rows| {
+            let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            grantpt(&master).unwrap();
+            unlockpt(&master).unwrap();
+            let name = ptsname(&master, Vec::new()).unwrap();
+            let slave = open(
+                name.as_c_str(),
+                OFlags::RDWR | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .unwrap();
+            tcsetwinsize(
+                &slave,
+                Winsize {
+                    ws_col: cols,
+                    ws_row: rows,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            )
+            .unwrap();
+            (master, slave)
+        };
+        let (_input_master, input) = make_terminal(43, 19);
+        let (_output_master, output) = make_terminal(119, 31);
+        assert_eq!(terminal_size_for(&input), Some((43, 19)));
+        assert_eq!(terminal_size_for(&output), Some((119, 31)));
+        let width = Layout::from_widths(
+            None,
+            terminal_size_for(&output).map(|s| usize::from(s.0)),
+            Some("80"),
+            false,
+        );
+        assert_eq!(width.width, 119);
     }
 
     #[test]
