@@ -2,8 +2,8 @@
 use std::time::Instant;
 
 use iced_x86::{
-    CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction, InstructionInfo,
-    InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    Code, CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
+    InstructionInfo, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
 use rayon::prelude::*;
 
@@ -1220,6 +1220,15 @@ fn record_spill(pressure: &mut RegisterPressure, op: OpClass) {
 fn scalar_stack_op(instr: &Instruction) -> Option<OpClass> {
     use Mnemonic::*;
     Some(match instr.mnemonic() {
+        // Stack initialization moves carry no spilled register value. The
+        // inspect annotations also use this classifier for scalar stack ops.
+        Mov if matches!(
+            instr.code(),
+            Code::Mov_rm8_imm8 | Code::Mov_rm16_imm16 | Code::Mov_rm32_imm32 | Code::Mov_rm64_imm32
+        ) =>
+        {
+            return None;
+        }
         Mov | Movbe | Movsx | Movsxd | Movzx | Push | Pop | Xchg | Cmova | Cmovae | Cmovb
         | Cmovbe | Cmove | Cmovg | Cmovge | Cmovl | Cmovle | Cmovne | Cmovno | Cmovnp | Cmovns
         | Cmovo | Cmovp | Cmovs => OpClass::Move,
@@ -1595,35 +1604,106 @@ fn record_expensive(
     {
         stats.hazards.gpr_vec_cross += 1;
     }
-    let (read_domain, write_domain) = if is_fp_to_int(mn) {
-        (Some(Domain::Fp), Some(Domain::Int))
-    } else if is_int_to_fp(mn) {
-        (Some(Domain::Int), Some(Domain::Fp))
-    } else {
-        match op {
-            OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
-            OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
-            _ => (None, None),
+    let (read_domain, write_domain) = match op {
+        OpClass::FpArith => (Some(Domain::Fp), Some(Domain::Fp)),
+        OpClass::IntArith => (Some(Domain::Int), Some(Domain::Int)),
+        OpClass::CmpCvt if is_fp_to_int(mn) => (Some(Domain::Fp), Some(Domain::Int)),
+        OpClass::CmpCvt if is_int_to_fp(mn) => (Some(Domain::Int), Some(Domain::Fp)),
+        OpClass::Logic => {
+            let domain = logic_domain(mn);
+            (domain, domain)
         }
+        OpClass::Move => (None, copied_domain(instr, info, domains)),
+        // A merge-masked zero idiom leaves incoming lanes and zeros the rest.
+        // Identical XOR sources are irrelevant in either masking mode.
+        OpClass::ZeroIdiom => {
+            if !instr.has_op_mask() || instr.zeroing_masking() {
+                domains[instr.op0_register().number()] = None;
+            }
+            return;
+        }
+        _ => (None, None),
     };
-    let mut crossed = false;
-    for used in info.used_registers() {
-        let reg = used.register();
-        if reg.is_vector_register()
-            && reads(used.access())
-            && let (Some(expected), Some(previous)) = (read_domain, domains[reg.number()])
-            && expected != previous
-        {
-            crossed = true;
-        }
+    if let Some(expected) = read_domain {
+        let crossed = info.used_registers().iter().any(|used| {
+            let reg = used.register();
+            reg.is_vector_register()
+                && reads(used.access())
+                && domains[reg.number()].is_some_and(|previous| expected != previous)
+        });
+        stats.hazards.fp_int_cross += u64::from(crossed);
     }
-    stats.hazards.fp_int_cross += u64::from(crossed);
     for used in info.used_registers() {
         let reg = used.register();
         if reg.is_vector_register() && writes(used.access()) {
             domains[reg.number()] = write_domain;
         }
     }
+}
+
+fn logic_domain(mn: Mnemonic) -> Option<Domain> {
+    use Mnemonic::*;
+    Some(match mn {
+        Andnpd | Andnps | Andpd | Andps | Orpd | Orps | Vandnpd | Vandnps | Vandpd | Vandps
+        | Vorpd | Vorps | Vtestpd | Vtestps | Vxorpd | Vxorps | Xorpd | Xorps => Domain::Fp,
+        Pand | Pandn | Por | Ptest | Pxor | Vpand | Vpandd | Vpandn | Vpandnd | Vpandnq
+        | Vpandq | Vpor | Vpord | Vporq | Vpternlogd | Vpternlogq | Vptest | Vptestmb
+        | Vptestmd | Vptestmq | Vptestmw | Vptestnmb | Vptestnmd | Vptestnmq | Vptestnmw
+        | Vpxor | Vpxord | Vpxorq => Domain::Int,
+        _ => return None,
+    })
+}
+
+fn copied_domain(
+    instr: &Instruction,
+    info: &InstructionInfo,
+    domains: &[Option<Domain>; 32],
+) -> Option<Domain> {
+    use Mnemonic::*;
+    if instr.op0_kind() != OpKind::Register
+        || !instr.op0_register().is_vector_register()
+        || !info.used_memory().is_empty()
+        || !matches!(
+            instr.mnemonic(),
+            Movapd
+                | Movaps
+                | Movdqa
+                | Movdqu
+                | Movq
+                | Movsd
+                | Movss
+                | Movupd
+                | Movups
+                | Vmovapd
+                | Vmovaps
+                | Vmovdqa
+                | Vmovdqa32
+                | Vmovdqa64
+                | Vmovdqu
+                | Vmovdqu16
+                | Vmovdqu32
+                | Vmovdqu64
+                | Vmovdqu8
+                | Vmovq
+                | Vmovsd
+                | Vmovsh
+                | Vmovss
+                | Vmovupd
+                | Vmovups
+        )
+    {
+        return None;
+    }
+    // Copies preserve the source domain regardless of the mnemonic's spelling.
+    // Scalar and merge-masked copies can carry lanes from multiple registers.
+    let mut sources = info.used_registers().iter().filter_map(|used| {
+        let reg = used.register();
+        (reg.is_vector_register() && reads(used.access())).then(|| domains[reg.number()])
+    });
+    let domain = sources.next()??;
+    sources
+        .all(|source| source == Some(domain))
+        .then_some(domain)
 }
 
 // Exact enum tables: no formatter or mnemonic-string interpretation in the hot path.
@@ -3429,6 +3509,72 @@ mod tests {
     }
 
     #[test]
+    fn immediate_stack_stores_in_a_loop_are_neither_counted_nor_tagged_as_spills() {
+        let code = [
+            0x55, // push rbp
+            0x48, 0x89, 0xe5, // mov rbp,rsp
+            0x48, 0x83, 0xec, 0x40, // sub rsp,64
+            0x0f, 0x29, 0x74, 0x24, 0x20, // movaps [rsp+32],xmm6
+            0xc6, 0x44, 0x24, 0x08, 0x01, // loop: mov byte ptr [rsp+8],1
+            0x66, 0xc7, 0x45, 0xf8, 0x02, 0x00, // mov word ptr [rbp-8],2
+            0xc7, 0x44, 0x24, 0x10, 0x03, 0x00, 0x00, 0x00, // mov dword ptr [rsp+16],3
+            0x48, 0xc7, 0x45, 0xf0, 0xff, 0xff, 0xff, 0xff, // mov qword ptr [rbp-16],-1
+            0x89, 0x44, 0x24, 0x10, // mov [rsp+16],eax
+            0x8b, 0x45, 0xf0, // mov eax,[rbp-16]
+            0x83, 0x44, 0x24, 0x10, 0x01, // add dword ptr [rsp+16],1
+            0x83, 0xe9, 0x01, // sub ecx,1
+            0x75, 0xd4, // jnz loop
+            0x0f, 0x28, 0x74, 0x24, 0x20, // movaps xmm6,[rsp+32]
+            0x48, 0x83, 0xc4, 0x40, // add rsp,64
+            0x5d, 0xc3, // pop rbp; ret
+        ];
+        for (abi, xmm_saves, spill_indices) in [
+            (CallAbi::Win64, 1, &[8, 9][..]),
+            (CallAbi::SysV, 0, &[3, 8, 9, 13][..]),
+        ] {
+            let mut img = image(&[&code]);
+            img.abi = abi;
+            let config = AuditConfig {
+                pressure: true,
+                ..AuditConfig::default()
+            };
+            let report = analyze_image(&img, &config).unwrap();
+            let function = &report.functions[0];
+            let pressure = function.pressure.as_ref().unwrap();
+            assert_eq!((pressure.nv_gpr_used, pressure.nv_xmm_used), (1, xmm_saves));
+            assert_eq!(pressure.direct_spills as usize, spill_indices.len());
+            assert_eq!(pressure.folded_spills, 1);
+
+            let asm = inspect::inspect_function(
+                std::path::Path::new("fixture.exe"),
+                &img,
+                function,
+                &inspect::InspectOptions {
+                    fma_obj: None,
+                    mca: false,
+                    mcpu: "",
+                    fast_mode_hint: false,
+                    audit: &config,
+                },
+            )
+            .unwrap();
+            let lines: Vec<_> = asm
+                .lines()
+                .filter(|line| line.starts_with("    0x"))
+                .collect();
+            let tagged: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| line.contains("[SPILL]").then_some(i))
+                .collect();
+            assert_eq!(tagged, spill_indices, "{abi:?}: {asm}");
+            assert!(lines[4..8].iter().all(|line| line.contains("[L1]")));
+            assert!(lines[10].contains("[FOLDED-SPILL]"));
+            assert_eq!(asm.matches("[FOLDED-SPILL]").count(), 1);
+        }
+    }
+
+    #[test]
     fn zero_stack_adjustments_preserve_nonvolatile_xmm_slots() {
         // sub rsp,40; movaps [rsp+16],xmm6; <adjustment>;
         // movaps xmm6,[rsp+16]; add rsp,40; ret
@@ -4158,6 +4304,97 @@ mod tests {
         );
         assert_eq!(stats.hazards.gpr_vec_cross, 5);
         assert_eq!(stats.hazards.fp_int_cross, 1);
+    }
+
+    #[test]
+    fn simd_logic_reads_and_writes_its_domain_without_changing_tensor_classes() {
+        let mut code = Vec::new();
+        for (instruction, crossings, class) in [
+            (&[0xc5, 0xf1, 0xdb, 0xc2][..], 0, OpClass::Logic), // vpand xmm0,xmm1,xmm2
+            (&[0xc5, 0xf8, 0x58, 0xd8], 1, OpClass::FpArith),   // vaddps xmm3,xmm0,xmm0
+            (&[0xc5, 0xe0, 0x54, 0xca], 1, OpClass::Logic),     // vandps xmm1,xmm3,xmm2
+            (&[0xc5, 0xf1, 0xfe, 0xc1], 2, OpClass::IntArith),  // vpaddd xmm0,xmm1,xmm1
+            (
+                &[0x62, 0xf3, 0x75, 0x08, 0x25, 0xda, 0x96],
+                3,
+                OpClass::Logic,
+            ), // vpternlogd xmm3,xmm1,xmm2,0x96
+            (&[0xc4, 0xe2, 0x79, 0x0e, 0xc1], 4, OpClass::Logic), // vtestps xmm0,xmm1
+            (&[0xc4, 0xe2, 0x79, 0x17, 0xc1], 5, OpClass::Logic), // vptest xmm0,xmm1
+            (&[0x0f, 0x57, 0xc1], 6, OpClass::Logic),           // xorps xmm0,xmm1
+            (&[0x66, 0x0f, 0xef, 0xc1], 7, OpClass::Logic),     // pxor xmm0,xmm1
+        ] {
+            let instr = decode(instruction);
+            let encoding = instruction_encoding(&instr).unwrap();
+            let before = run(&[&code], 8).stats;
+            code.extend_from_slice(instruction);
+            let after = run(&[&code], 8).stats;
+            assert_eq!(after.hazards.fp_int_cross, crossings, "{:?}", instr.code());
+            let count = |stats: &AnalysisStats| {
+                cell(stats, SimdWidth::W128, class, MemMode::RegOnly, encoding)
+            };
+            assert_eq!(count(&after), count(&before) + 1, "{:?}", instr.code());
+        }
+    }
+
+    #[test]
+    fn register_copies_retain_known_domains_and_memory_loads_clear_them() {
+        let int = [0xc5, 0xe9, 0xdb, 0xcb]; // vpand xmm1,xmm2,xmm3
+        let fp = [0xc5, 0xf8, 0x58, 0xc3]; // vaddps xmm0,xmm0,xmm3
+        let use_as_fp = fp;
+        let use_as_int = [0xc5, 0xf9, 0xfe, 0xc3]; // vpaddd xmm0,xmm0,xmm3
+        for (copy, consumer, crossings) in [
+            (&[0xc5, 0xf8, 0x28, 0xc1][..], use_as_fp, 1), // vmovaps xmm0,xmm1
+            (&[0xf3, 0x0f, 0x7e, 0xc1], use_as_fp, 1),     // movq xmm0,xmm1
+            (&[0xc5, 0xf9, 0x6f, 0xc8], [0xc5, 0xf1, 0xfe, 0xcb], 1), // vmovdqa xmm1,xmm0; vpaddd xmm1,xmm1,xmm3
+            (&[0xc5, 0xf8, 0x28, 0x04, 0x24], use_as_int, 0),         // vmovaps xmm0,[rsp]
+            (&[0x62, 0xf1, 0x7c, 0x09, 0x28, 0xc1], use_as_fp, 0), // vmovaps xmm0{k1},xmm1 (mixed)
+            (&[0x62, 0xf1, 0x7c, 0x89, 0x28, 0xc1], use_as_fp, 1), // vmovaps xmm0{k1}{z},xmm1
+            (&[0xf3, 0x0f, 0x10, 0xc1], use_as_fp, 0),             // movss xmm0,xmm1 (mixed)
+            (&[0xc5, 0xf2, 0x10, 0xc9], [0xc5, 0xf0, 0x58, 0xcb], 1), // vmovss xmm1,xmm1,xmm1; vaddps xmm1,xmm1,xmm3
+        ] {
+            let code = [&int[..], &fp, copy, &consumer].concat();
+            let stats = run(&[&code], 8).stats;
+            assert_eq!(stats.hazards.fp_int_cross, crossings, "{copy:02x?}");
+        }
+    }
+
+    #[test]
+    fn zero_idioms_clear_only_the_domains_they_overwrite() {
+        let fp = [0xc5, 0xf8, 0x58, 0xc3]; // vaddps xmm0,xmm0,xmm3
+        let consume = [0xc5, 0xf9, 0xfe, 0xc3]; // vpaddd xmm0,xmm0,xmm3
+        for (zero, crossings) in [
+            (&[0x66, 0x0f, 0xef, 0xc0][..], 0),         // pxor xmm0,xmm0
+            (&[0xc5, 0xf9, 0xef, 0xc0], 0),             // vpxor xmm0,xmm0,xmm0
+            (&[0x62, 0xf1, 0x7d, 0x09, 0xef, 0xc0], 1), // vpxord xmm0{k1},xmm0,xmm0
+            (&[0x62, 0xf1, 0x7d, 0x89, 0xef, 0xc0], 0), // vpxord xmm0{k1}{z},xmm0,xmm0
+            (&[0x62, 0xf1, 0x7d, 0x08, 0xef, 0xd0], 1), // vpxord xmm2,xmm0,xmm0
+        ] {
+            let code = [&fp[..], zero, &consume].concat();
+            let stats = run(&[&code], 8).stats;
+            let encoding = instruction_encoding(&decode(zero)).unwrap();
+            assert_eq!(stats.hazards.fp_int_cross, crossings, "{zero:02x?}");
+            assert_eq!(
+                cell(
+                    &stats,
+                    SimdWidth::W128,
+                    OpClass::ZeroIdiom,
+                    MemMode::RegOnly,
+                    encoding
+                ),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn domain_tracking_keeps_control_flow_barriers() {
+        let write_int = [0xc5, 0xf1, 0xdb, 0xc2]; // vpand xmm0,xmm1,xmm2
+        let read_fp = [0xc5, 0xf8, 0x58, 0xd8]; // vaddps xmm3,xmm0,xmm0
+        for boundary in [&[0x74, 0][..], &[0xeb, 0], &[0xe8, 0, 0, 0, 0], &[0xc3]] {
+            let code = [&write_int[..], boundary, &read_fp].concat();
+            assert_eq!(run(&[&code], 8).stats.hazards.fp_int_cross, 0);
+        }
     }
 
     #[test]
