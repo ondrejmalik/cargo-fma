@@ -128,9 +128,73 @@ cargo fma audit app.exe --top 5 --print-asm-cmds --fast-mode-hint
 cargo asm --file app.fma.o --intel -- my_crate::dot
 ```
 
-The built-in `llvm-mca` runner models selected loops (or bounded function regions), reporting IPC, reciprocal throughput and bottlenecks for the selected scheduling model (default `znver2`); `--mca-detail` adds a timeline. These are static model estimates, not measured performance. Missing/failed tools are reported rather than inventing results. `--inspect` (alias `--asm`) accepts rank, exact RVA or symbol. Option A uses `cargo asm --file` when a suitable object/binary and authoritative symbol are available; otherwise the annotated `iced-x86` disassembly shows the actual instructions, loop/block structure and FMA/spill/hazard tags. `--fma-obj` overrides object selection. Use `--keep-temps` to retain intermediate build objects.
+The built-in `llvm-mca` runner models selected loops (or bounded function regions), reporting IPC, reciprocal throughput and bottlenecks for the selected scheduling model (default `znver2`); `--mca-detail` identifies the region and adds a timeline. These are static model estimates, not measured performance. Missing/failed tools are reported rather than inventing results. A failed region is reported as unavailable or `ERR`, without hiding valid results for other functions; a model failure makes the command fail. `--inspect` (alias `--asm`) accepts rank, exact RVA or symbol. Option A uses `cargo asm --file` when a suitable object/binary and unambiguous authoritative symbol identify the selected function; otherwise the annotated `iced-x86` disassembly shows the actual instructions, loop/block structure and FMA/spill/hazard tags, with the fallback reason. `--fma-obj` overrides object selection. Use `--keep-temps` to retain intermediate build objects.
 
 For annotated inspection with MCA, replace `--inspect` with `--mca-detail` using the same selector and remove `--mca`. Summary MCA requires a resolvable `llvm-mca` even when the selection has no modelable region.
+
+`--print-asm-cmds` prints replay commands using the selected binary and its exact `0xRVA`. A rank such as `'#1'` is specific to the current filters and sort order; an RVA identifies the same function after ranking changes, even for duplicate names, synthetic symbols, or inferred DbgHelp names. `--fast-mode-hint` prints a separate source rebuild hint, not an address-exact replacement for inspection.
+
+On Windows, `--dbghelp` explicitly permits loading a symbol-provider DLL. Use it only with a provider and dependencies you trust. Without an explicit path, the first existing `dbghelp.dll` is selected in this order: current directory, audited binary directory, cargo-fma executable directory, PATH, then System32. `--dbghelp <PATH>` selects that file explicitly. The audit reports the actual provider, mapped/no-map and exact/fuzzy mode, queried/resolved counts and failures. Missing exports or failed initialization are reported; unresolved addresses remain available for RVA inspection. Native and identity-checked PDB symbols take precedence, and inferred names are marked `~`. Normal audits do not load a provider. The target image is never executed, and the target itself or a file alias of it cannot serve as the provider. `--dbghelp-fuzzy` allows nonzero displacement; omit it for exact matches.
+
+### Terminal output and navigation
+
+Text reports use semantic ANSI styles, but all labels, counts and diagnostics remain meaningful without color. `--color auto` (default) enables styles only when stdout is a terminal, `TERM` is not `dumb`, and `NO_COLOR` is unset or empty. `--color always` and `--color never` override those environment checks. `--json` always emits plain JSON, including when `--color always` is supplied. `--width <COLUMNS>` overrides report layout; otherwise cargo-fma uses the stdout terminal width, then `COLUMNS`, then 80. `--expanded` adds full names, RVAs and detailed instruction breakdowns. Long replay commands are preserved even at narrow widths.
+
+```bash
+cargo fma audit app.exe --top 10 --pressure --expanded --color never
+cargo fma audit app.exe --width 42 --print-asm-cmds
+cargo fma audit app.exe --top 10 --mca --mcpu znver2 --interactive
+```
+
+The last command explicitly starts a line-oriented terminal session on a supported interactive Windows console (including Windows Terminal/ConPTY) or POSIX terminal (including a Linux PTY). Both stdin and stdout must be terminal streams; use one-shot mode for pipes, redirects, JSON, or CI threshold gates. The interactive report appends pages to normal scrollback. No shell is executed by selecting a row.
+
+| Input | Action |
+|---|---|
+| Left click rank, name or MCA metric | Inspect the exact displayed function or open its MCA detail; click a matched name in a diff to inspect the candidate |
+| Up / Down, Enter | Select and open the same exact action using the keyboard |
+| PageUp / PageDown, mouse wheel | Move between report pages |
+| `/`, `n`, `N` | Search displayed report lines and move between matches |
+| `b`, Esc | Return to the preceding report or leave a prompt |
+| `:` or Tab | Open a command prompt; Tab cycles completions, Shift+Tab cycles backward |
+| Ctrl+P / Ctrl+N | Navigate command history |
+| `c` | Print the selected exact replay command; set `CARGO_FMA_OSC52=1` to also request terminal clipboard copy when supported |
+| `?`, `q`, Ctrl+C | Help, quit, interrupt |
+
+In the prompt, `inspect 0x1234`, `mca-detail 0x1234`, `audit <PATH> <OPTIONS>`, `--sort insns`, and `--fp --128` use the audit parser and real analysis. Use `preset pressure`, `preset matrix`, `preset mca`, or `preset diff BASE NEW` to apply the corresponding view; quote paths with spaces. Use `back`, `help`, and `quit` for navigation. Each active page has its own hit targets, so clicks stay associated with the displayed binary and function after a resize or sort change.
+
+### Shell completion
+
+Generate the definitions from the installed cargo-fma binary (no additional completion package is required). Bash:
+
+```bash
+cargo fma completions bash > cargo-fma-completions.bash
+source ./cargo-fma-completions.bash
+```
+
+PowerShell:
+
+```powershell
+cargo fma completions powershell | Set-Content -Encoding utf8 cargo-fma-completions.ps1
+. ./cargo-fma-completions.ps1
+```
+
+Source the generated file from your shell profile for persistent completion. Both `cargo fma audit` and `cargo-fma audit` support Tab completion for flags, supported values (including sort, color, width, CPU and count candidates), and paths. Completion suggestions are arguments, not executable commands. For example, type `cargo fma audit app.exe --sort ` or `cargo-fma audit --color=a` and press Tab.
+
+### Saved .NET JIT listings
+
+The RyuJIT parser consumes saved disassembly with machine bytes. For a managed program you control, disable tiering and ReadyToRun and select methods of interest, then run that benign managed workload to produce the listing. For example, in PowerShell:
+
+```powershell
+$env:DOTNET_JitDisasm = '*Kernel*'
+$env:DOTNET_JitDisasmWithCodeBytes = '1'
+$env:DOTNET_TieredCompilation = '0'
+$env:DOTNET_ReadyToRun = '0'
+$env:DOTNET_JitStdOutFile = "$PWD/jit.asm"
+dotnet ./bin/Release/net8.0/MyApp.dll
+cargo fma audit jit.asm --128 --fp --top 5 --print-asm-cmds
+```
+
+The listing contains emitted code for methods that were actually JIT-compiled; it does not prove execution frequency or cover methods that the managed program never compiled. The auditor subsequently reads the listing without running the managed application.
 
 ### Diff, JSON and CI gates
 
