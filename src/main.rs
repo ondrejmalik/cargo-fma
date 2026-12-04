@@ -69,6 +69,9 @@ VIEWS AND ANALYSIS:
     --dbghelp-fuzzy      Permit fuzzy DbgHelp symbol matching
     --mca               Model the top functions with llvm-mca (implies --top 5)
     --mca-detail <QUERY> Show llvm-mca bottleneck analysis and timeline
+    --mca-loop <0xRVA>  Model an exact natural-loop header with --mca or --mca-detail
+    --mca-all-loops     Show detail for every modelable loop (requires --mca-detail)
+    --mca-dispatch-width <N> Override LLVM's modeled dispatch width (positive integer)
     --mcpu <CPU>        Scheduling model (default: znver2; --cpu alias for hints)
     --llvm-mca <PATH>   Override llvm-mca executable discovery
     --inspect <QUERY>   Inspect a function by #rank, 0xRVA or symbol (alias --asm)
@@ -76,6 +79,7 @@ VIEWS AND ANALYSIS:
     --print-asm-cmds    Print copyable commands for displayed functions
     --fast-mode-hint    Include a source rebuild hint, separate from exact RVA replay
     --diff <BASE> <NEW>  Compare two binaries (candidate minus baseline, binary-wide)
+                        --sym filters matched/unmatched function rows, not binary totals or gates.
     --sort <KEY>        Diff keys: fma-delta|unfused-delta|packed-fp-delta|spill-delta|insn-delta|pressure-delta
                         Diff default: fma-delta; --top limits text rows, not JSON pairs.
 

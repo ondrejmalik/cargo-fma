@@ -195,6 +195,10 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
                 config.mca = true;
                 f
             }
+            "--mca-all-loops" => {
+                config.mca_all_loops = true;
+                f
+            }
             "--print-asm-cmds" => {
                 config.print_asm_cmds = true;
                 f
@@ -249,9 +253,22 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
                 }
                 f
             }
-            "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort"
-            | "--mca-detail" | "--mcpu" | "--cpu" | "--llvm-mca" | "--inspect" | "--asm"
-            | "--fma-obj" => {
+            "--isa"
+            | "--matrix"
+            | "--fma-window"
+            | "--sym"
+            | "--crate"
+            | "--top"
+            | "--sort"
+            | "--mca-detail"
+            | "--mcpu"
+            | "--cpu"
+            | "--llvm-mca"
+            | "--inspect"
+            | "--asm"
+            | "--fma-obj"
+            | "--mca-loop"
+            | "--mca-dispatch-width" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--") && !v.is_empty())
@@ -310,6 +327,28 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
                         config.mca_detail = Some(value.clone());
                         f
                     }
+                    "--mca-loop" => {
+                        config.mca_loop = Some(
+                            value
+                                .strip_prefix("0x")
+                                .or_else(|| value.strip_prefix("0X"))
+                                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                                .ok_or(
+                                    "--mca-loop requires a hexadecimal loop-header RVA (0x...)",
+                                )?,
+                        );
+                        f
+                    }
+                    "--mca-dispatch-width" => {
+                        config.mca_dispatch_width = Some(
+                            value
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&width| width > 0)
+                                .ok_or("--mca-dispatch-width requires a positive integer")?,
+                        );
+                        f
+                    }
                     "--mcpu" | "--cpu" => {
                         config.mcpu = value.clone();
                         f
@@ -359,6 +398,20 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     if config.inspect.is_some() && config.mca_detail.is_some() {
         return Err("--inspect and --mca-detail select different output modes".into());
     }
+    if config.mca_all_loops && config.mca_loop.is_some() {
+        return Err("--mca-all-loops and --mca-loop are mutually exclusive".into());
+    }
+    if config.mca_all_loops && config.mca_detail.is_none() {
+        return Err("--mca-all-loops requires --mca-detail <function>".into());
+    }
+    if config.mca_loop.is_some() && config.inspect.is_some() {
+        return Err(
+            "--mca-loop cannot be combined with --inspect; use --mca-detail <function>".into(),
+        );
+    }
+    if config.mca_loop.is_some() && (config.diff || (!config.mca && config.mca_detail.is_none())) {
+        return Err("--mca-loop requires --mca or --mca-detail on a single binary".into());
+    }
     if config
         .sort
         .is_some_and(|key| is_delta_sort(key) != config.diff)
@@ -379,7 +432,6 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     }
     if config.diff
         && (config.filter.is_active()
-            || config.sym.is_some()
             || config.crate_prefix.is_some()
             || config.matrix.is_some()
             || config.by_crate
@@ -388,7 +440,7 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             || config.fma_obj.is_some()
             || config.pdb.is_some())
     {
-        return Err("--diff is a binary-wide comparison; filters, matrix, crate rollups, assembly hints and explicit PDB paths are not supported in diff mode".into());
+        return Err("--diff supports --sym for function rows; instruction filters, matrix, crate rollups, assembly hints and explicit PDB paths are not supported in diff mode".into());
     }
     // JSON takes precedence over matrix and crate text views, as in the
     // prototype. Keep their validated options (by-crate requests pressure),
@@ -457,6 +509,9 @@ const AUDIT_FLAGS: &[&str] = &[
     "--dbghelp-fuzzy",
     "--mca",
     "--mca-detail",
+    "--mca-all-loops",
+    "--mca-loop",
+    "--mca-dispatch-width",
     "--mcpu",
     "--cpu",
     "--llvm-mca",
@@ -500,10 +555,27 @@ const MATRIX_VALUES: &[&str] = &["width", "op", "mem", "enc"];
 fn value_arity(flag: &str) -> usize {
     match flag {
         "--diff" => 2,
-        "--isa" | "--matrix" | "--fma-window" | "--sym" | "--crate" | "--top" | "--sort"
-        | "--mca-detail" | "--mcpu" | "--cpu" | "--llvm-mca" | "--inspect" | "--asm"
-        | "--fma-obj" | "--pdb" | "--color" | "--width" | "--fail-on-unfused"
-        | "--fail-on-hazards" => 1,
+        "--isa"
+        | "--matrix"
+        | "--fma-window"
+        | "--sym"
+        | "--crate"
+        | "--top"
+        | "--sort"
+        | "--mca-detail"
+        | "--mcpu"
+        | "--cpu"
+        | "--llvm-mca"
+        | "--inspect"
+        | "--asm"
+        | "--fma-obj"
+        | "--pdb"
+        | "--color"
+        | "--width"
+        | "--fail-on-unfused"
+        | "--fail-on-hazards"
+        | "--mca-loop"
+        | "--mca-dispatch-width" => 1,
         _ => 0,
     }
 }
@@ -645,10 +717,12 @@ fn complete_value(flag: &str, prefix: &str, diff: bool) -> Vec<String> {
             prefix,
         ),
         "--top" => prefixed(&["1", "5", "10", "20", "50"], prefix),
+        "--mca-dispatch-width" => prefixed(&["2", "4", "6", "8"], prefix),
         "--width" => prefixed(&["40", "80", "100", "120"], prefix),
         "--fma-window" => prefixed(&["0", "1", "4", "8", "16"], prefix),
         "--fail-on-unfused" | "--fail-on-hazards" => prefixed(&["0", "1", "5", "10"], prefix),
         "--inspect" | "--asm" | "--mca-detail" => prefixed(&["#1", "#2", "0x0"], prefix),
+        "--mca-loop" => prefixed(&["0x"], prefix),
         "--diff" | "--pdb" | "--dbghelp" | "--fma-obj" | "--llvm-mca" => complete_paths(prefix),
         _ => Vec::new(),
     }
@@ -950,7 +1024,16 @@ fn populate_mca(
 ) -> Result<McaFailures, String> {
     let ranked = render::ranked_functions(report, config)?;
     let limit = config.effective_top().unwrap_or(5);
-    let addresses: Vec<_> = ranked.into_iter().take(limit).map(|f| f.start_va).collect();
+    let addresses: Vec<_> = if let Some(rva) = config.mca_loop {
+        let va = image
+            .image_base
+            .checked_add(rva)
+            .ok_or("loop RVA overflows image address")?;
+        vec![ranked.into_iter().take(limit).find(|f| f.start_va <= va && va < f.end_va)
+            .ok_or_else(|| format!("loop RVA {rva:#x} is outside the displayed functions; select the containing function with --sym or --top"))?.start_va]
+    } else {
+        ranked.into_iter().take(limit).map(|f| f.start_va).collect()
+    };
     populate_mca_addresses(image, report, config, &addresses)
 }
 
@@ -961,15 +1044,41 @@ fn populate_mca_addresses(
     selected: &[u64],
 ) -> Result<McaFailures, String> {
     let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
-    populate_mca_with(image, report, selected, |regions| {
-        mca::run_summary(&tool, &config.mcpu, regions)
+    populate_mca_with_selection(image, report, selected, config.mca_loop, |regions| {
+        mca::run_summary(&tool, &config.mcpu, config.mca_dispatch_width, regions)
     })
 }
 
+#[cfg(test)]
 fn populate_mca_with(
     image: &model::LoadedImage,
     report: &mut model::AuditReport,
     selected: &[u64],
+    run: impl FnOnce(&[mca::McaRegion]) -> Result<Vec<Result<model::McaMetrics, String>>, String>,
+) -> Result<McaFailures, String> {
+    populate_mca_with_selection(image, report, selected, None, run)
+}
+
+fn select_mca_region(
+    span: &model::FunctionSpan,
+    image_base: u64,
+    loop_rva: Option<u64>,
+) -> Result<mca::McaRegion, String> {
+    let Some(rva) = loop_rva else {
+        return mca::select_region(span);
+    };
+    let va = image_base
+        .checked_add(rva)
+        .ok_or("loop RVA overflows image address")?;
+    mca::select_regions(span)?.into_iter().find(|region| region.is_loop && region.start_va == va)
+        .ok_or_else(|| format!("no modelable natural loop at header RVA {rva:#x} in selected function; use --inspect to list loops"))
+}
+
+fn populate_mca_with_selection(
+    image: &model::LoadedImage,
+    report: &mut model::AuditReport,
+    selected: &[u64],
+    loop_rva: Option<u64>,
     run: impl FnOnce(&[mca::McaRegion]) -> Result<Vec<Result<model::McaMetrics, String>>, String>,
 ) -> Result<McaFailures, String> {
     let mut regions = Vec::new();
@@ -981,12 +1090,15 @@ fn populate_mca_with(
             .find(|f| f.start_va == *address)
             .ok_or_else(|| format!("function not found at {address:#x}"))?;
         let span = function_span(image, function)?;
-        match mca::select_region(span) {
+        match select_mca_region(span, image.image_base, loop_rva) {
             Ok(region) => {
                 addresses.push(function.start_va);
                 regions.push(region);
             }
             Err(error) => {
+                if loop_rva.is_some() {
+                    return Err(error);
+                }
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "llvm-mca: {} rva={:#x} {}: {}",
@@ -1013,14 +1125,23 @@ fn populate_mca_with(
         return Err("llvm-mca result count does not match modeled functions".into());
     }
     let mut failures = McaFailures::new();
-    for (address, metrics) in addresses.into_iter().zip(metrics) {
+    for ((address, region), metrics) in addresses.into_iter().zip(regions).zip(metrics) {
         let function = report
             .functions
             .iter_mut()
             .find(|f| f.start_va == address)
             .ok_or_else(|| format!("modeled function disappeared at {address:#x}"))?;
         match metrics {
-            Ok(metrics) => function.mca = Some(metrics),
+            Ok(mut metrics) => {
+                metrics.region_rva = Some(
+                    region
+                        .start_va
+                        .checked_sub(image.image_base)
+                        .ok_or("modeled region VA precedes image base")?,
+                );
+                metrics.region_is_loop = Some(region.is_loop);
+                function.mca = Some(metrics);
+            }
             Err(error) => {
                 function.mca = None;
                 let _ = writeln!(
@@ -1119,6 +1240,43 @@ fn inspection_output_document<'a>(
     let opts = inspect_options(config);
     let document = inspect::inspect_document(path, image, function, &opts)?;
     let mut output = render::inspection_document(&document);
+    let span = function_span(image, function)?;
+    let loops = mca::loop_inventory(span)?;
+    if !loops.is_empty() {
+        output.span(
+            Style::Heading,
+            None,
+            format_args!("\nDetected natural loops (header RVA, decoded instructions):\n"),
+        );
+        for info in loops {
+            let rva = info
+                .start_va
+                .checked_sub(image.image_base)
+                .ok_or("loop VA precedes image base")?;
+            output.span(
+                Style::Label,
+                None,
+                format_args!("  {rva:#x}  {} instructions", info.instruction_count),
+            );
+            if info.modelable {
+                output.span(Style::Muted, None, format_args!("  --mca-loop {rva:#x}\n"));
+            } else {
+                output.span(
+                    Style::Warning,
+                    None,
+                    format_args!("  unavailable for MCA\n"),
+                );
+            }
+        }
+    } else {
+        output.span(
+            Style::Muted,
+            None,
+            format_args!(
+                "\nNo natural loops detected; MCA may model a bounded straight-line region.\n"
+            ),
+        );
+    }
     let target = FunctionTarget::from_va(path, function.start_va, image.image_base)
         .ok_or("function VA precedes image base")?;
     let command = inspect::mca_replay_command(path, function, image.image_base, &opts)?;
@@ -1140,25 +1298,99 @@ fn mca_detail_document<'a>(
     function: &model::FunctionReport,
     config: &'a AuditConfig,
     layout: Layout,
-) -> Result<Document<'a>, String> {
-    let region = mca::select_region(function_span(image, function)?)?;
+) -> Result<(Document<'a>, usize), String> {
+    let span = function_span(image, function)?;
+    let regions = if config.mca_all_loops {
+        let inventory = mca::loop_inventory(span)?;
+        if !inventory.iter().any(|info| info.modelable) {
+            let headers = inventory
+                .iter()
+                .map(|info| {
+                    info.start_va
+                        .checked_sub(image.image_base)
+                        .map(|rva| {
+                            format!("{rva:#x} ({} decoded instructions)", info.instruction_count)
+                        })
+                        .ok_or("loop VA precedes image base")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Err(if headers.is_empty() {
+                "selected function has no modelable natural loops".into()
+            } else {
+                format!(
+                    "selected function has no modelable natural loops; unavailable header RVAs: {}",
+                    headers.join(", ")
+                )
+            });
+        }
+        mca::select_regions(span)?
+            .into_iter()
+            .filter(|r| r.is_loop)
+            .collect()
+    } else {
+        vec![select_mca_region(span, image.image_base, config.mca_loop)?]
+    };
     let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
-    let mut summary = mca::run_summary(&tool, &config.mcpu, std::slice::from_ref(&region))?;
-    if summary.len() != 1 {
-        return Err("llvm-mca detail summary did not return exactly one region".into());
+    let summary = mca::run_summary(&tool, &config.mcpu, config.mca_dispatch_width, &regions)?;
+    if summary.len() != regions.len() {
+        return Err("llvm-mca detail summary region count mismatch".into());
     }
-    let metrics = summary
-        .pop()
-        .ok_or("llvm-mca detail summary is missing")??;
-    let detail = mca::run_detail(&tool, &config.mcpu, &region)?;
-    render_mca_detail(
-        path,
-        image.image_base,
-        function,
-        config,
-        layout,
-        (&region, &metrics, &detail),
-    )
+    let mut output = Document::default();
+    let mut failures = 0;
+    for (region, metrics) in regions.iter().zip(summary) {
+        let result = metrics.and_then(|metrics| {
+            let detail = mca::run_detail(&tool, &config.mcpu, config.mca_dispatch_width, region)?;
+            render_mca_detail(
+                path,
+                image.image_base,
+                function,
+                config,
+                layout,
+                (region, &metrics, &detail),
+            )
+        });
+        match result {
+            Ok(document) => output.append(document),
+            Err(error) if config.mca_all_loops => {
+                failures += 1;
+                let rva = region
+                    .start_va
+                    .checked_sub(image.image_base)
+                    .ok_or("loop VA precedes image base")?;
+                output.wrapped_line(
+                    Style::Warning,
+                    layout.width,
+                    2,
+                    &format!(
+                        "  llvm-mca loop at RVA {rva:#x}: ERR: {}",
+                        safe_inline(&error)
+                    ),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if config.mca_all_loops {
+        for info in mca::loop_inventory(span)?
+            .into_iter()
+            .filter(|info| !info.modelable)
+        {
+            let rva = info
+                .start_va
+                .checked_sub(image.image_base)
+                .ok_or("loop VA precedes image base")?;
+            output.wrapped_line(
+                Style::Muted,
+                layout.width,
+                2,
+                &format!(
+                    "  Loop at RVA {rva:#x}: unavailable for MCA ({} decoded instructions)",
+                    info.instruction_count
+                ),
+            );
+        }
+    }
+    Ok((output, failures))
 }
 
 fn render_mca_detail<'a>(
@@ -1177,13 +1409,16 @@ fn render_mca_detail<'a>(
         .checked_sub(image_base)
         .ok_or("modeled region VA precedes image base")?;
     let mut output = Document::default();
+    let dispatch = config
+        .mca_dispatch_width
+        .map_or_else(String::new, |width| format!(" -dispatch={width}"));
     output.wrapped_line(
         Style::Heading,
         layout.width,
         2,
         &format!(
-            "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===",
-            safe_inline(&config.mcpu)
+            "=== llvm-mca -mcpu={}{dispatch} -bottleneck-analysis -timeline ===",
+            safe_inline(&config.mcpu),
         ),
     );
     let name = if layout.expanded && !function.full_name.is_empty() {
@@ -1224,8 +1459,13 @@ fn render_mca_detail<'a>(
         layout.width,
         2,
         &format!(
-            "  IPC: {:.2} | Block RThroughput: {:.1} | Total uOps: {}",
-            metrics.ipc, metrics.block_rthroughput, metrics.total_uops
+            "  IPC: {:.2} | Block RThroughput: {:.1} | Total uOps: {} | Dispatch width: {}",
+            metrics.ipc,
+            metrics.block_rthroughput,
+            metrics.total_uops,
+            metrics
+                .dispatch_width
+                .map_or_else(|| "N/A".into(), |w| w.to_string())
         ),
     );
     output.wrapped_line(
@@ -1245,6 +1485,7 @@ fn render_mca_detail<'a>(
         2,
         "  Bottleneck cause: see raw LLVM analysis below",
     );
+    output.wrapped_line(Style::Muted, layout.width, 2, "  Static scheduling model; dispatch width and modeled resource capacities may differ from measured hardware. Multi-block loops are linearized, without branch probabilities.");
     let _ = output.write_str(&safe_block(detail));
     if !detail.ends_with('\n') {
         let _ = writeln!(output);
@@ -1292,8 +1533,9 @@ fn audit_output_with_options(
                 .map(|document| (options.text(document), Ok(())))
                 .map_err(|error| safe_legacy_output(error, preserve_newlines));
         }
-        let output = mca_detail_document(path, &image, function, config, options.layout())?;
-        return Ok((options.text(output), Ok(())));
+        let (output, failures) =
+            mca_detail_document(path, &image, function, config, options.layout())?;
+        return Ok((options.text(output), combine_mca_gate(Ok(()), failures)));
     }
     let failures = if config.mca {
         populate_mca(&image, &mut report, config)?
@@ -1337,6 +1579,7 @@ fn diff_output(
     let (new_image, mut new) = load_report(candidate, config, options.has_thresholds())?;
     let sort = config.diff_sort();
     let mut diff = DiffReport::compare(&base, &new);
+    diff.filter_symbols(config.sym.as_deref())?;
     diff.sort(sort)?;
     let (baseline_failures, candidate_failures) = if config.mca {
         let pairs = diff.pairs.iter().take(config.effective_top().unwrap_or(5));
@@ -1347,6 +1590,7 @@ fn diff_output(
         let candidate_failures =
             populate_mca_addresses(&new_image, &mut new, config, &new_addresses)?;
         diff = DiffReport::compare(&base, &new);
+        diff.filter_symbols(config.sym.as_deref())?;
         diff.sort(sort)?;
         (baseline_failures, candidate_failures)
     } else {
@@ -1491,6 +1735,7 @@ impl AuditSession {
         let mut diff = None;
         if let Some(base) = &mut baseline {
             let mut comparison = model::diff::DiffReport::compare(&base.report, &candidate.report);
+            comparison.filter_symbols(config.sym.as_deref())?;
             comparison.sort(config.diff_sort())?;
             if config.mca {
                 let pairs = comparison
@@ -1504,6 +1749,7 @@ impl AuditSession {
                 candidate.failures =
                     populate_mca_addresses(&candidate.image, &mut candidate.report, &config, &new)?;
                 comparison = model::diff::DiffReport::compare(&base.report, &candidate.report);
+                comparison.filter_symbols(config.sym.as_deref())?;
                 comparison.sort(config.diff_sort())?;
             }
             diff = Some(comparison);
@@ -1528,9 +1774,9 @@ impl AuditSession {
             failed_regions,
         };
         if let Some(query) = inspect {
-            session.navigate_query(&query, false)?;
+            session.navigate_query(&query, false, false)?;
         } else if let Some(query) = detail {
-            session.navigate_query(&query, true)?;
+            session.navigate_query(&query, true, true)?;
         }
         Ok(session)
     }
@@ -1560,17 +1806,39 @@ impl AuditSession {
         Ok((side, side.function(rva)?))
     }
 
-    fn navigate_query(&mut self, query: &str, mca: bool) -> Result<(), String> {
+    fn navigate_query(&mut self, query: &str, mca: bool, strict_loop: bool) -> Result<(), String> {
         if self.diff.is_some() && query.starts_with('#') {
             return Err("diff rows have no ranks; select a candidate symbol or exact RVA".into());
         }
-        let mut ranked = render::ranked_functions(&self.candidate.report, &self.config)?;
+        let mut ranked = if let Some(diff) = &self.diff {
+            let eligible: std::collections::BTreeSet<_> = diff
+                .pairs
+                .iter()
+                .map(|pair| pair.candidate.start_va)
+                .chain(diff.unmatched_candidate.iter().map(|f| f.start_va))
+                .collect();
+            self.candidate
+                .report
+                .functions
+                .iter()
+                .filter(|f| eligible.contains(&f.start_va))
+                .collect()
+        } else {
+            render::ranked_functions(&self.candidate.report, &self.config)?
+        };
         if query.starts_with('#')
             && let Some(limit) = self.config.effective_top()
         {
             ranked.truncate(limit);
         }
         let function = inspect::resolve_query(&ranked, self.candidate.report.image_base, query)?;
+        if mca && strict_loop && self.config.mca_loop.is_some() {
+            select_mca_region(
+                function_span(&self.candidate.image, function)?,
+                self.candidate.report.image_base,
+                self.config.mca_loop,
+            )?;
+        }
         let rva = function
             .start_va
             .checked_sub(self.candidate.report.image_base)
@@ -1597,6 +1865,26 @@ impl AuditSession {
         // A report modeled with --mca still has an ordinary disassembly
         // action. The explicit MCA action runs the distinct detail mode.
         config.mca = false;
+        let (side, function) = self.target(action)?;
+        config.mca_loop = config.mca_loop.filter(|&rva| {
+            side.report
+                .image_base
+                .checked_add(rva)
+                .is_some_and(|va| function.start_va <= va && va < function.end_va)
+        });
+        if !config.mca_all_loops && config.mca_loop.is_none() {
+            config.mca_loop = function
+                .mca
+                .as_ref()
+                .filter(|metrics| {
+                    metrics.mcpu == config.mcpu
+                        && metrics.region_is_loop == Some(true)
+                        && config
+                            .mca_dispatch_width
+                            .is_none_or(|width| metrics.dispatch_width == Some(width))
+                })
+                .and_then(|metrics| metrics.region_rva);
+        }
         if let OwnedAction::McaDetail { mcpu, .. } = action
             && mcpu != &config.mcpu
         {
@@ -1653,6 +1941,11 @@ impl AuditSession {
         }
         if !has("--mcpu") && !has("--cpu") {
             result.extend(["--mcpu".into(), self.config.mcpu.clone()]);
+        }
+        if !has("--mca-dispatch-width")
+            && let Some(width) = self.config.mca_dispatch_width
+        {
+            result.extend(["--mca-dispatch-width".into(), width.to_string()]);
         }
         if !has("--fma-window") {
             result.extend(["--fma-window".into(), self.config.fma_window.to_string()]);
@@ -1741,10 +2034,16 @@ impl Session for AuditSession {
         } else {
             let (side, function) = self.target(action)?;
             let config = self.action_config(action)?;
-            let document = match action {
-                OwnedAction::Inspect { .. } => {
-                    inspection_output_document(&side.report.binary, &side.image, function, &config)?
-                }
+            let (document, failures) = match action {
+                OwnedAction::Inspect { .. } => (
+                    inspection_output_document(
+                        &side.report.binary,
+                        &side.image,
+                        function,
+                        &config,
+                    )?,
+                    0,
+                ),
                 OwnedAction::McaDetail { .. } => mca_detail_document(
                     &side.report.binary,
                     &side.image,
@@ -1754,6 +2053,7 @@ impl Session for AuditSession {
                 )?,
             };
             let owned = OwnedDocument::from_document(&document);
+            self.failed_regions += failures;
             self.pages.push((action.clone(), owned));
             self.pages.len() - 1
         };
@@ -1786,14 +2086,14 @@ impl Session for AuditSession {
                     "inspect" | "--inspect" | "--asm" | "mca-detail" | "--mca-detail"
                 ) =>
             {
-                self.navigate_query(query, cmd.contains("mca"))?;
+                self.navigate_query(query, cmd.contains("mca"), false)?;
                 Ok(CommandOutcome::Redraw)
             }
             [audit, cmd, query]
                 if audit == "audit"
                     && matches!(cmd.as_str(), "--inspect" | "--asm" | "--mca-detail") =>
             {
-                self.navigate_query(query, cmd.contains("mca"))?;
+                self.navigate_query(query, cmd.contains("mca"), false)?;
                 Ok(CommandOutcome::Redraw)
             }
             [cmd, rest @ ..] if cmd == "ls" => {
@@ -2068,7 +2368,7 @@ mod tests {
         // A report with MCA columns must still allow non-MCA disassembly;
         // this RyuJIT fixture cannot use the external assembly bridge.
         session.config.mca = true;
-        assert!(session.navigate_query("Duplicate", false).is_err());
+        assert!(session.navigate_query("Duplicate", false, false).is_err());
         session.activate(&inspect(0x20)).unwrap();
         assert_eq!(session.pages.len(), 1);
         let first = session.current;
@@ -2179,6 +2479,9 @@ mod tests {
         report.binary = PathBuf::from("fixture with spaces.asm");
         let metrics = model::McaMetrics {
             mcpu: config.mcpu.clone(),
+            dispatch_width: Some(4),
+            region_rva: Some(0x10),
+            region_is_loop: Some(false),
             ipc: 1.25,
             block_rthroughput: 2.5,
             total_uops: 100,

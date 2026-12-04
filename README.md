@@ -122,6 +122,8 @@ Native symbols and PDBs take precedence over inferred names. Use `--pdb <PATH>` 
 cargo fma audit app.exe --dbghelp --top 5 --pressure
 cargo fma audit app.exe --top 5 --mca --mcpu znver2
 cargo fma audit app.exe --mca-detail 0x1234 --mcpu znver2
+cargo fma audit app.exe --mca-detail 0x1234 --mca-loop 0x1260 --mca-dispatch-width 6
+cargo fma audit app.exe --mca-detail 0x1234 --mca-all-loops --mca-dispatch-width 6
 cargo fma audit app.exe --inspect '#1' --top 5 --print-asm-cmds
 cargo fma audit app.exe --inspect 0x1234 --fma-obj app.fma.o
 cargo fma audit app.exe --top 5 --print-asm-cmds --fast-mode-hint
@@ -131,6 +133,10 @@ cargo asm --file app.fma.o --intel -- my_crate::dot
 The built-in `llvm-mca` runner models selected loops (or bounded function regions), reporting IPC, reciprocal throughput and bottlenecks for the selected scheduling model (default `znver2`); `--mca-detail` identifies the region and adds a timeline. These are static model estimates, not measured performance. Missing/failed tools are reported rather than inventing results. A failed region is reported as unavailable or `ERR`, without hiding valid results for other functions; a model failure makes the command fail. `--inspect` (alias `--asm`) accepts rank, exact RVA or symbol. Option A uses `cargo asm --file` when a suitable object/binary and unambiguous authoritative symbol identify the selected function; otherwise the annotated `iced-x86` disassembly shows the actual instructions, loop/block structure and FMA/spill/hazard tags, with the fallback reason. `--fma-obj` overrides object selection. Use `--keep-temps` to retain intermediate build objects.
 
 For annotated inspection with MCA, replace `--inspect` with `--mca-detail` using the same selector and remove `--mca`. Summary MCA requires a resolvable `llvm-mca` even when the selection has no modelable region.
+
+`--inspect` lists detected natural-loop header RVAs, including loops outside the supported region bounds. Use `--mca-loop 0xRVA` with `--mca-detail <function>` or with `--mca` (the containing function must be among the selected top rows). The loop RVA is relative to the audited image, not the function. Use `--mca-detail <function> --mca-all-loops` to model every eligible loop in that function; unsupported loops and LLVM failures are identified separately. Without an explicit loop, the default is a static innermost-loop/compute-density heuristic, not a hotness measurement. Multi-block loops are linearized from the actual header; MCA does not model dynamic branch probabilities.
+
+`--mca-dispatch-width N` passes LLVM's `-dispatch=N` to summary and detail, and is retained in MCA replay commands. It defaults to the selected CPU model's width. For example, some LLVM versions model `znver2` at width 4; width 6 is an optional sensitivity experiment. Changing it does not change all other scheduling-model assumptions or establish measured IPC. Summary text and JSON include the actual reported dispatch width and modeled region RVA. Total uOps are LLVM's simulated total across its iterations, not a static instruction count.
 
 `--print-asm-cmds` prints replay commands using the selected binary and its exact `0xRVA`. A rank such as `'#1'` is specific to the current filters and sort order; an RVA identifies the same function after ranking changes, even for duplicate names, synthetic symbols, or inferred DbgHelp names. `--fast-mode-hint` prints a separate source rebuild hint, not an address-exact replacement for inspection.
 
@@ -211,11 +217,12 @@ cargo fma fast -- --target-dir target/fast
 cargo fma nuclear -- --target-dir target/nuclear
 cargo fma audit --diff target/fast/release/my_app.exe target/nuclear/release/my_app.exe --top 5
 cargo fma audit --diff base.exe new.exe --top 5 --sort fma-delta --json
+cargo fma audit --diff base.exe new.exe --sym 'shuffles::shuffle_shishua_portable_simd' --mca --mca-dispatch-width 6 --json
 cargo fma audit new.exe --top 5 --pressure --by-crate --matrix width,op --json
 cargo fma audit new.exe --json --fail-on-unfused 20 --fail-on-hazards 0
 ```
 
-Diff values are candidate minus baseline. Match tiers are authoritative name (`T1:name`), string/import anchors (`T2:anchor`), and CFG shape plus FP constants (`T3:cfg+const`); the latter two are heuristic, and unmatched functions are reported rather than forced into pairs. The text view reports binary-wide and per-function deltas, including FMA, unfused, spill, packed FP and optional comparable MCA IPC. Delta sort keys: `fma-delta, unfused-delta, packed-fp-delta, spill-delta, insn-delta, pressure-delta`. `--top` limits diff text rows, not JSON pairs. Diff is binary-wide, not a filtered comparison.
+Diff values are candidate minus baseline. Match tiers are authoritative name (`T1:name`), string/import anchors (`T2:anchor`), and CFG shape plus FP constants (`T3:cfg+const`); the latter two are heuristic, and unmatched functions are reported rather than forced into pairs. The text view reports binary-wide and per-function deltas, including FMA, unfused, spill, packed FP and optional comparable MCA IPC. Delta sort keys: `fma-delta, unfused-delta, packed-fp-delta, spill-delta, insn-delta, pressure-delta`. `--top` limits diff text rows, not JSON pairs. `--sym REGEX` filters matched rows if either identity matches, and filters unmatched functions separately, after global matching and before top-N or MCA selection. Binary-wide summary totals and CI gates remain unchanged. Filtered or expanded text and JSON include direct/folded spills, GPR/vector transfers and comparable MCA uOps/throughput deltas; JSON includes per-side MCA metadata. MCA deltas require the same CPU and dispatch width. Inspect each side's chosen loop when comparing functions with different control flow.
 
 Tier 1 uses Native and PDB symbols. RyuJIT methods may appear as unmatched even when their names agree.
 

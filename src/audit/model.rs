@@ -734,6 +734,15 @@ pub struct RegisterPressure {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct McaMetrics {
     pub mcpu: String,
+    /// Actual dispatch width reported by LLVM, if available.
+    #[serde(default)]
+    pub dispatch_width: Option<u32>,
+    /// Start RVA of the modeled region, when known by the caller.
+    #[serde(default)]
+    pub region_rva: Option<u64>,
+    /// Whether the modeled region is a loop rather than the fallback body.
+    #[serde(default)]
+    pub region_is_loop: Option<bool>,
     pub ipc: f64,
     pub block_rthroughput: f64,
     pub total_uops: u64,
@@ -935,6 +944,12 @@ pub struct AuditConfig {
     #[serde(default = "default_mcpu")]
     pub mcpu: String,
     #[serde(default)]
+    pub mca_dispatch_width: Option<u32>,
+    #[serde(default)]
+    pub mca_loop: Option<u64>,
+    #[serde(default)]
+    pub mca_all_loops: bool,
+    #[serde(default)]
     pub llvm_mca: Option<PathBuf>,
     #[serde(default)]
     pub inspect: Option<String>,
@@ -970,6 +985,9 @@ impl Default for AuditConfig {
             mca: false,
             mca_detail: None,
             mcpu: default_mcpu(),
+            mca_dispatch_width: None,
+            mca_loop: None,
+            mca_all_loops: false,
             llvm_mca: None,
             inspect: None,
             fma_obj: None,
@@ -1019,6 +1037,39 @@ mod tests {
             ..ordinary
         };
         assert!(diff.needs_pressure_analysis());
+    }
+
+    #[test]
+    fn legacy_mca_metadata_and_config_deserialize_without_new_fields() {
+        let legacy = serde_json::json!({
+            "mcpu": "znver2",
+            "ipc": 2.0,
+            "block_rthroughput": 1.0,
+            "total_uops": 200,
+            "bottleneck": null
+        });
+        let metrics: McaMetrics = serde_json::from_value(legacy).unwrap();
+        assert_eq!(metrics.dispatch_width, None);
+        assert_eq!(metrics.region_rva, None);
+        assert_eq!(metrics.region_is_loop, None);
+        let metrics = McaMetrics {
+            region_rva: Some(0x1234),
+            region_is_loop: Some(true),
+            ..metrics
+        };
+        let round_trip: McaMetrics =
+            serde_json::from_value(serde_json::to_value(&metrics).unwrap()).unwrap();
+        assert_eq!(round_trip, metrics);
+        let mut current = serde_json::to_value(AuditConfig::default()).unwrap();
+        let object = current.as_object_mut().unwrap();
+        for key in ["mca_dispatch_width", "mca_loop", "mca_all_loops"] {
+            object.remove(key);
+        }
+        let config: AuditConfig = serde_json::from_value(current).unwrap();
+        assert_eq!(config, AuditConfig::default());
+        assert_eq!(config.mca_dispatch_width, None);
+        assert_eq!(config.mca_loop, None);
+        assert!(!config.mca_all_loops);
     }
 
     #[test]
