@@ -50,6 +50,8 @@ Keep dependencies minimal and feature-trimmed (no `clap`, no `nasm`/`masm` forma
   - `libloading = "0.8"`
   - `windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_System_Threading"] }`
 
+For v0.6, use the standard library and existing dependencies where they suffice. At most one new, feature-trimmed terminal crate is allowed if needed for terminal sizing, input, or mouse support. `Cargo.toml` is protected and any change to it requires manual maintainer merge through the existing governance checks.
+
 ---
 
 ## 3. Stage 1 Specification (`v0.2-core-engine-filters`)
@@ -125,7 +127,7 @@ Resolve each `FunctionSpan` in strict priority order and tag `SymbolOrigin::{Nat
 1. **`Native`:** `image.native_symbols` (COFF/ELF symtab, PE exports).
 2. **`Pdb`:** Pure-Rust `pdb` crate — auto-locate via PE CodeView RSDS path (checking beside binary first) or explicit `--pdb <path>`; read `S_GPROC32`/`S_LPROC32`/`S_PUB32` via `address_map()`.
 3. **`DbgHelp` (Windows only, `--dbghelp [PATH]`):**
-   - Bare `--dbghelp` auto-resolves `dbghelp.dll` in order: `CWD -> binary directory -> PATH -> System32`; explicit `--dbghelp <dll_path>` loads that exact DLL via `libloading::Library::new`.
+   - Provider selection and trust follow [the v0.6 DbgHelp rules](#72-exact-inspection-symbol-diagnostics-and-analysis-correctness-g-15).
    - Default mapped mode: map target PE into current process with `LoadLibraryExW(path, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE | DONT_RESOLVE_DLL_REFERENCES)` (never runs `DllMain`), clear low 2 flag bits (`(hmodule as usize) & !0x3`), call `SymInitializeW(GetCurrentProcess(), sym_path, 0)` + `SymLoadModuleExW`, and query `SymFromAddrW` for unresolved spans (requiring `disp == 0` unless `--dbghelp-fuzzy`).
    - Support `--dbghelp-no-map` fallback using synthetic handle `0x1337` + `image.image_base`.
    - Wrap `HMODULE` and DbgHelp session in RAII drop guards (`SymCleanup`, `FreeLibrary`) and document every `unsafe` block with `// SAFETY:`.
@@ -177,7 +179,43 @@ Render binary-wide deltas (`Δinsns`, `.text Δ%`, ISA gen shifts, `ΔFMA3`, `Δ
 
 ---
 
-## 7. Verification & Safety Gates
+## 7. Stage 5 Specification — `v0.6-cli-usability-parity`
+
+[Issue #56](https://github.com/ondrejmalik/cargo-fma/issues/56) defines this stage. Issues #57–#63 carry the implementation and verification scope. [The HTML prototype](../prototype.html) illustrates audit views, function and MCA drill-down, completion, presets, and paging. The production interface is the existing one-shot CLI plus an opt-in line-oriented terminal session. Full-screen TUI, web server, and GUI frontend are out of scope.
+
+### 7.1 Semantic terminal rendering (`G-14`)
+
+- Apply standard ANSI SGR colors to human-readable audit output. Keep headings, textual tags, counts, signed deltas, symbol provenance (including `~`), and warning labels meaningful in plain text. Reset styling at each span boundary where needed to prevent bleed. Use terminal display columns for width-aware tables and annotated views. Trim, wrap, or reflow readable text as needed while preserving exact RVA selectors and copyable commands. Measure visible text without counting styling bytes.
+- Evaluate color policy in this order.
+  1. `--json` always emits plain JSON on stdout, regardless of terminal state, environment, or color flag. Keep diagnostics on stderr and preserve the JSON schema and CI gate behavior.
+  2. Explicit `--color=always` enables color and `--color=never` disables it for text. These modes override TTY and environment checks.
+  3. `--color=auto` is the default. Enable color only for a TTY output stream with `TERM` other than `dumb` and with `NO_COLOR` unset or empty. Redirects and pipes are plain in auto mode.
+- Escape untrusted symbol text and other input-derived display text before layout and styling, including control characters that could change terminal state or introduce fake rows. Apply the same boundary to external tool output. Keep original values available to symbol resolution and argument handling. Emit terminal controls only from the renderer or the active session.
+
+### 7.2 Exact inspection, symbol diagnostics, and analysis correctness (`G-15`)
+
+- Bind each inspection, MCA detail, and replay action to its audited input and the displayed function's exact start RVA. Carry any options needed to reproduce the selection, including symbol and MCA options where applicable. Diff actions identify the binary side as well as the RVA. Store the target with the row when it is produced. Generated `cargo fma audit` commands use `0xRVA` and shell-appropriate quoting. Never reconstruct a selection from rank, a truncated label, or a name lookup in a new sort or filter. Explicit CLI `#N` queries retain their current meaning within the caller's filtered and sorted list.
+- Preserve the selected function through `cargo-show-asm` interoperability, artifact selection, and annotated `iced-x86` fallback. Use the bridge only when the selected function can be identified unambiguously in its artifact. If exact identity cannot be established or the bridge is unavailable, explain the fallback and disassemble the audited function span. Keep exact-RVA replay available for Native, PDB, DbgHelp, Synthetic, and RyuJIT symbols.
+- `--dbghelp` is an explicit opt-in to loading a trusted symbol provider; ordinary audits never load it. Bare `--dbghelp` selects the first existing `dbghelp.dll` in CWD, target binary directory, cargo-fma executable directory, PATH, then System32; an explicit path selects that exact provider. Canonicalize the selected path, report it and the lookup coverage, and reject the target itself (including file aliases). Users must trust the opted-in provider and its dependencies; tests never load an unverified third-party DLL. Report the selected provider, mapped or no-map mode, and resolution or failure in diagnostics. Preserve resolver priority, exact displacement by default, explicit fuzzy opt-in, and inferred `DbgHelp` provenance. Keep Windows target mapping static and DbgHelp FFI inside `symbols.rs` under the existing safety and RAII rules.
+- Keep report counters, JSON, CI thresholds, pressure/spill metrics, and annotated inspection consistent with the analyzer for the same scope. Use exact decoded instruction and CFG information for FMA3, unfused pairs, spills, and SSE↔AVX hazards. Preserve existing count distinctions and filter denominators.
+
+### 7.3 MCA and opt-in interactive navigation (`G-16`)
+
+- Pair the MCA summary and detail with the exact selected function, analyzed region, and CPU. Identify the actual region in detail output. Use real `llvm-mca` results and surface tool discovery, execution, or parse failures. Preserve batched summary execution and keep missing or unsupported results distinguishable in plain text.
+- Enter interactive mode only on explicit request. Use the existing audit parser and analysis paths for a line-oriented audit prompt with completion, composable filter and view presets, and paging for long reports. Provide shell completion scripts or generation for the one-shot audit CLI (at least PowerShell and Bash), using the actual supported options and values; document installation and invocation. Keep one-shot invocations usable with pipes, redirects, and JSON. Require interactive input and output for session controls, and restore terminal state on exit, interruption, or error.
+- In a supported active terminal session, rank and function-name text in ranked rows, function-name text in diff rows, and MCA metrics must be actual mouse targets on the visible report text. A click dispatches the corresponding inspection or MCA detail inside the current session using the stored input and exact RVA. This must work after layout and paging changes, with hit testing limited to the currently visible text. OSC 8 links, shell execution, and external URL handlers are excluded as activation mechanisms.
+- Provide keyboard selection and activation for the same actions, including in interactive terminals without mouse input. Expose copyable exact-RVA commands for replay from a regular shell, including through `--print-asm-cmds` in one-shot reports. Use the same exact targets for mouse, keyboard, and copied commands.
+
+### 7.4 End-to-end verification and README (`G-17`)
+
+- Cover TTY and redirected output, color precedence (including empty and nonempty `NO_COLOR`), JSON and gate compatibility, narrow terminal widths, and control characters in untrusted text. Verify that clicks on rendered text in a supported terminal session activate the expected RVA and that keyboard and copied-command paths select that same function. Exercise paging, in-session completion, one-shot shell completion in PowerShell and Bash (including flags, values and path candidates), presets, duplicate names, and changes in filter or sort order that move a function's rank.
+- Exercise real native x86-64 PE input with static fixtures, including stripped or symbol-poor inspection and a Windows DbgHelp path that uses a trusted provider when available. Build or generate fixtures as needed and audit their files without executing them. Keep existing ELF, COFF, RyuJIT, diff, and build-mode coverage and keep existing verification gates intact.
+- Run `python scripts/ci.py all` on Windows and Linux. Preserve existing decode and analysis performance requirements. Keep terminal formatting and action bookkeeping out of decode hot paths and avoid extra decoding or analysis just to render or navigate a report. Check performance under the existing controlled `B A A B` gate.
+- Document `--color` precedence, supported terminal environments and ways to opt in and exit, click and keyboard controls, exact-RVA replay, prompt and shell completion setup, presets, paging, trusted DbgHelp selection, and optional `cargo-show-asm` and `llvm-mca` requirements and diagnostics in `README.md`.
+
+---
+
+## 8. Verification & Safety Gates
 
 1. **`python scripts/ci.py all`** must pass 100% locally and in CI:
    - `hygiene`: no truncation markers, no tracked binaries, `HANDOFF.md <= 200` lines, governance unit tests green.
