@@ -6,6 +6,7 @@ mod mca;
     reason = "Later audit stages consume the remaining shared model"
 )]
 mod model;
+pub(crate) mod presentation;
 mod render;
 mod symbols;
 
@@ -13,7 +14,12 @@ use analyze::inspect;
 use model::{
     AuditConfig, DbgHelpConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth, SortKey,
 };
+use presentation::{
+    ColorChoice, Document, FunctionTarget, Layout, Style, safe_block, safe_inline,
+    safe_legacy_output,
+};
 use regex::Regex;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use symbols::{DbgHelpPath, SymbolOptions};
 
@@ -57,6 +63,9 @@ fn sort_key(value: &str) -> Result<SortKey, String> {
 struct OutputOptions {
     baseline: Option<PathBuf>,
     json: bool,
+    color: ColorChoice,
+    width: Option<usize>,
+    expanded: bool,
     max_unfused: Option<u64>,
     max_hazards: Option<u64>,
 }
@@ -82,6 +91,31 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     let mut ambiguous_dbghelp = false;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if matches!(option, "--color" | "--width") {
+            let value = arg
+                .split_once('=')
+                .map(|(_, value)| value)
+                .or_else(|| args.next().map(String::as_str))
+                .unwrap_or("");
+            if option == "--color" {
+                output.color = match value {
+                    "auto" => ColorChoice::Auto,
+                    "always" => ColorChoice::Always,
+                    "never" => ColorChoice::Never,
+                    _ => return Err("--color requires auto, always or never".into()),
+                };
+            } else {
+                output.width = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--width requires a positive column count")?,
+                );
+            }
+            continue;
+        }
         let f = config.filter;
         config.filter = match arg.as_str() {
             "--scalar" => f.with_width(SimdWidth::Scalar),
@@ -166,6 +200,10 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             }
             "--json" => {
                 output.json = true;
+                f
+            }
+            "--expanded" => {
+                output.expanded = true;
                 f
             }
             "--diff" => {
@@ -391,9 +429,13 @@ fn load_report(
     require_jit_footer: bool,
 ) -> Result<(model::LoadedImage, model::AuditReport), String> {
     if !path.is_file() {
-        return Err(format!("binary not found: {}", path.display()));
+        return Err(format!(
+            "binary not found: {}",
+            safe_inline(&path.to_string_lossy())
+        ));
     }
-    let image = loader::load_image(path, require_jit_footer)?;
+    let image = loader::load_image(path, require_jit_footer)
+        .map_err(|error| safe_legacy_output(error, !path.to_string_lossy().contains('\n')))?;
     // The CFG pass is opt-in. Ranking by spills/pressure and rolling up spills
     // need it even when the user has not requested the pressure columns.
     let mut report = if !config.pressure && config.needs_pressure_analysis() {
@@ -470,11 +512,21 @@ fn populate_mca_addresses(
                 addresses.push(function.start_va);
                 regions.push(region);
             }
-            Err(error) => eprintln!("llvm-mca: {}: {error}", function.short_name),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "llvm-mca: {}: {}",
+                    safe_inline(&function.short_name),
+                    safe_inline(&error)
+                );
+            }
         }
     }
     if regions.is_empty() {
-        eprintln!("llvm-mca: unavailable (no modelable selected region)");
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "llvm-mca: unavailable (no modelable selected region)"
+        );
         return Ok(());
     }
     let metrics = mca::run_summary(&tool, &config.mcpu, &regions)?;
@@ -515,6 +567,14 @@ impl OutputOptions {
     fn has_thresholds(&self) -> bool {
         self.max_unfused.is_some() || self.max_hazards.is_some()
     }
+
+    fn layout(&self) -> Layout {
+        Layout::for_stdout(self.width, self.expanded)
+    }
+
+    fn text(&self, document: Document<'_>) -> String {
+        document.into_text(self.color.for_stdout(self.json))
+    }
 }
 
 // A failed threshold still has a complete report to print to stdout.
@@ -530,6 +590,8 @@ fn audit_output_with_options(
     }
     let (image, mut report) = load_report(path, config, options.has_thresholds())?;
     if let Some(query) = config.inspect.as_deref().or(config.mca_detail.as_deref()) {
+        use std::fmt::Write as _;
+
         let mut ranked = render::ranked_functions(&report, config)?;
         // A rank refers to the displayed table. Exact addresses and names
         // search the full function-filtered set, independent of top-N.
@@ -540,31 +602,59 @@ fn audit_output_with_options(
         }
         let function = inspect::resolve_query(&ranked, report.image_base, query)?;
         if config.inspect.is_some() {
-            return inspect::inspect_function(path, &image, function, &inspect_options(config))
-                .map(|s| (s, Ok(())));
+            // Errors still arrive as flattened strings. Successful inspection
+            // uses typed spans and preserves structural newlines independently.
+            let preserve_newlines = !function.short_name.contains('\n')
+                && !config.mcpu.contains('\n')
+                && ![Some(path), config.fma_obj.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.to_string_lossy().contains('\n'));
+            return inspect::inspect_document(path, &image, function, &inspect_options(config))
+                .map(|document| (options.text(render::inspection_document(&document)), Ok(())))
+                .map_err(|error| safe_legacy_output(error, preserve_newlines));
         }
         let region = mca::select_region(function_span(&image, function)?)?;
         let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
         let detail = mca::run_detail(&tool, &config.mcpu, &region)?;
-        return Ok((
-            format!(
-                "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===\n  {} (rva={:#x}) | {} at {:#x} ({} instructions)\n{detail}",
-                config.mcpu,
-                function.short_name,
-                function
-                    .start_va
-                    .checked_sub(report.image_base)
-                    .ok_or("function VA precedes image base")?,
-                if region.is_loop {
-                    "loop"
-                } else {
-                    "straight-line region"
-                },
-                region.start_va,
-                region.instruction_count()
+        let target = FunctionTarget::from_va(&report.binary, function.start_va, report.image_base)
+            .ok_or("function VA precedes image base")?;
+        let mut output = Document::default();
+        let layout = options.layout();
+        output.wrapped_line(
+            Style::Heading,
+            layout.width,
+            2,
+            &format!(
+                "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===",
+                safe_inline(&config.mcpu)
             ),
-            Ok(()),
-        ));
+        );
+        let _ = write!(output, "  ");
+        let name = if layout.expanded && !function.full_name.is_empty() {
+            &function.full_name
+        } else {
+            &function.short_name
+        };
+        output.span(
+            Style::Emphasis,
+            Some(presentation::ActionTarget::Inspect(target)),
+            format_args!("{}", safe_inline(name)),
+        );
+        let _ = writeln!(
+            output,
+            " (rva={:#x}) | {} at {:#x} ({} instructions)",
+            target.rva,
+            if region.is_loop {
+                "loop"
+            } else {
+                "straight-line region"
+            },
+            region.start_va,
+            region.instruction_count(),
+        );
+        let _ = output.write_str(&safe_block(&detail));
+        return Ok((options.text(output), Ok(())));
     }
     if config.mca {
         populate_mca(&image, &mut report, config)?;
@@ -580,7 +670,7 @@ fn audit_output_with_options(
     let rendered = if options.json {
         render::render_json(&report, config)?
     } else {
-        render::render_report(&report, config)?
+        options.text(render::report_document(&report, config, options.layout())?)
     };
     Ok((rendered, gate))
 }
@@ -594,7 +684,7 @@ fn diff_output(
     use model::diff::DiffReport;
     let (base_image, mut base) = load_report(baseline, config, false)?;
     let (new_image, mut new) = load_report(candidate, config, options.has_thresholds())?;
-    let sort = config.sort.unwrap_or(SortKey::FmaDelta);
+    let sort = config.diff_sort();
     let mut diff = DiffReport::compare(&base, &new);
     diff.sort(sort)?;
     if config.mca {
@@ -612,24 +702,16 @@ fn diff_output(
         options,
     );
     let rendered = if options.json {
-        serde_json::to_string_pretty(&diff)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?
-            + "\n"
+        render::render_json_value(&diff)?
     } else {
-        render::render_diff(&diff, config)?
+        options.text(render::diff_document(&diff, config, options.layout()))
     };
     Ok((rendered, gate))
 }
 
-#[cfg(test)]
-fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
-    audit_output_with_options(path, config, &OutputOptions::default()).map(|(s, _)| s)
-}
-
 fn run_audit(path: &Path, config: &AuditConfig, options: &OutputOptions) -> Result<(), String> {
     let (rendered, gate) = audit_output_with_options(path, config, options)?;
-    print!("{rendered}");
-    gate
+    presentation::write_output(std::io::stdout().lock(), &rendered, gate)
 }
 
 #[cfg(test)]
@@ -761,6 +843,9 @@ mod tests {
         };
         let options = OutputOptions {
             json: true,
+            color: ColorChoice::Always,
+            width: Some(22),
+            expanded: true,
             max_unfused: Some(0),
             max_hazards: Some(0),
             ..Default::default()
@@ -832,6 +917,36 @@ mod tests {
     }
 
     #[test]
+    fn presentation_flags_parse_and_validate_independently_of_analysis() {
+        let parse =
+            |args: &[&str]| parse_cli(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>());
+        let (_, config, options) = parse(&[
+            "sample.asm",
+            "--color=always",
+            "--width",
+            "60",
+            "--expanded",
+        ])
+        .unwrap();
+        assert_eq!(config, AuditConfig::default());
+        assert_eq!(options.color, ColorChoice::Always);
+        assert_eq!(options.width, Some(60));
+        assert!(options.expanded);
+        let (_, _, options) = parse(&["sample.asm", "--color", "never", "--width=32"]).unwrap();
+        assert_eq!(options.color, ColorChoice::Never);
+        assert_eq!(options.width, Some(32));
+        for flag in [
+            "--color",
+            "--color=bad",
+            "--width",
+            "--width=0",
+            "--width=-1",
+        ] {
+            assert!(parse(&["sample.asm", flag]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
     fn mca_and_inspection_options_compose() {
         let (_, config) = parse("x --top 3 --pressure --mca --mcpu znver3 --llvm-mca tool --print-asm-cmds --fast-mode-hint --fma-obj x.fma.o").unwrap();
         assert_eq!(config.effective_top(), Some(3));
@@ -870,6 +985,66 @@ mod tests {
     }
 
     #[test]
+    fn native_inspection_styles_diagnostics_and_fallback_independently() {
+        let base = 0x1_4000_0000;
+        let start = base + 0x10;
+        let code = [0xc5, 0xf8, 0x59, 0xc1, 0xc5, 0xf8, 0x58, 0xd8, 0xc3];
+        let config = AuditConfig::default();
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        for (path, name) in [
+            ("program.exe", "math::rotate"),
+            ("program\n[SPILL].exe", "math::rotate\n[FMA3]\u{1b}[2J"),
+        ] {
+            let image = model::LoadedImage {
+                format: model::BinaryFormat::Pe64,
+                abi: model::CallAbi::Win64,
+                image_base: base,
+                native_symbols: [(start, name.to_owned()), (base + 0x20, name.to_owned())].into(),
+                functions: vec![model::FunctionSpan {
+                    start_va: start,
+                    end_va: start + code.len() as u64,
+                    bytes: code.to_vec(),
+                    raw_name: Some(name.to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let report = analyze::analyze_image(&image, &config).unwrap();
+            let function = inspect::resolve_query(&[&report.functions[0]], base, "0x10").unwrap();
+            // The duplicate native symbol forces the bridge preflight to
+            // reject the selector before reading a file or spawning cargo.
+            let binary = Path::new(path);
+            let document =
+                inspect::inspect_document(binary, &image, function, &inspect_options(&config))
+                    .unwrap();
+            let plain = render::inspection_document(&document).into_text(false);
+            let colored = render::inspection_document(&document).into_text(true);
+            assert_eq!(sgr.replace_all(&colored, ""), plain);
+            if !name.contains('\n') {
+                let legacy =
+                    inspect::inspect_function(binary, &image, function, &inspect_options(&config))
+                        .unwrap();
+                assert_eq!(plain, legacy);
+            } else {
+                assert!(plain.contains(r"program\n[SPILL].exe"));
+                assert!(plain.contains(r"math::rotate\n[FMA3]\u{1b}[2J"));
+                assert!(!plain.contains("\n[FMA3]"));
+                assert!(!plain.contains("\n[SPILL]"));
+                assert!(!plain.contains('\x1b'));
+                assert!(!colored.contains("\x1b[32m [FMA3]"));
+            }
+            assert!(plain.contains("rva=0x000010 | origin=Native"));
+            let diagnostic = plain.find("also matches a symbol at RVA 0x20").unwrap();
+            let fallback = plain.find("[Option A Fallback]").unwrap();
+            assert!(diagnostic < fallback);
+            assert!(colored.contains("\x1b[33m  cargo asm selector"));
+            assert!(colored.contains("\x1b[1;34m  [Option A Fallback]"));
+            assert!(colored.contains("\x1b[2m    0x0000000140000010  \x1b[0m"));
+            assert!(colored.contains("\x1b[33m [UNFUSED-FMA]\x1b[0m"));
+        }
+    }
+
+    #[test]
     fn replay_generated_rvas_through_cli_dispatch_with_duplicate_jit_names() {
         let path = std::env::temp_dir().join(format!(
             "cargo-fma-replay-{}-{}.asm",
@@ -899,7 +1074,7 @@ mod tests {
                 "0F58C1 addps xmm0,xmm1\n",
                 "C3 ret\n",
                 "; Total bytes of code 4\n",
-                "; Assembly listing for method Other.Type:Update() (FullOpts)\n",
+                "; Assembly listing for method Other.Type:Update\u{202e}\u{9b}4m() (FullOpts)\n",
                 "C3 ret\n",
                 "; Total bytes of code 1\n",
             ),
@@ -908,11 +1083,46 @@ mod tests {
         // Exercise the same parser, loader, symbol resolver, ranking,
         // rendering and inspection dispatch as run_cli, capturing its output.
         let invoke = |flags: &[&str]| {
-            let mut args = vec![listing.0.to_string_lossy().into_owned()];
+            let mut args = vec![
+                listing.0.to_string_lossy().into_owned(),
+                "--color=never".into(),
+            ];
             args.extend(flags.iter().map(|flag| (*flag).to_owned()));
-            let (path, config) = parse_args(&args)?;
-            audit_output(&path, &config)
+            let (path, config, options) = parse_cli(&args)?;
+            audit_output_with_options(&path, &config, &options).map(|(text, _)| text)
         };
+        let plain = invoke(&["--inspect", "0x20"]).unwrap();
+        let colored = invoke(&["--inspect", "0x20", "--color=always"]).unwrap();
+        let config = AuditConfig::default();
+        let (image, report) = load_report(&listing.0, &config, false).unwrap();
+        let function = &report.functions[2];
+        let legacy =
+            inspect::inspect_function(&listing.0, &image, function, &inspect_options(&config))
+                .unwrap();
+        assert_eq!(plain, safe_legacy_output(legacy, true));
+        let sgr = regex::Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        assert!(colored.starts_with("\x1b[1;34m=== cargo-fma audit --inspect:"));
+        assert!(colored.contains("\x1b[2m    0x0000000000001020  \x1b[0m"));
+        assert!(colored.contains("\x1b[1;34m  [Option A Fallback]"));
+        assert!(colored.contains("\x1b[1;36m  .L1020:\x1b[0m"));
+        assert_eq!(sgr.replace_all(&colored, ""), plain);
+        assert!(
+            plain.contains(r"Other.Type:Update\u{202e}\u{9b}4m"),
+            "{plain}"
+        );
+        assert!(!plain.contains(['\x1b', '\u{202e}', '\u{9b}']));
+        assert!(plain.contains("rva=0x000020 | origin=RyuJit"));
+        assert!(plain.contains("c3 ") && plain.contains("[Option A Fallback]"));
+
+        let json = |color| {
+            let text = invoke(&[color, "--json", "--top", "3"]).unwrap();
+            assert!(!sgr.is_match(&text));
+            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            json.as_object_mut().unwrap().remove("decode_ms");
+            json
+        };
+        assert_eq!(json("--color=always"), json("--color=never"));
+
         let missing_tool = listing.0.with_extension("missing-llvm-mca");
         let missing_tool = missing_tool.to_str().unwrap();
         let error = invoke(&["--sym", "Other", "--mca", "--llvm-mca", missing_tool]).unwrap_err();
