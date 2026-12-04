@@ -1730,7 +1730,9 @@ def find_tool(name):
         git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
         return str(git_bash) if git_bash.is_file() else None
     if path:
-        return str(Path(path).resolve())
+        # LLVM multicall drivers select their mode from argv[0]. Do not
+        # resolve lld-link (or another named alias) to the generic lld binary.
+        return str(Path(path).absolute())
     if name not in ("llvm-mca", "llvm-readobj", "clang", "lld-link"):
         return None
     rustc = shutil.which("rustc")
@@ -1740,12 +1742,27 @@ def find_tool(name):
         exe = name + (".exe" if os.name == "nt" else "")
         matches = list((Path(info) / "lib" / "rustlib").glob(f"*/bin/{exe}"))
         if matches:
-            return str(matches[0].resolve())
+            return str(matches[0].absolute())
     for version in range(24, 13, -1):
         path = shutil.which(f"{name}-{version}")
         if path:
-            return str(Path(path).resolve())
+            return str(Path(path).absolute())
     return None
+
+
+def test_tool_alias(root):
+    # POSIX packages commonly symlink lld-link to the multicall lld driver.
+    if os.name == "posix":
+        from unittest.mock import patch
+        driver = root / "lld"
+        driver.touch()
+        alias = root / "lld-link"
+        alias.symlink_to(driver)
+        with patch("shutil.which", return_value=str(alias)):
+            assert find_tool("lld-link") == str(alias.absolute())
+        alias.unlink()
+        driver.unlink()
+        print("PASS tool discovery preserves multicall alias", flush=True)
 
 
 def verify_cli_parity(binary):
@@ -1756,6 +1773,7 @@ def verify_cli_parity(binary):
     # skip core terminal behavior, even if optional external tools are absent.
     with tempfile.TemporaryDirectory(prefix="cargo-fma-parity-") as tmp:
         root = Path(tmp)
+        test_tool_alias(root)
         fixture = root / "ranking.asm"
         ranking_fixture(fixture)
         pipe_policy(binary, root, fixture)
