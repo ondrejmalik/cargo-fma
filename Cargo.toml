@@ -36,6 +36,7 @@ rustix = { version = "1.1", default-features = false, features = ["std", "termio
 rustix = { version = "1.1", default-features = false, features = ["std", "termios", "pty"] }
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4.3"
 libloading = "0.8"
 windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_System_Threading"] }
 

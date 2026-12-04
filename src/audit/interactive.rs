@@ -104,6 +104,11 @@ impl OwnedDocument {
             .collect();
         Self { spans, actions }
     }
+
+    /// Copy the logical report, not its viewport, ANSI styles or selection gutter.
+    fn plain_text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
 }
 
 pub(super) enum CommandOutcome {
@@ -124,8 +129,9 @@ pub(super) trait Session {
 // A two-cell plain-text selection gutter, plus one unused physical column
 // to prevent auto-wrap when the terminal is at the right margin.
 const GUTTER: usize = 2;
-const HELP: &str = "Up/Down: select | Enter/click: open | PgUp/PgDn: page | /: search, n/N: next/prev | c: replay/copy | b/Esc: back | : or Tab: command | Ctrl-P/N: history | ?: help | q/Ctrl-C: quit";
+const HELP: &str = "Up/Down: line | wheel: 3 lines | PgUp/PgDn: page | Home/End: start/end | Tab/Shift-Tab: select | Enter/click: open | /: search, n/N: next/prev | y: copy report | c: replay/copy | b/Esc: back | :: command | Ctrl-P/N: history | ?: help | q/Ctrl-C: quit";
 const OSC52_ENV: &str = "CARGO_FMA_OSC52";
+const CLIPBOARD_ENV: &str = "CARGO_FMA_CLIPBOARD";
 
 struct Run {
     text: String,
@@ -251,6 +257,7 @@ struct Pager {
     first: usize,
     capacity: usize,
     selected: Option<usize>,
+    search_match: Option<(String, usize)>,
 }
 
 impl Pager {
@@ -262,6 +269,7 @@ impl Pager {
             first: 0,
             capacity: rows.saturating_sub(3).max(1),
             selected: None,
+            search_match: None,
         };
         page.choose_first();
         page
@@ -285,21 +293,34 @@ impl Pager {
         self.selected = self.targets().first().copied();
     }
 
-    fn move_page(&mut self, forward: bool) -> bool {
-        let first = if forward {
-            if self.first + self.capacity >= self.lines.len() {
-                return false;
-            }
-            self.first + self.capacity
-        } else {
-            self.first.saturating_sub(self.capacity)
-        };
+    fn last_first(&self) -> usize {
+        self.lines.len().saturating_sub(self.capacity)
+    }
+
+    fn scroll_to(&mut self, first: usize) -> bool {
+        let first = first.min(self.last_first());
         if first == self.first {
             return false;
         }
         self.first = first;
-        self.choose_first();
+        self.search_match = None;
+        if !self.selected.is_some_and(|id| self.targets().contains(&id)) {
+            self.choose_first();
+        }
         true
+    }
+
+    fn scroll(&mut self, forward: bool, count: usize) -> bool {
+        let first = if forward {
+            self.first.saturating_add(count)
+        } else {
+            self.first.saturating_sub(count)
+        };
+        self.scroll_to(first)
+    }
+
+    fn move_page(&mut self, forward: bool) -> bool {
+        self.scroll(forward, self.capacity)
     }
 
     fn select(&mut self, forward: bool) -> bool {
@@ -315,15 +336,48 @@ impl Pager {
         };
         if let Some(next) = next {
             self.selected = Some(next);
-            true
-        } else if self.move_page(forward) {
-            if !forward {
-                self.selected = self.targets().last().copied();
-            }
-            true
-        } else {
-            false
+            self.search_match = None;
+            return true;
         }
+
+        // Skip action-free rows and repeated fragments of currently visible
+        // actions, rather than paging through unrelated text. Keep the newly
+        // selected action on screen with the smallest necessary scroll.
+        let next = if forward {
+            self.lines
+                .iter()
+                .enumerate()
+                .skip(self.first + self.capacity)
+                .find_map(|(row, line)| {
+                    line.hits
+                        .iter()
+                        .find(|hit| !targets.contains(&hit.action))
+                        .map(|hit| (row, hit.action))
+                })
+        } else {
+            self.lines[..self.first]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(row, line)| {
+                    line.hits
+                        .iter()
+                        .rev()
+                        .find(|hit| !targets.contains(&hit.action))
+                        .map(|hit| (row, hit.action))
+                })
+        };
+        let Some((row, id)) = next else {
+            return false;
+        };
+        self.scroll_to(if forward {
+            (row + 1).saturating_sub(self.capacity)
+        } else {
+            row
+        });
+        self.selected = Some(id);
+        self.search_match = None;
+        true
     }
 
     fn search(&mut self, needle: &str, forward: bool) -> bool {
@@ -332,17 +386,26 @@ impl Pager {
         }
         let query = needle.to_lowercase();
         let count = self.lines.len();
-        // Search from the current page's start, wrapping once. A repeated
-        // search advances rather than returning the same first matching row.
+        // Remember the actual matched row, which can be below the top of
+        // the final full viewport. Repeated searches must still advance.
+        let start = self
+            .search_match
+            .as_ref()
+            .filter(|(prior, _)| prior == &query)
+            .map_or(self.first, |(_, row)| *row);
         for offset in 1..=count {
             let index = if forward {
-                (self.first + offset) % count
+                (start + offset) % count
             } else {
-                (self.first + count - offset) % count
+                (start + count - offset) % count
             };
             if self.lines[index].plain().to_lowercase().contains(&query) {
-                self.first = index;
-                self.choose_first();
+                self.scroll_to(index);
+                self.search_match = Some((query, index));
+                self.selected = self.lines[index].hits.first().map(|hit| hit.action);
+                if self.selected.is_none() {
+                    self.choose_first();
+                }
                 return true;
             }
         }
@@ -357,7 +420,7 @@ impl Pager {
         let old_action = preserve.then(|| self.selected_action().cloned()).flatten();
         let old_first = if preserve { self.first } else { 0 };
         *self = Self::new(document, cols, rows);
-        self.first = old_first.min(self.lines.len() - 1);
+        self.first = old_first.min(self.last_first());
         if let Some(action) = old_action
             && let Some(id) = self.document.actions.iter().position(|a| *a == action)
         {
@@ -367,7 +430,7 @@ impl Pager {
                     .iter()
                     .position(|line| line.hits.iter().any(|hit| hit.action == id))
             {
-                self.first = row;
+                self.first = row.min(self.last_first());
             }
             if self.targets().contains(&id) {
                 self.selected = Some(id);
@@ -518,7 +581,13 @@ fn draw_page(
             |action| format!("Selected: {}", action.description()),
         );
         line(&mut out, &status, width)?;
-        out.write_all(truncate("audit> Enter/open  :/command  ?/help  q/quit", width).as_bytes())?;
+        out.write_all(
+            truncate(
+                "audit> Tab/select  Enter/open  y/copy  :/command  ?/help  q/quit",
+                width,
+            )
+            .as_bytes(),
+        )?;
         out.flush()
     })();
     result.map_err(|e| format!("write terminal page: {e}"))?;
@@ -766,16 +835,21 @@ impl Prompt {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Key {
-    Previous,
-    Next,
+    ScrollUp,
+    ScrollDown,
+    SelectPrevious,
+    SelectNext,
     PageUp,
     PageDown,
+    Home,
+    End,
     Open,
     Prompt,
     Search,
     SearchNext,
     SearchPrevious,
     Copy,
+    CopyReport,
     Back,
     Help,
     History(bool),
@@ -810,16 +884,22 @@ fn navigation(key: KeyEvent) -> Key {
         return Key::Ignore;
     }
     match key.code {
-        KeyCode::Up => Key::Previous,
-        KeyCode::Down => Key::Next,
+        KeyCode::Up => Key::ScrollUp,
+        KeyCode::Down => Key::ScrollDown,
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Key::SelectPrevious,
+        KeyCode::Tab => Key::SelectNext,
+        KeyCode::BackTab => Key::SelectPrevious,
         KeyCode::PageUp => Key::PageUp,
         KeyCode::PageDown => Key::PageDown,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
         KeyCode::Enter => Key::Open,
-        KeyCode::Char(':') | KeyCode::Tab => Key::Prompt,
+        KeyCode::Char(':') => Key::Prompt,
         KeyCode::Char('/') => Key::Search,
         KeyCode::Char('n') => Key::SearchNext,
         KeyCode::Char('N') => Key::SearchPrevious,
         KeyCode::Char('c') => Key::Copy,
+        KeyCode::Char('y') => Key::CopyReport,
         KeyCode::Char('b') | KeyCode::Esc => Key::Back,
         KeyCode::Char('?') => Key::Help,
         KeyCode::Char('q') => Key::Quit,
@@ -867,6 +947,76 @@ fn notice(text: &str, pending: &mut VecDeque<Event>) -> Result<bool, String> {
     acknowledge(pending)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardMode {
+    Disabled,
+    Native,
+    Osc52,
+    Unavailable,
+}
+
+fn clipboard_mode(disabled: bool, osc52: bool, native: bool) -> ClipboardMode {
+    if disabled {
+        ClipboardMode::Disabled
+    } else if osc52 {
+        ClipboardMode::Osc52
+    } else if native {
+        ClipboardMode::Native
+    } else {
+        ClipboardMode::Unavailable
+    }
+}
+
+/// Return true only if a native clipboard write actually succeeded. OSC52
+/// cannot acknowledge delivery, so always retain a plain-text fallback.
+fn request_copy(text: &str) -> Result<bool, String> {
+    let mode = clipboard_mode(
+        std::env::var_os(CLIPBOARD_ENV).as_deref() == Some(std::ffi::OsStr::new("0")),
+        std::env::var_os(OSC52_ENV).as_deref() == Some(std::ffi::OsStr::new("1")),
+        cfg!(windows),
+    );
+    match mode {
+        ClipboardMode::Disabled => {
+            message("Clipboard integration disabled; use the printed text.")?
+        }
+        ClipboardMode::Unavailable => message(
+            "No native clipboard integration; set CARGO_FMA_OSC52=1 in a compatible terminal or use the printed text.",
+        )?,
+        ClipboardMode::Native => {
+            #[cfg(windows)]
+            {
+                // The Windows-only safe wrapper owns the native clipboard
+                // handle. No subprocess, target execution, or local unsafe.
+                match clipboard_win::set_clipboard_string(text) {
+                    Ok(()) => {
+                        message("Copied to Windows clipboard.")?;
+                        return Ok(true);
+                    }
+                    Err(error) => message(&format!(
+                        "Windows clipboard copy failed ({error:?}); use the printed text."
+                    ))?,
+                }
+            }
+        }
+        ClipboardMode::Osc52 => {
+            let mut sequence = String::new();
+            let encoded = crossterm::clipboard::CopyToClipboard::to_clipboard_from(text.as_bytes());
+            let sent = encoded.write_ansi(&mut sequence).is_ok() && {
+                let mut out = io::stdout();
+                out.write_all(sequence.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_ok()
+            };
+            if sent {
+                message("OSC52 copy requested; terminal support/permission determines success.")?;
+            } else {
+                message("OSC52 copy request failed; use the printed text.")?;
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn copy_replay(command: &str) -> Result<(), String> {
     let printable = safe_inline(command);
     message(&format!(
@@ -877,23 +1027,22 @@ fn copy_replay(command: &str) -> Result<(), String> {
             " (control characters escaped)"
         }
     ))?;
-    if std::env::var_os(OSC52_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
-        // OSC52 is explicitly opt-in. Write ANSI rather than forcing a
-        // Windows output-mode change, and never claim clipboard success.
-        let mut sequence = String::new();
-        let encoded = crossterm::clipboard::CopyToClipboard::to_clipboard_from(command.as_bytes());
-        if encoded.write_ansi(&mut sequence).is_ok() {
-            let mut out = io::stdout();
-            if out
-                .write_all(sequence.as_bytes())
-                .and_then(|()| out.flush())
-                .is_ok()
-            {
-                message("OSC52 copy requested; terminal support/permission determines success.")?;
-            } else {
-                message("OSC52 copy request failed; use the printed command.")?;
-            }
-        }
+    // Do not put terminal controls from an untrusted path on the clipboard.
+    if printable.as_ref() == command {
+        request_copy(command)?;
+    } else {
+        message("Clipboard copy skipped because the command contains control characters.")?;
+    }
+    Ok(())
+}
+
+fn copy_report(document: &OwnedDocument) -> Result<(), String> {
+    let text = document.plain_text();
+    if !request_copy(&text)? {
+        message(&format!(
+            "Report (plain text):\n{}\nEnd of report.",
+            text.trim_end_matches('\n')
+        ))?;
     }
     Ok(())
 }
@@ -1094,15 +1243,19 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                         false
                     }
                 }
-                MouseEventKind::ScrollUp => pager.move_page(false),
-                MouseEventKind::ScrollDown => pager.move_page(true),
+                MouseEventKind::ScrollUp => pager.scroll(false, 3),
+                MouseEventKind::ScrollDown => pager.scroll(true, 3),
                 _ => false,
             },
             Event::Key(key) => match navigation(key) {
-                Key::Previous => pager.select(false),
-                Key::Next => pager.select(true),
+                Key::ScrollUp => pager.scroll(false, 1),
+                Key::ScrollDown => pager.scroll(true, 1),
+                Key::SelectPrevious => pager.select(false),
+                Key::SelectNext => pager.select(true),
                 Key::PageUp => pager.move_page(false),
                 Key::PageDown => pager.move_page(true),
+                Key::Home => pager.scroll_to(0),
+                Key::End => pager.scroll_to(pager.last_first()),
                 Key::Open => {
                     if let Some(id) = pager.selected {
                         if !activate(session, &mut pager, geometry, id, &mut pending)? {
@@ -1123,8 +1276,6 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                     });
                     if let Key::History(previous) = action {
                         edit.history(&history, previous);
-                    } else if key.code == KeyCode::Tab {
-                        edit.complete(session, false);
                     }
                     prompt = Some(edit);
                     false
@@ -1154,6 +1305,13 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                     }
                     true
                 }
+                Key::CopyReport => {
+                    copy_report(&pager.document)?;
+                    if !acknowledge(&mut pending)? {
+                        return Ok(());
+                    }
+                    true
+                }
                 Key::Back => {
                     if !execute_command(session, &mut pager, geometry, "back", &mut pending)? {
                         return Ok(());
@@ -1163,7 +1321,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                 Key::Help => {
                     if !notice(
                         &format!(
-                            "{HELP}\nType : for session commands; Tab cycles whole-input completions. Set {OSC52_ENV}=1 to request OSC52 clipboard copy."
+                            "{HELP}\nType : for session commands; Tab cycles whole-input completions inside the prompt. Native Windows clipboard is used by default; set {OSC52_ENV}=1 to request OSC52 instead, or {CLIPBOARD_ENV}=0 to disable clipboard writes."
                         ),
                         &mut pending,
                     )? {
@@ -1346,7 +1504,8 @@ mod tests {
         assert_eq!(pager.selected, Some(0));
         assert!(pager.select(true));
         assert_eq!(pager.selected, Some(1));
-        assert!(pager.select(true)); // next page has no actions
+        assert!(!pager.select(true)); // no other action in the report
+        assert!(pager.move_page(true));
         assert_eq!(pager.selected, None);
         assert_eq!(pager.first, 2);
         let page = VisiblePage::measured(Geometry { cols: 30, rows: 5 }, (6, 4), 2).unwrap();
@@ -1359,6 +1518,77 @@ mod tests {
         assert_eq!(pager.first, 1);
         pager.replace(document(), 12, 6, true);
         assert!(pager.visible().len() <= 3);
+    }
+
+    #[test]
+    fn line_scrolling_clamps_and_retains_only_visible_selection() {
+        let mut pager = Pager::new(document(), 30, 5);
+        assert!(pager.select(true));
+        assert_eq!(pager.selected, Some(1));
+        assert!(pager.scroll(true, 1));
+        assert_eq!(pager.first, 1);
+        assert_eq!(pager.selected, None);
+        assert!(pager.scroll(true, 3));
+        assert_eq!(pager.first, 2);
+        assert!(!pager.scroll(true, 1));
+        assert!(pager.select(false));
+        assert_eq!(pager.first, 0);
+        assert_eq!(pager.selected, Some(1));
+        assert!(!pager.scroll(false, 1));
+        assert!(pager.scroll_to(usize::MAX));
+        assert_eq!(pager.first, 2);
+        assert!(pager.search("line", true)); // fourth line is below the clamped viewport start
+        assert_eq!(pager.search_match.as_ref().map(|(_, row)| *row), Some(3));
+        assert!(pager.search("line", true));
+        assert_eq!(pager.search_match.as_ref().map(|(_, row)| *row), Some(1));
+    }
+
+    #[test]
+    fn selection_skips_blank_pages_and_wrapped_duplicate_actions() {
+        let mut doc = Document::default();
+        let target = |rva| {
+            ActionTarget::Inspect(FunctionTarget {
+                binary: Path::new("x.exe"),
+                rva,
+            })
+        };
+        doc.span(
+            Style::Label,
+            Some(target(1)),
+            format_args!("first-action-spanning-more-than-a-line"),
+        );
+        doc.span(
+            Style::Plain,
+            None,
+            format_args!("\nplain\nplain\nplain\nplain\n"),
+        );
+        doc.span(Style::Label, Some(target(2)), format_args!("last-action\n"));
+        let mut pager = Pager::new(OwnedDocument::from_document(&doc), 16, 5);
+        assert_eq!(pager.selected, Some(0));
+        assert!(pager.select(true));
+        assert_eq!(pager.selected, Some(1));
+        assert!(pager.targets().contains(&1));
+        assert!(pager.select(false));
+        assert_eq!(pager.selected, Some(0));
+        assert!(pager.targets().contains(&0));
+    }
+
+    #[test]
+    fn report_copy_uses_logical_sanitized_text_and_explicit_backend_policy() {
+        let mut doc = Document::default();
+        doc.span(Style::Label, None, format_args!("very long text\n"));
+        doc.span(Style::Plain, None, format_args!("bad\x1b[2J\u{0}\nlast\n"));
+        let pager = Pager::new(OwnedDocument::from_document(&doc), 8, 4);
+        let plain = pager.document.plain_text();
+        assert_eq!(plain, "very long text\nbad\\u{1b}[2J\\u{0}\nlast\n");
+        assert!(!plain.contains('\x1b'));
+        assert_eq!(clipboard_mode(true, true, true), ClipboardMode::Disabled);
+        assert_eq!(clipboard_mode(false, true, true), ClipboardMode::Osc52);
+        assert_eq!(clipboard_mode(false, false, true), ClipboardMode::Native);
+        assert_eq!(
+            clipboard_mode(false, false, false),
+            ClipboardMode::Unavailable
+        );
     }
 
     struct Fake;
@@ -1416,7 +1646,39 @@ mod tests {
     fn keyboard_release_is_ignored_and_ctrl_history_is_distinct_from_quit() {
         assert_eq!(
             navigation(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
-            Key::Previous
+            Key::ScrollUp
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Key::ScrollDown
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            Key::SelectNext
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Key::SelectPrevious
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            Key::SelectPrevious
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            Key::Home
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            Key::End
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Key::CopyReport
+        );
+        assert_eq!(
+            navigation(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE)),
+            Key::Prompt
         );
         assert_eq!(
             navigation(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -1637,6 +1899,7 @@ def exercise(exe, name, fixture, key):
         env = dict(os.environ, TERM="xterm-256color", CARGO_FMA_PTY_CHILD=str(fixture))
         env.pop("NO_COLOR", None)
         env.pop("CARGO_FMA_OSC52", None)
+        env["CARGO_FMA_CLIPBOARD"] = "0"
         child = subprocess.Popen([exe, "--exact", name, "--nocapture", "--test-threads=1"],
                                  stdin=slave, stdout=slave, stderr=slave, env=env,
                                  preexec_fn=attach)
@@ -1670,7 +1933,7 @@ def exercise(exe, name, fixture, key):
             report = report_page(old)
             assert contains(report, "Selected: Inspect 0x10"), report
             old = queries
-            send(b"\x1b[B")
+            send(b"\t")
             frame(old, lambda s: contains(s, "Selected: Inspect 0x0"))
             old = queries
             send(b"\r")

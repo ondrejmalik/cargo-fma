@@ -771,6 +771,10 @@ if os.name == 'nt':
                 # SetEnvironmentVariableW/CRT environment updates can turn an
                 # empty value into a missing variable. Pass an explicit Unicode
                 # environment block when testing environment precedence.
+                if env is None:
+                    env = os.environ.copy()
+                    env.pop("CARGO_FMA_OSC52", None)
+                    env["CARGO_FMA_CLIPBOARD"] = "0"
                 environment = None
                 creation_flags = 0x80000 | 0x4
                 if env is not None:
@@ -972,8 +976,12 @@ elif os.name == 'posix':
                 def controlling_tty():
                     os.setsid()
                     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-                env = os.environ.copy() if env is None else env.copy()
-                env.pop("CARGO_FMA_OSC52", None)
+                if env is None:
+                    env = os.environ.copy()
+                    env.pop("CARGO_FMA_OSC52", None)
+                    env["CARGO_FMA_CLIPBOARD"] = "0"
+                else:
+                    env = env.copy()
                 self.proc = subprocess.Popen(
                     argv, cwd=cwd, stdin=self.slave, stdout=self.slave,
                     stderr=self.slave, preexec_fn=controlling_tty, env=env,
@@ -1118,6 +1126,32 @@ def search(pty, text, predicate):
 def page_marker(lines):
     return next((line for line in lines if line.startswith("-- lines ")), "")
 
+def page_bounds(lines):
+    match = re.fullmatch(r"-- lines (\d+)-(\d+) of (\d+) --", page_marker(lines))
+    assert match, lines
+    return tuple(map(int, match.groups()))
+
+
+def test_scroll(terminal, lines):
+    first, last, total = page_bounds(lines)
+    capacity = last - first + 1
+    assert first == 1 and total >= capacity + 3, (first, last, total)
+
+    def move(event, start, label):
+        terminal.send(event)
+        expected = f"-- lines {start}-{min(start + capacity - 1, total)} of {total} --"
+        return terminal.frame(lambda s: page_marker(s) == expected, label)
+
+    move(b"\x1b[B", 2, "Down scrolls exactly one line")
+    move(b"\x1b[A", 1, "Up scrolls exactly one line")
+    # SGR wheel events go through the terminal's real mouse input transport.
+    move(b"\x1b[<65;2;3M", 4, "wheel down scrolls exactly three lines")
+    move(b"\x1b[<64;2;3M", 1, "wheel up scrolls exactly three lines")
+    move(b"\x1b[6~", min(capacity + 1, total - capacity + 1), "PageDown scrolls one page or reaches end")
+    move(b"\x1b[5~", 1, "PageUp scrolls one page")
+    move(b"\x1b[F", total - capacity + 1, "End reaches last full page")
+    return move(b"\x1b[H", 1, "Home reaches first page")
+
 def make_fixture(path):
     # Both functions share an exact name and are modelable by LLVM. The
     # second has more instructions; explicit insns sort makes it rank #1.
@@ -1170,20 +1204,15 @@ def test_real(exe, llvm, root):
     pty, state = launch("quit")
     try:
         lines = pty.frame(label="initial interactive frame", timeout=30)
-        initial = page_marker(lines)
-        assert initial
-        pty.send(b"\x1b[6~")   # PageDown
-        lines = pty.frame(lambda s: page_marker(s) != initial, "PageDown")
-        pty.send(b"\x1b[5~")   # PageUp
-        pty.frame(lambda s: page_marker(s) == initial, "PageUp")
+        test_scroll(pty, lines)
         lines = search(pty, "#1", lambda s: contains(s, "#1") and contains(s, "#2"))
         # Native keyboard selection traverses the actual visible actions.
         assert contains(lines, "Selected: Inspect 0x10"), lines
-        pty.send(b"\x1b[B")
+        pty.send(b"\t")
         next_selection = "Selected: MCA 0x10 (znver2)" if llvm is not None else "Selected: Inspect 0x0"
-        pty.frame(lambda s: contains(s, next_selection), "Down selects next action")
-        pty.send(b"\x1b[A")
-        lines = pty.frame(lambda s: contains(s, "Selected: Inspect 0x10"), "Up selects inspect")
+        pty.frame(lambda s: contains(s, next_selection), "Tab selects next action")
+        pty.send(b"\x1b[Z")
+        lines = pty.frame(lambda s: contains(s, "Selected: Inspect 0x10"), "Shift-Tab selects inspect")
         x, y = rank_row(lines, 1)
         pty.click(0, y)  # Gutter is not an actionable cell.
         pty.unchanged(lines, "non-action gutter click")
@@ -1470,6 +1499,8 @@ def clean_env(**overrides):
     env = os.environ.copy()
     for key in ("NO_COLOR", "TERM", "COLUMNS", "CARGO_FMA_OSC52"):
         env.pop(key, None)
+    # Never write the real host clipboard in automated terminal tests.
+    env["CARGO_FMA_CLIPBOARD"] = "0"
     env.update(overrides)
     return env
 
@@ -1617,9 +1648,9 @@ def test_navigation(exe, root, fixture):
         terminal.unchanged(lines, "release after drag")
         terminal.mouse(x, y, True)
         terminal.unchanged(lines, "press before keyboard redraw")
-        terminal.send(b"\x1b[B")
+        terminal.send(b"\t")
         terminal.frame(lambda s: contains(s, "Selected: Inspect 0x10"), "redraw while pressed")
-        terminal.send(b"\x1b[A")
+        terminal.send(b"\x1b[Z")
         lines = terminal.frame(lambda s: contains(s, "Selected: Inspect 0x0"), "restore first selection")
         assert rank_row(lines, 1) == (x, y), lines
         terminal.mouse(x, y, False)
@@ -1672,6 +1703,73 @@ def test_navigation(exe, root, fixture):
         print("PASS rendered rank, unmatched release/whitespace/drag, redraw/resize interrupted press, re-sort exact keyboard/replay, presets, terminal restoration", flush=True)
     finally:
         terminal.close()
+
+
+def test_report_copy(exe, root, fixture):
+    import base64
+
+    # Keep the physical terminal wider than the explicit logical report width
+    # so screen capture is unambiguous. The report still spans several pages.
+    controlled = root / "copy-controls.asm"
+    controlled.write_text(fixture.read_text(encoding="ascii").replace(
+        "Fixture.Duplicate", "Fixture.Duplicate\x1b[2J\x07"), encoding="ascii")
+    flags = [controlled.name, "--top", "2", "--sort", "insns", "--expanded", "--width", "100"]
+    expected = one_shot(exe, root, [*flags, "--color=never"])
+
+    def normalize(report):
+        # Decode timing is the only expected nondeterministic report field.
+        return re.sub(r"\d+(?:\.\d+)?ms", "TIMING", "\n".join(
+            line.rstrip() for line in report.splitlines()).strip("\n"))
+
+    assert "Fixture.Duplicate" in expected and "\x1b" not in expected and "\x07" not in expected, expected
+    assert len(expected.splitlines()) > 18, expected
+    assert all(len(line) < 198 for line in expected.splitlines()), expected
+    osc52 = re.compile(rb"\x1b\]52;[^;]*;([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)")
+    for opt_in in (False, True):
+        env = clean_env(TERM="xterm-256color")
+        if opt_in:
+            env.pop("CARGO_FMA_CLIPBOARD")
+            env["CARGO_FMA_OSC52"] = "1"
+        state = root / f"copy-{opt_in}.json"
+        argv = [sys.executable, "-B", str(Path(__file__).resolve()), "--wrapper", str(state),
+                str(exe), "audit", *flags, "--interactive", "--color=always"]
+        terminal = ConPTY(argv, root, 200, 18, env=env)
+        try:
+            lines = terminal.frame(timeout=30)
+            assert page_bounds(lines)[0] == 1, lines
+            terminal.send(b"\x1b[F")
+            lines = terminal.frame(lambda s: page_marker(s) and page_bounds(s)[0] > 1,
+                                   "last page before full report copy")
+            last_marker = page_marker(lines)
+            offset = len(terminal.transcript)
+            terminal.send(b"y")
+            terminal.wait(lambda s: contains(s, "End of report.") and
+                          contains(s, "Enter/Esc: return to report"), "report copy acknowledgement")
+            # Scrollback plus the current VT screen reconstructs the complete
+            # fallback, including text scrolled out of the visible viewport.
+            captured = [*terminal.screen.history, *terminal.screen.snapshot()]
+            start = max(i for i, line in enumerate(captured) if line == "Report (plain text):")
+            end = next(i for i in range(start + 1, len(captured)) if captured[i] == "End of report.")
+            plain = "\n".join(captured[start + 1:end])
+            assert normalize(plain) == normalize(expected), (plain, expected)
+            matches = osc52.findall(bytes(terminal.transcript[offset:]))
+            if opt_in:
+                assert len(matches) == 1, repr(bytes(terminal.transcript[offset:]))
+                payload = base64.b64decode(matches[0], validate=True).decode("utf-8")
+                assert not any(ord(ch) < 32 and ch not in "\r\n" for ch in payload), repr(payload)
+                assert normalize(payload) == normalize(expected), (payload, expected)
+                assert normalize(payload) == normalize(plain), (payload, plain)
+            else:
+                assert not matches, matches
+            terminal.send(b"\x1b" if opt_in else b"\r")
+            terminal.frame(lambda s: page_marker(s) == last_marker, "return from full report copy")
+            terminal.send(b"q")
+            assert terminal.exit() == 0, terminal.dump()
+            restored = json.loads(state.read_text(encoding="utf-8"))
+            assert restored["before"] == restored["after"] and restored["exit"] == 0, restored
+        finally:
+            terminal.close()
+    print("PASS full sanitized report fallback and opt-in OSC52 payload, acknowledgement and restoration", flush=True)
 
 
 def test_diff_navigation(exe, root):
@@ -1783,6 +1881,7 @@ def verify_cli_parity(binary):
         os.environ.pop("NO_COLOR", None)
         os.environ.pop("CARGO_FMA_OSC52", None)
         test_navigation(binary, root, fixture)
+        test_report_copy(binary, root, fixture)
         llvm = find_tool("llvm-mca")
         test_real(binary, llvm, root)
         dotnet = find_tool("dotnet")
