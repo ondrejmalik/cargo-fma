@@ -1530,10 +1530,13 @@ fn observe_fma(
     index: usize,
     window: usize,
 ) -> bool {
+    // All FMA and add/sub mnemonics have a known FP precision. Still let
+    // the caller invalidate vector writes for other instructions.
+    let Some(precision) = simd.precision else {
+        return true;
+    };
     let mn = instr.mnemonic();
-    let SimdInstruction {
-        width, precision, ..
-    } = simd;
+    let width = simd.width;
     if is_fma(mn) {
         match width {
             SimdWidth::Scalar => stats.fma.scalar += 1,
@@ -1551,9 +1554,7 @@ fn observe_fma(
             .entry(format!("{mn:?}").to_ascii_lowercase())
             .or_default() += 1;
     }
-    if is_add_sub(mn)
-        && let Some(precision) = precision
-    {
+    if is_add_sub(mn) {
         let mut adjacent = false;
         let mut windowed = false;
         // The merge-masked VEX/EVEX destination is not an arithmetic input.
@@ -1595,8 +1596,8 @@ fn record_mul_def(
     simd: SimdInstruction,
     index: usize,
 ) {
-    if is_mul(instr.mnemonic())
-        && let Some(precision) = simd.precision
+    if let Some(precision) = simd.precision
+        && is_mul(instr.mnemonic())
         && instr.op0_kind() == OpKind::Register
         && instr.op0_register().is_vector_register()
     {
@@ -4116,6 +4117,18 @@ mod tests {
         }
         let stats = run(&[&[0xc5, 0xf2, 0x59, 0xc2], &[0xc5, 0xfa, 0x58, 0xc3]], 8).stats;
         assert_eq!(stats.unfused.windowed_total(), 0, "function boundary");
+    }
+
+    #[test]
+    fn fma_mnemonics_require_known_fp_precision() {
+        for mnemonic in Mnemonic::values() {
+            if is_fma(mnemonic) || is_mul(mnemonic) || is_add_sub(mnemonic) {
+                assert!(
+                    fp_precision(mnemonic).is_some(),
+                    "missing FP precision for {mnemonic:?}"
+                );
+            }
+        }
     }
 
     #[test]
