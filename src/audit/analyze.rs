@@ -3,8 +3,8 @@ use std::{sync::LazyLock, time::Instant};
 
 use iced_x86::{
     Code, CpuidFeature, Decoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
-    InstructionInfo, InstructionInfoFactory, InstructionInfoOptions, Mnemonic, OpAccess, OpKind,
-    Register,
+    InstructionInfo, InstructionInfoFactory, InstructionInfoOptions, Mnemonic, OpAccess,
+    OpCodeOperandKind, OpKind, Register,
 };
 use rayon::prelude::*;
 
@@ -262,7 +262,68 @@ impl SimdMetadata {
 struct InstructionMetadata {
     isa: IsaGen,
     encoding: Option<Encoding>,
+    flow: FlowControl,
+    width: OperandWidth,
+    padding: bool,
+    save_restore: bool,
+    lane_clear: Option<LaneClear>,
     simd: SimdMetadata,
+}
+
+#[derive(Clone, Copy)]
+enum LaneClear {
+    Upper,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperandWidth {
+    Fixed(Option<SimdWidth>),
+    Dynamic,
+}
+
+impl OperandWidth {
+    fn for_code(code: Code, scalar: bool) -> Self {
+        use OpCodeOperandKind::*;
+        // Only explicit register operands contribute. An optional register
+        // can change the width only if it outranks all required registers.
+        let mut required = 0;
+        let mut possible = 0;
+        for kind in code.op_code().op_kinds() {
+            match kind {
+                k_or_mem => possible = possible.max(1),
+                xmm_or_mem => possible = possible.max(2),
+                ymm_or_mem => possible = possible.max(3),
+                zmm_or_mem => possible = possible.max(4),
+                k_reg | kp1_reg | k_rm | k_vvvv => required = required.max(1),
+                xmm_reg | xmm_rm | xmm_vvvv | xmmp3_vvvv | xmm_is4 | xmm_is5 => {
+                    required = required.max(2);
+                }
+                ymm_reg | ymm_rm | ymm_vvvv | ymm_is4 | ymm_is5 => required = required.max(3),
+                zmm_reg | zmm_rm | zmm_vvvv | zmmp3_vvvv => required = 4,
+                _ => {}
+            }
+        }
+        if possible > required {
+            Self::Dynamic
+        } else {
+            Self::Fixed(match required {
+                1 => Some(SimdWidth::Mask),
+                2 if scalar => Some(SimdWidth::Scalar),
+                2 => Some(SimdWidth::W128),
+                3 => Some(SimdWidth::W256),
+                4 => Some(SimdWidth::W512),
+                _ => Option::None,
+            })
+        }
+    }
+
+    fn get(self, instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
+        match self {
+            Self::Fixed(width) => width,
+            Self::Dynamic => operand_width(instr, scalar),
+        }
+    }
 }
 
 // iced's Code and Mnemonic values are dense and ordered by discriminant.
@@ -270,10 +331,23 @@ struct InstructionMetadata {
 static INSTRUCTION_METADATA: LazyLock<Box<[InstructionMetadata]>> = LazyLock::new(|| {
     let mnemonics: Vec<_> = Mnemonic::values().map(SimdMetadata::new).collect();
     Code::values()
-        .map(|code| InstructionMetadata {
-            isa: classify_isa(code),
-            encoding: tensor_encoding(code.encoding()),
-            simd: mnemonics[code.mnemonic() as usize],
+        .map(|code| {
+            let mnemonic = code.mnemonic();
+            let simd = mnemonics[mnemonic as usize];
+            InstructionMetadata {
+                isa: classify_isa(code),
+                encoding: tensor_encoding(code.encoding()),
+                flow: code.flow_control(),
+                width: OperandWidth::for_code(code, simd.scalar),
+                padding: is_padding(mnemonic),
+                save_restore: code.is_save_restore_instruction(),
+                lane_clear: match mnemonic {
+                    Mnemonic::Vzeroupper => Some(LaneClear::Upper),
+                    Mnemonic::Vzeroall => Some(LaneClear::All),
+                    _ => None,
+                },
+                simd,
+            }
         })
         .collect()
 });
@@ -389,16 +463,15 @@ impl Worker {
                 vectors.clear();
                 continue;
             }
-            let flow = instr.flow_control();
+            let metadata = &self.metadata[instr.code() as usize];
+            let flow = metadata.flow;
             if flow != FlowControl::Next {
                 vectors.clear();
             }
-            let mn = instr.mnemonic();
-            if is_padding(mn) {
+            if metadata.padding {
                 continue;
             }
-            let metadata = self.metadata[instr.code() as usize];
-            let width = operand_width(instr, metadata.simd.scalar);
+            let width = metadata.width.get(instr, metadata.simd.scalar);
             if let (Some(width), Some(enc)) = (width, metadata.encoding) {
                 let info = self.factory.info(instr);
                 let op = metadata.simd.classify(instr);
@@ -451,8 +524,8 @@ impl Worker {
                     record_expensive(instr, &mut stats, metadata.simd.expensive);
                 }
             } else {
-                stats.record_instruction(metadata.isa, None);
-                if PRESSURE && mn != Mnemonic::Vzeroupper {
+                stats.isa.record(metadata.isa);
+                if PRESSURE && !matches!(metadata.lane_clear, Some(LaneClear::Upper)) {
                     let stack_access = !save_sites[position] && explicit_stack_access(instr);
                     let options = if stack_access {
                         InstructionInfoOptions::NONE
@@ -478,20 +551,20 @@ impl Worker {
                 }
                 // Unsupported encodings still may overwrite an XMM/YMM/ZMM
                 // alias. State cannot survive an unclassified vector write.
-                if width.is_some() || instr.is_save_restore_instruction() {
+                if width.is_some() || metadata.save_restore {
                     vectors.clear();
                 }
             }
-            match mn {
-                Mnemonic::Vzeroupper => {
+            match metadata.lane_clear {
+                Some(LaneClear::Upper) => {
                     stats.hazards.vzeroupper += 1;
                     vectors.mul_defs.valid &= !vectors.mul_defs.wide;
                 }
-                Mnemonic::Vzeroall => {
+                Some(LaneClear::All) => {
                     stats.hazards.vzeroall += 1;
                     vectors.clear();
                 }
-                _ => {}
+                None => {}
             }
         }
         let pressure = (PRESSURE && stats.total_instructions() != 0).then(|| {
@@ -1033,21 +1106,28 @@ fn may_save_nonvolatile_xmm(instructions: &[Instruction]) -> bool {
 }
 
 fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, Register, i64)> {
-    if !matches!(
-        instr.mnemonic(),
-        Mnemonic::Movaps
-            | Mnemonic::Movups
-            | Mnemonic::Movdqa
-            | Mnemonic::Movdqu
-            | Mnemonic::Vmovaps
-            | Mnemonic::Vmovups
-            | Mnemonic::Vmovdqa
-            | Mnemonic::Vmovdqu
-            | Mnemonic::Vmovdqa32
-            | Mnemonic::Vmovdqa64
-            | Mnemonic::Vmovdqu32
-            | Mnemonic::Vmovdqu64
-    ) || instr.op_count() != 2
+    let (mem, reg) = if save { (0, 1) } else { (1, 0) };
+    let r = instr.op_register(reg);
+    if instr.op_kind(mem) != OpKind::Memory
+        || instr.op_kind(reg) != OpKind::Register
+        || !r.is_xmm()
+        || !(6..16).contains(&r.number())
+        || !matches!(
+            instr.mnemonic(),
+            Mnemonic::Movaps
+                | Mnemonic::Movups
+                | Mnemonic::Movdqa
+                | Mnemonic::Movdqu
+                | Mnemonic::Vmovaps
+                | Mnemonic::Vmovups
+                | Mnemonic::Vmovdqa
+                | Mnemonic::Vmovdqu
+                | Mnemonic::Vmovdqa32
+                | Mnemonic::Vmovdqa64
+                | Mnemonic::Vmovdqu32
+                | Mnemonic::Vmovdqu64
+        )
+        || instr.op_count() != 2
         || instr.has_op_mask()
         || !matches!(instr.memory_base(), Register::RSP | Register::RBP)
         || instr.memory_index() != Register::None
@@ -1055,13 +1135,7 @@ fn xmm_save_restore(instr: &Instruction, save: bool) -> Option<(Register, Regist
     {
         return None;
     }
-    let (mem, reg) = if save { (0, 1) } else { (1, 0) };
-    let r = instr.op_register(reg);
-    (instr.op_kind(mem) == OpKind::Memory
-        && instr.op_kind(reg) == OpKind::Register
-        && r.is_xmm()
-        && (6..16).contains(&r.number()))
-    .then_some((r, instr.memory_base(), instr.memory_displacement64() as i64))
+    Some((r, instr.memory_base(), instr.memory_displacement64() as i64))
 }
 
 fn is_sub_rsp_rax(instr: &Instruction) -> bool {
@@ -1130,6 +1204,50 @@ fn stack_adjust(instr: &Instruction) -> Option<i64> {
     (increment != 0).then_some(increment)
 }
 
+const WRITES_SP: u8 = 1;
+const WRITES_BP: u8 = 2;
+const WRITES_AX: u8 = 4;
+const UNCHECKED: u8 = 8;
+
+struct StackWrites {
+    flags: Vec<u8>,
+    factory: InstructionInfoFactory,
+}
+
+impl StackWrites {
+    fn new(len: usize) -> Self {
+        Self {
+            flags: vec![UNCHECKED; len],
+            factory: InstructionInfoFactory::new(),
+        }
+    }
+
+    fn at(&mut self, index: usize, instr: &Instruction) -> u8 {
+        let flags = &mut self.flags[index];
+        if *flags == UNCHECKED {
+            let info = self
+                .factory
+                .info_options(instr, InstructionInfoOptions::NO_MEMORY_USAGE);
+            *flags = 0;
+            // Use iced's exact register effects, including implicit and
+            // conditional writes and partial aliases.
+            for used in info
+                .used_registers()
+                .iter()
+                .filter(|used| writes(used.access()))
+            {
+                *flags |= match used.register().full_register() {
+                    Register::RSP => WRITES_SP,
+                    Register::RBP => WRITES_BP,
+                    Register::RAX => WRITES_AX,
+                    _ => 0,
+                };
+            }
+        }
+        *flags
+    }
+}
+
 /// Stack offsets relative to the function's entry RSP. Unknown values stay
 /// unknown at joins; a frame-pointer reset can recover a known stack offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1168,7 +1286,7 @@ impl StackState {
         }
     }
 
-    fn step(&mut self, instr: &Instruction, factory: &mut InstructionInfoFactory) {
+    fn step(&mut self, instr: &Instruction, index: usize, stack_writes: &mut StackWrites) {
         if instr.is_invalid() {
             self.sp = None;
             self.bp = None;
@@ -1239,21 +1357,20 @@ impl StackState {
             self.bp = None;
             return;
         }
-        let delta = stack_adjust(instr);
-        let info = factory.info_options(instr, InstructionInfoOptions::NO_MEMORY_USAGE);
-        for used in info.used_registers() {
-            if !writes(used.access()) {
-                continue;
-            }
-            match used.register().full_register() {
-                Register::RBP => self.bp = None,
-                Register::RSP if delta.is_none() => self.sp = None,
-                Register::RAX => self.chkstk_size = None,
-                _ => {}
-            }
+        if self.sp.is_none() && self.bp.is_none() && self.chkstk_size.is_none() {
+            return;
         }
-        if let Some(delta) = delta {
+        let writes = stack_writes.at(index, instr);
+        if writes & WRITES_BP != 0 {
+            self.bp = None;
+        }
+        if writes & WRITES_AX != 0 {
+            self.chkstk_size = None;
+        }
+        if let Some(delta) = stack_adjust(instr) {
             self.sp = self.sp.map(|sp| sp.wrapping_add(delta));
+        } else if writes & WRITES_SP != 0 {
+            self.sp = None;
         }
     }
 }
@@ -1261,7 +1378,7 @@ impl StackState {
 fn stack_entries(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
-    factory: &mut InstructionInfoFactory,
+    stack_writes: &mut StackWrites,
 ) -> Vec<Option<StackState>> {
     let mut entries = vec![None; blocks.len()];
     if blocks.is_empty() {
@@ -1272,8 +1389,8 @@ fn stack_entries(
     while let Some(index) = pending.pop() {
         let block = &blocks[index];
         let mut state = entries[index].expect("queued block has an entry state");
-        for instr in &instructions[block.start..block.end] {
-            state.step(instr, factory);
+        for (offset, instr) in instructions[block.start..block.end].iter().enumerate() {
+            state.step(instr, block.start + offset, stack_writes);
         }
         for successor in block.successors.into_iter().flatten() {
             let next = entries[successor].map_or(state, |previous| previous.join(state));
@@ -1284,6 +1401,17 @@ fn stack_entries(
         }
     }
     entries
+}
+
+fn pushed_nonvolatile(instr: &Instruction, nv: u64) -> u64 {
+    if instr.op0_kind() == OpKind::Register
+        && instr.op0_register().is_gpr64()
+        && instr.mnemonic() == Mnemonic::Push
+    {
+        register_bit(instr.op0_register()) & nv
+    } else {
+        0
+    }
 }
 
 fn callee_save_sites(
@@ -1298,26 +1426,50 @@ fn callee_save_sites(
     let Some(entry) = blocks.first() else {
         return (excluded, gpr, xmm, frame);
     };
+    let nv = callee_saved_gpr(abi);
+    // Win64 frames >= 4 KB can set up the frame and save registers after
+    // `mov eax, imm; call __chkstk; sub rsp, rax`.
+    let last = entry.end - 1;
+    let continuation = entry.successors[1]
+        .map(|index| &blocks[index])
+        .filter(|next| {
+            abi == CallAbi::Win64
+                && instructions[last].flow_control() == FlowControl::Call
+                && next.predecessors.len() == 1
+                && is_sub_rsp_rax(&instructions[next.start])
+        });
+    let prologue_end = |block: &BasicBlock| {
+        instructions[block.start..block.end]
+            .iter()
+            .rposition(|instr| {
+                frame_setup(instr)
+                    || pushed_nonvolatile(instr, nv) != 0
+                    || (abi == CallAbi::Win64 && xmm_save_restore(instr, true).is_some())
+            })
+            .map_or(block.start, |last| block.start + last + 1)
+    };
+    let end = prologue_end(entry);
+    let continuation = continuation.and_then(|next| {
+        let end = prologue_end(next);
+        (end > next.start).then_some(next.start..end)
+    });
+    if end == entry.start && continuation.is_none() {
+        return (excluded, gpr, xmm, frame);
+    }
     let mut saves = Vec::new();
     let mut candidates = 0u64;
     let mut state = StackState::ENTRY;
-    let mut factory = InstructionInfoFactory::new();
-    let nv = callee_saved_gpr(abi);
-    let mut scan_prologue = |range: std::ops::Range<usize>,
-                             state: &mut StackState,
-                             factory: &mut InstructionInfoFactory| {
-        for i in range {
-            let instr = &instructions[i];
-            if instr.flow_control() != FlowControl::Next || instr.is_invalid() {
-                break;
-            }
-            frame |= frame_setup(instr);
-            if instr.mnemonic() == Mnemonic::Push
-                && instr.op0_kind() == OpKind::Register
-                && instr.op0_register().is_gpr64()
-            {
-                let bit = register_bit(instr.op0_register());
-                if bit & nv != 0
+    let mut stack_writes = StackWrites::new(instructions.len());
+    let mut scan_prologue =
+        |range: std::ops::Range<usize>, state: &mut StackState, stack_writes: &mut StackWrites| {
+            for i in range {
+                let instr = &instructions[i];
+                if instr.flow_control() != FlowControl::Next || instr.is_invalid() {
+                    break;
+                }
+                frame |= frame_setup(instr);
+                let bit = pushed_nonvolatile(instr, nv);
+                if bit != 0
                     && candidates & bit == 0
                     && let Some(sp) = state.sp
                     && let Some(delta) = stack_adjust(instr)
@@ -1325,46 +1477,32 @@ fn callee_save_sites(
                     saves.push((i, bit, sp.wrapping_add(delta)));
                     candidates |= bit;
                 }
-            }
-            if abi == CallAbi::Win64
-                && let Some((r, base, offset)) = xmm_save_restore(instr, true)
-            {
-                let bit = register_bit(r);
-                if candidates & bit == 0
-                    && let Some(coord) = state.base_coord(base)
+                if abi == CallAbi::Win64
+                    && let Some((r, base, offset)) = xmm_save_restore(instr, true)
                 {
-                    saves.push((i, bit, coord.wrapping_add(offset)));
-                    candidates |= bit;
+                    let bit = register_bit(r);
+                    if candidates & bit == 0
+                        && let Some(coord) = state.base_coord(base)
+                    {
+                        saves.push((i, bit, coord.wrapping_add(offset)));
+                        candidates |= bit;
+                    }
                 }
+                state.step(instr, i, stack_writes);
             }
-            state.step(instr, factory);
-        }
-    };
-    scan_prologue(entry.start..entry.end, &mut state, &mut factory);
-    // Win64 frames >= 4 KB emit `mov eax, imm; call __chkstk; sub rsp, rax`
-    // before setting up the frame pointer and saving nonvolatile XMM registers.
-    if abi == CallAbi::Win64 && entry.end > entry.start {
-        let last = &instructions[entry.end - 1];
-        if last.flow_control() == FlowControl::Call && !last.is_invalid() {
-            state.step(last, &mut factory);
-            if state.after_chkstk_call
-                && let Some(next_idx) = entry.successors[1]
-                && blocks[next_idx].predecessors.len() == 1
-                && blocks[next_idx].start < blocks[next_idx].end
-                && is_sub_rsp_rax(&instructions[blocks[next_idx].start])
-            {
-                scan_prologue(
-                    blocks[next_idx].start..blocks[next_idx].end,
-                    &mut state,
-                    &mut factory,
-                );
-            }
+        };
+    let entry_end = if continuation.is_some() { last } else { end };
+    scan_prologue(entry.start..entry_end, &mut state, &mut stack_writes);
+    if let Some(range) = continuation {
+        state.step(&instructions[last], last, &mut stack_writes);
+        if state.after_chkstk_call {
+            scan_prologue(range, &mut state, &mut stack_writes);
         }
     }
     if saves.is_empty() {
         return (excluded, gpr, xmm, frame);
     }
-    let entries = stack_entries(instructions, blocks, &mut factory);
+    let entries = stack_entries(instructions, blocks, &mut stack_writes);
     let mut before = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         if instructions[block.end - 1].flow_control() != FlowControl::Return {
@@ -1377,9 +1515,9 @@ fn callee_save_sites(
             continue;
         };
         before.clear();
-        for instr in &instructions[block.start..block.end - 1] {
+        for (offset, instr) in instructions[block.start..block.end - 1].iter().enumerate() {
             before.push(state);
-            state.step(instr, &mut factory);
+            state.step(instr, block.start + offset, &mut stack_writes);
         }
         if state.sp != Some(0) {
             continue;
@@ -1563,17 +1701,19 @@ fn avx_hazards(
         let mut state = None;
         let mut dependent = 0;
         for instr in &instructions[block.start..block.end] {
-            if instr.is_invalid()
-                || matches!(instr.mnemonic(), Mnemonic::Vzeroupper | Mnemonic::Vzeroall)
-            {
+            let metadata = &metadata[instr.code() as usize];
+            if instr.is_invalid() || metadata.lane_clear.is_some() {
                 state = Some(false);
                 continue;
             }
-            let encoding = metadata[instr.code() as usize].encoding;
+            let encoding = metadata.encoding;
             if state != Some(false) {
-                let flow = instr.flow_control();
+                let flow = metadata.flow;
                 let legacy_sse = encoding == Some(Encoding::Legacy)
-                    && operand_width(instr, false).is_some_and(|width| width != SimdWidth::Mask);
+                    && metadata
+                        .width
+                        .get(instr, metadata.simd.scalar)
+                        .is_some_and(|width| width != SimdWidth::Mask);
                 let external_call = match flow {
                     FlowControl::IndirectCall => true,
                     FlowControl::Call => {
@@ -1593,7 +1733,7 @@ fn avx_hazards(
             if state != Some(true)
                 && matches!(encoding, Some(Encoding::Vex | Encoding::Evex))
                 && matches!(
-                    operand_width(instr, false),
+                    metadata.width.get(instr, metadata.simd.scalar),
                     Some(SimdWidth::W256 | SimdWidth::W512)
                 )
             {
@@ -1679,10 +1819,8 @@ fn tensor_encoding(encoding: EncodingKind) -> Option<Encoding> {
 }
 
 fn simd_width(instr: &Instruction) -> Option<SimdWidth> {
-    operand_width(
-        instr,
-        INSTRUCTION_METADATA[instr.code() as usize].simd.scalar,
-    )
+    let metadata = &INSTRUCTION_METADATA[instr.code() as usize];
+    metadata.width.get(instr, metadata.simd.scalar)
 }
 
 fn operand_width(instr: &Instruction, scalar: bool) -> Option<SimdWidth> {
@@ -3677,6 +3815,13 @@ mod tests {
             let precision = fp_precision(mn);
             assert_eq!(entry.isa, classify_isa(code), "{code:?}");
             assert_eq!(entry.encoding, tensor_encoding(code.encoding()), "{code:?}");
+            assert_eq!(entry.flow, code.flow_control(), "{code:?}");
+            assert_eq!(entry.padding, is_padding(mn), "{code:?}");
+            assert_eq!(
+                entry.save_restore,
+                code.is_save_restore_instruction(),
+                "{code:?}"
+            );
             assert_eq!(simd.precision, precision, "{code:?}");
             assert_eq!(simd.op, classify_mnemonic(mn, precision), "{code:?}");
             assert_eq!(simd.scalar, is_scalar(mn), "{code:?}");
@@ -3709,6 +3854,89 @@ mod tests {
                 simd.expensive & GPR_VEC_TRANSFER != 0,
                 is_gpr_vec_transfer(mn),
                 "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_operand_width_matches_dynamic_scan_for_every_opcode_form() {
+        use OpCodeOperandKind::*;
+        // Model the registers admitted by each iced operand kind. Force
+        // operand-kind additions to be evaluated when iced is upgraded.
+        let register = |kind| match kind {
+            k_reg | kp1_reg | k_rm | k_vvvv | k_or_mem => Register::K1,
+            xmm_reg | xmm_rm | xmm_vvvv | xmmp3_vvvv | xmm_is4 | xmm_is5 | xmm_or_mem => {
+                Register::XMM3
+            }
+            ymm_reg | ymm_rm | ymm_vvvv | ymm_is4 | ymm_is5 | ymm_or_mem => Register::YMM3,
+            zmm_reg | zmm_rm | zmm_vvvv | zmmp3_vvvv | zmm_or_mem => Register::ZMM3,
+            mm_reg | mm_rm | mm_or_mem => Register::MM3,
+            None | farbr2_2 | farbr4_2 | mem_offs | mem | mem_mpx | mem_mib | mem_vsib32x
+            | mem_vsib64x | mem_vsib32y | mem_vsib64y | mem_vsib32z | mem_vsib64z | r8_or_mem
+            | r16_or_mem | r32_or_mem | r32_or_mem_mpx | r64_or_mem | r64_or_mem_mpx
+            | bnd_or_mem_mpx | r8_reg | r8_opcode | r16_reg | r16_reg_mem | r16_rm | r16_opcode
+            | r32_reg | r32_reg_mem | r32_rm | r32_opcode | r32_vvvv | r64_reg | r64_reg_mem
+            | r64_rm | r64_opcode | r64_vvvv | seg_reg | cr_reg | dr_reg | tr_reg | bnd_reg
+            | es | cs | ss | ds | fs | gs | al | cl | ax | dx | eax | rax | st0 | sti_opcode
+            | imm4_m2z | imm8 | imm8_const_1 | imm8sex16 | imm8sex32 | imm8sex64 | imm16
+            | imm32 | imm32sex64 | imm64 | seg_rSI | es_rDI | seg_rDI | seg_rBX_al | br16_1
+            | br32_1 | br64_1 | br16_2 | br32_4 | br64_4 | xbegin_2 | xbegin_4 | brdisp_2
+            | brdisp_4 | sibmem | tmm_reg | tmm_rm | tmm_vvvv => Register::None,
+            _ => panic!("unclassified operand kind {kind:?}"),
+        };
+        for kind in OpCodeOperandKind::values() {
+            register(kind);
+        }
+        for code in Code::values() {
+            let kinds = code.op_code().op_kinds();
+            let mut observed = Vec::new();
+            for memory in 0..1 << kinds.len() {
+                let mut instr = Instruction::default();
+                instr.set_code(code);
+                for (i, &kind) in kinds.iter().enumerate() {
+                    if matches!(kind, k_or_mem | xmm_or_mem | ymm_or_mem | zmm_or_mem)
+                        && memory & (1 << i) != 0
+                    {
+                        instr.set_op_kind(i as u32, OpKind::Memory);
+                    } else if register(kind) != Register::None {
+                        instr.set_op_register(i as u32, register(kind));
+                    }
+                }
+                let expected = operand_width(&instr, is_scalar(code.mnemonic()));
+                assert_eq!(simd_width(&instr), expected, "{code:?} {memory:b}");
+                observed.push(expected);
+            }
+            assert_eq!(
+                INSTRUCTION_METADATA[code as usize].width,
+                if observed.iter().all(|&width| width == observed[0]) {
+                    OperandWidth::Fixed(observed[0])
+                } else {
+                    OperandWidth::Dynamic
+                },
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_width_preserves_real_register_and_memory_operands() {
+        for (bytes, expected) in [
+            (&[0x48, 0x8b, 0x04, 0x24][..], None), // mov rax,[rsp]
+            (&[0x0f, 0xef, 0xc0], None),           // pxor mm0,mm0
+            (&[0xc5, 0xf8, 0x90, 0xc1], Some(SimdWidth::Mask)), // kmovw k0,k1
+            (&[0xf3, 0x0f, 0x58, 0xc1], Some(SimdWidth::Scalar)), // addss xmm0,xmm1
+            (&[0xc5, 0xfc, 0x5a, 0xc1], Some(SimdWidth::W256)), // vcvtps2pd ymm0,xmm1
+            (&[0xc5, 0xfc, 0x5b, 0xc1], Some(SimdWidth::W256)), // vcvtdq2ps ymm0,ymm1
+            (&[0xc5, 0xfc, 0x5a, 0x01], Some(SimdWidth::W256)), // vcvtps2pd ymm0,[rcx]
+            (&[0xc5, 0xfd, 0x5a, 0xc1], Some(SimdWidth::W256)), // vcvtpd2ps xmm0,ymm1
+            (&[0xc5, 0xfd, 0x5a, 0x01], Some(SimdWidth::W128)), // vcvtpd2ps xmm0,[rcx]
+            (&[0x62, 0xf1, 0x7d, 0x49, 0xef, 0xc0], Some(SimdWidth::W512)), // vpxord zmm0{k1},zmm0,zmm0
+        ] {
+            let instr = decode(bytes);
+            assert_eq!(simd_width(&instr), expected, "{bytes:02x?}");
+            assert_eq!(
+                simd_width(&instr),
+                operand_width(&instr, is_scalar(instr.mnemonic()))
             );
         }
     }
@@ -4100,7 +4328,6 @@ mod tests {
     fn unknown_stack_writes_invalidate_proven_coordinates() {
         let prefix = [0x48, 0x83, 0xec, 0x28, 0x0f, 0x29, 0x74, 0x24, 0x10];
         let suffix = [0x0f, 0x28, 0x74, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x28, 0xc3];
-        let mut factory = InstructionInfoFactory::new();
         for adjustment in [
             &[0x48, 0x89, 0xc4][..],   // mov rsp,rax
             &[0x48, 0x29, 0xc4],       // sub rsp,rax
@@ -4121,13 +4348,36 @@ mod tests {
                 sp: Some(-40),
                 ..StackState::ENTRY
             };
-            state.step(&decode(adjustment), &mut factory);
+            let mut writes = StackWrites::new(2);
+            state.step(&decode(adjustment), 0, &mut writes);
             assert_eq!(state.sp, None, "{adjustment:02x?}");
-            state.step(&decode(&[0x48, 0x83, 0xc4, 0]), &mut factory);
+            state.step(&decode(&[0x48, 0x83, 0xc4, 0]), 1, &mut writes);
             assert_eq!(
                 state.sp, None,
                 "zero addition must not recover an unknown coordinate"
             );
+        }
+    }
+
+    #[test]
+    fn stack_write_cache_includes_partial_conditional_and_implicit_writes() {
+        let fixtures = [
+            (&[0x48, 0x8b, 0x0c, 0x24][..], 0),           // mov rcx,[rsp]
+            (&[0x40, 0x88, 0xc4], WRITES_SP),             // mov spl,al
+            (&[0x66, 0x89, 0xc5], WRITES_BP),             // mov bp,ax
+            (&[0x48, 0x0f, 0x45, 0xe1], WRITES_SP),       // cmovne rsp,rcx
+            (&[0x48, 0x0f, 0xb1, 0xcb], WRITES_AX),       // cmpxchg rbx,rcx
+            (&[0x48, 0x87, 0xec], WRITES_SP | WRITES_BP), // xchg rsp,rbp
+            (&[0x0f, 0xa2], WRITES_AX),                   // cpuid
+            (&[0x58], WRITES_SP | WRITES_AX),             // pop rax
+            (&[0xc9], WRITES_SP | WRITES_BP),             // leave
+        ];
+        let mut cache = StackWrites::new(fixtures.len());
+        for (i, (bytes, expected)) in fixtures.into_iter().enumerate() {
+            assert_eq!(cache.at(i, &decode(bytes)), expected, "{bytes:02x?}");
+        }
+        for (i, (bytes, expected)) in fixtures.into_iter().enumerate().rev() {
+            assert_eq!(cache.at(i, &decode(bytes)), expected, "{bytes:02x?}");
         }
     }
 
