@@ -2,16 +2,24 @@
 //!
 //! Registered as a child of analyze so the opt-in inspector can reuse its
 //! exact instruction classifiers and CFG without changing the audit hot path.
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, MemorySize};
+use iced_x86::{
+    Decoder, DecoderOptions, EncodingKind, Formatter, Instruction, IntelFormatter, MemorySize,
+    OpKind,
+};
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 use regex::Regex;
 
-use crate::audit::model::{AuditConfig, DbgHelpConfig, FunctionReport, LoadedImage, SymbolOrigin};
+use crate::audit::model::{
+    AuditConfig, CallAbi, DbgHelpConfig, FunctionReport, FunctionSpan, LoadedImage, SymbolOrigin,
+};
 
-/// Keep the bridge independent of the CLI fields introduced in the next issue.
 pub(in crate::audit) struct InspectOptions<'a> {
     pub fma_obj: Option<&'a Path>,
     pub mca: bool,
@@ -20,8 +28,93 @@ pub(in crate::audit) struct InspectOptions<'a> {
     pub audit: &'a AuditConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::audit) enum InspectRole {
+    Text,
+    Heading,
+    Symbol(SymbolOrigin),
+    BlockLabel,
+    Address,
+    Bytes,
+    Instruction,
+    LoopDepth,
+    Annotation(AnnotationTag),
+    Comment,
+    Command,
+    Diagnostic,
+    ExternalAssembly,
+}
+
+#[derive(Default)]
+pub(in crate::audit) struct InspectDocument {
+    text: String,
+    spans: Vec<(InspectRole, Range<usize>)>,
+}
+
+impl InspectDocument {
+    fn write_span(&mut self, role: InspectRole, args: std::fmt::Arguments<'_>) {
+        let start = self.text.len();
+        let _ = self.text.write_fmt(args);
+        self.spans.push((role, start..self.text.len()));
+    }
+
+    pub(in crate::audit) fn spans(&self) -> impl Iterator<Item = (InspectRole, &str)> {
+        self.spans
+            .iter()
+            .map(|(role, range)| (*role, &self.text[range.clone()]))
+    }
+
+    fn plain_text(&self) -> String {
+        self.spans().map(|(_, text)| text).collect()
+    }
+}
+
+fn names(function: &FunctionReport) -> [&str; 3] {
+    [
+        &function.short_name,
+        &function.full_name,
+        &function.raw_name,
+    ]
+}
+
+fn display_name(name: &str, origin: SymbolOrigin) -> Cow<'_, str> {
+    if origin == SymbolOrigin::DbgHelp && !name.starts_with('~') {
+        return format!("~{name}").into();
+    }
+    name.into()
+}
+
+fn function_rva(function: &FunctionReport, image_base: u64) -> Result<u64, String> {
+    function
+        .start_va
+        .checked_sub(image_base)
+        .ok_or_else(|| "function VA precedes image base".into())
+}
+
+fn unique_match<'a>(
+    mut matches: impl Iterator<Item = &'a FunctionReport>,
+    image_base: u64,
+    query: &str,
+) -> Result<Option<&'a FunctionReport>, String> {
+    let first = matches.next();
+    if let Some(second) = matches.next() {
+        let mut error = format!("ambiguous function query '{query}'; select a candidate by RVA:");
+        for function in first.into_iter().chain([second]).chain(matches) {
+            let rva = function_rva(function, image_base)?;
+            let name = display_name(&function.full_name, function.symbol_origin);
+            let _ = write!(
+                error,
+                "\n  0x{rva:x}  {name} ({:?})",
+                function.symbol_origin
+            );
+        }
+        return Err(error);
+    }
+    Ok(first)
+}
+
 /// Resolve against precisely the filtered, sorted list supplied by the renderer.
-/// Exact names take precedence over a substring or regular expression.
+/// Exact names take precedence over literal substrings, then regular expressions.
 pub(in crate::audit) fn resolve_query<'a>(
     ranked: &[&'a FunctionReport],
     image_base: u64,
@@ -49,37 +142,35 @@ pub(in crate::audit) fn resolve_query<'a>(
             .find(|f| f.start_va == va)
             .ok_or_else(missing);
     }
-    if query.trim_start_matches('~').is_empty() {
+    let literal = query.trim_start_matches('~');
+    if literal.is_empty() {
         return Err(missing());
     }
-    let names = |f: &'a FunctionReport| {
-        [
-            f.short_name.as_str(),
-            f.full_name.as_str(),
-            f.raw_name.as_str(),
-        ]
-    };
+    let functions = || ranked.iter().copied();
     for exact in [true, false] {
-        if let Some(f) = ranked.iter().copied().find(|f| {
-            names(f).iter().any(|name| {
+        let matches = functions().filter(|f| {
+            names(f).into_iter().any(|name| {
                 let name = name.trim_start_matches('~');
-                let query = query.trim_start_matches('~');
                 if exact {
-                    name == query
+                    name == literal
                 } else {
-                    name.contains(query)
+                    name.contains(literal)
                 }
             })
-        }) {
+        });
+        if let Some(f) = unique_match(matches, image_base, query)? {
             return Ok(f);
         }
     }
     let regex = Regex::new(query).map_err(|e| format!("invalid inspect regex '{query}': {e}"))?;
-    ranked
-        .iter()
-        .copied()
-        .find(|f| names(f).iter().any(|name| regex.is_match(name)))
-        .ok_or_else(missing)
+    let matches = functions().filter(|f| {
+        names(f).into_iter().any(|name| {
+            regex.is_match(name)
+                || (f.symbol_origin == SymbolOrigin::DbgHelp
+                    && regex.is_match(name.trim_start_matches('~')))
+        })
+    });
+    unique_match(matches, image_base, query)?.ok_or_else(missing)
 }
 
 fn native_symbol(function: &FunctionReport) -> bool {
@@ -104,6 +195,230 @@ fn artifact(binary: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
     })
 }
 
+// Compare the raw and demangled spellings the external viewer can search.
+// In particular, different Rust hashes can produce the same short selector.
+fn bridge_name_matches(raw: &str, selector: &str) -> bool {
+    use msvc_demangler::DemangleFlags;
+
+    raw.contains(selector)
+        || rustc_demangle::try_demangle(raw)
+            .is_ok_and(|name| format!("{name:#}").contains(selector))
+        || msvc_demangler::demangle(raw, DemangleFlags::COMPLETE)
+            .is_ok_and(|name| name.contains(selector))
+        || cpp_demangle::Symbol::new(raw.as_bytes()).is_ok_and(|symbol| {
+            symbol
+                .demangle(&cpp_demangle::DemangleOptions::default())
+                .is_ok_and(|name| name.contains(selector))
+        })
+}
+
+fn native_names(image: &LoadedImage) -> impl Iterator<Item = (u64, &str)> {
+    image
+        .native_symbols
+        .iter()
+        .map(|(&va, name)| (va, name.as_str()))
+        .chain(image.functions.iter().filter_map(|span| {
+            let name = span.raw_name.as_deref()?;
+            let indexed_name = image.native_symbols.get(&span.start_va).map(String::as_str);
+            (indexed_name != Some(name)).then_some((span.start_va, name))
+        }))
+}
+
+fn bridge_ambiguity(
+    image: &LoadedImage,
+    function: &FunctionReport,
+    selected_va: u64,
+) -> Result<(), String> {
+    if let Some((other_va, _)) = native_names(image).find(|&(va, name)| {
+        va != selected_va
+            && (name == function.raw_name || bridge_name_matches(name, &function.short_name))
+    }) {
+        let coordinate = other_va.checked_sub(image.image_base).map_or_else(
+            || format!("VA {other_va:#x}"),
+            |rva| format!("RVA {rva:#x}"),
+        );
+        return Err(format!(
+            "cargo asm selector '{}' also matches a symbol at {coordinate}",
+            function.short_name
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct BridgeBody {
+    address: u64,
+    bytes: Vec<u8>,
+}
+
+fn function_span<'a>(
+    image: &'a LoadedImage,
+    function: &FunctionReport,
+) -> Result<&'a FunctionSpan, String> {
+    image
+        .functions
+        .iter()
+        .find(|span| span.start_va == function.start_va && span.end_va == function.end_va)
+        .ok_or_else(|| format!("function bytes unavailable at {:#x}", function.start_va))
+}
+
+fn check_bridge_artifact(
+    binary: &Path,
+    path: &Path,
+    image: &LoadedImage,
+    function: &FunctionReport,
+) -> Result<BridgeBody, String> {
+    if function.short_name.is_empty() || function.raw_name.is_empty() {
+        return Err("cargo asm requires a usable symbol name".into());
+    }
+    bridge_ambiguity(image, function, function.start_va)?;
+    let read_error = |error: &dyn std::fmt::Display| {
+        format!("could not verify symbols in {}: {error}", path.display())
+    };
+    let unverified = || {
+        format!(
+            "cargo asm symbol '{}' could not be verified in {}",
+            function.short_name,
+            path.display()
+        )
+    };
+    let bytes = std::fs::read(path).map_err(|error| read_error(&error))?;
+    let file = object::File::parse(bytes.as_slice()).map_err(|error| read_error(&error))?;
+    if file.architecture() != object::Architecture::X86_64 || !file.is_little_endian() {
+        return Err(unverified());
+    }
+    // PE symbol addresses add a section RVA and a COFF symbol offset to
+    // the image base in object 0.36. Guard both additions before reading them.
+    if file.format() == object::BinaryFormat::Pe
+        && file
+            .relative_address_base()
+            .checked_add(2 * u64::from(u32::MAX))
+            .is_none()
+    {
+        return Err(unverified());
+    }
+
+    // The audit index keeps one name per VA. Check all definitions, including
+    // aliases and distinct relocatable sections that share an address.
+    let is_code = |symbol: &object::Symbol<'_, '_>| {
+        symbol.kind() == SymbolKind::Text && symbol.is_definition()
+    };
+    let mut selected: Option<object::Symbol<'_, '_>> = None;
+    for (regular, symbol) in file
+        .symbols()
+        .map(|symbol| (true, symbol))
+        .chain(file.dynamic_symbols().map(|symbol| (false, symbol)))
+        .filter(|(_, symbol)| is_code(symbol))
+    {
+        let name = symbol.name().map_err(|error| read_error(&error))?;
+        if name != function.raw_name && !bridge_name_matches(name, &function.short_name) {
+            continue;
+        }
+        if let Some(first) = &selected {
+            // A linked image can repeat a definition in .dynsym and .symtab.
+            if !regular
+                && first.section_index() == symbol.section_index()
+                && first.address() == symbol.address()
+            {
+                continue;
+            }
+            return Err(format!(
+                "cargo asm selector '{}' also matches a symbol at object address {:#x} in {:?}",
+                function.short_name,
+                symbol.address(),
+                symbol.section_index()
+            ));
+        }
+        // cargo-show-asm selects from the regular symbol table.
+        if regular {
+            selected = Some(symbol);
+        }
+    }
+
+    let selected = selected.ok_or_else(unverified)?;
+    let name = selected.name().map_err(|error| read_error(&error))?;
+    if name != function.raw_name || !bridge_name_matches(name, &function.short_name) {
+        return Err(unverified());
+    }
+    let section_index = selected.section_index().ok_or_else(unverified)?;
+    let section = file
+        .section_by_index(section_index)
+        .map_err(|error| read_error(&error))?;
+    if section.kind() != SectionKind::Text {
+        return Err(unverified());
+    }
+    let address = selected.address();
+    let section_end = section
+        .address()
+        .checked_add(section.size())
+        .ok_or_else(unverified)?;
+    let size = if selected.size() == 0 {
+        // Size-less symbols are bounded by the next code symbol in the
+        // section, or by the end of the section.
+        file.symbols()
+            .filter(is_code)
+            .filter(|symbol| symbol.section_index() == Some(section_index))
+            .map(|symbol| symbol.address())
+            .filter(|&next| address < next && next < section_end)
+            .min()
+            .unwrap_or(section_end)
+            .checked_sub(address)
+            .ok_or_else(unverified)?
+    } else {
+        selected.size()
+    };
+    if size == 0
+        || !address
+            .checked_add(size)
+            .is_some_and(|end| end <= section_end)
+    {
+        return Err(unverified());
+    }
+    let body = section
+        .data_range(address, size)
+        .map_err(|error| read_error(&error))?
+        .ok_or_else(unverified)?;
+
+    if path == binary {
+        let span = function_span(image, function)?;
+        let audited_address = if file.kind() == object::ObjectKind::Relocatable {
+            // The loader assigns synthetic VAs. Identify the section before
+            // translating the raw symbol's section-relative offset.
+            let name = section.name().map_err(|error| read_error(&error))?;
+            let data = section.data().map_err(|error| read_error(&error))?;
+            let mut matching = image
+                .text_sections
+                .iter()
+                .filter(|text| text.name == name && text.bytes == data);
+            let text = matching.next().ok_or_else(unverified)?;
+            if matching.next().is_some() {
+                return Err(unverified());
+            }
+            address
+                .checked_sub(section.address())
+                .and_then(|offset| text.start_va.checked_add(offset))
+                .ok_or_else(unverified)?
+        } else {
+            address
+        };
+        if audited_address != function.start_va || body != span.bytes {
+            return Err(unverified());
+        }
+    }
+    Ok(BridgeBody {
+        address,
+        bytes: body.to_vec(),
+    })
+}
+
+fn path_arg(path: &Path) -> std::ffi::OsString {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into_os_string()
+    } else {
+        path.as_os_str().to_owned()
+    }
+}
+
 fn bridge_args(
     path: &Path,
     function: &FunctionReport,
@@ -112,8 +427,9 @@ fn bridge_args(
     let mut args = vec![
         "asm".into(),
         "--file".into(),
-        path.as_os_str().to_owned(),
+        path_arg(path),
         "--intel".into(),
+        "--no-color".into(),
     ];
     if opts.mca {
         // cargo-show-asm's -M value starts with a dash; '=' is required by its parser.
@@ -138,7 +454,16 @@ fn quote(value: &str) -> String {
         return value.to_owned();
     }
     if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
+        let mut quoted = String::from("'");
+        for ch in value.chars() {
+            // PowerShell treats each typographic apostrophe as a delimiter.
+            if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                quoted.push(ch);
+            }
+            quoted.push(ch);
+        }
+        quoted.push('\'');
+        quoted
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -158,22 +483,20 @@ fn audit_command(
     function: &FunctionReport,
     image_base: u64,
     opts: &InspectOptions<'_>,
+    action: &str,
 ) -> Result<String, String> {
     // Names (including inferred and JIT names) can collide, and ranks change
     // with sorting and filtering. The image-relative start address identifies
     // this span in the same audited artifact regardless of the displayed list.
-    let rva = function
-        .start_va
-        .checked_sub(image_base)
-        .ok_or("function VA precedes image base")?;
-    let mut args = vec!["fma".into(), "audit".into(), binary.as_os_str().to_owned()];
+    let rva = function_rva(function, image_base)?;
+    let mut args = vec!["fma".into(), "audit".into(), path_arg(binary)];
     if let Some(pdb) = &opts.audit.pdb {
-        args.extend(["--pdb".into(), pdb.as_os_str().to_owned()]);
+        args.extend(["--pdb".into(), path_arg(pdb)]);
     }
     if let Some(dbghelp) = &opts.audit.dbghelp {
         args.push("--dbghelp".into());
         if let DbgHelpConfig::Explicit(path) = dbghelp {
-            args.push(path.as_os_str().to_owned());
+            args.push(path_arg(path));
         }
         if opts.audit.dbghelp_no_map {
             args.push("--dbghelp-no-map".into());
@@ -182,11 +505,44 @@ fn audit_command(
             args.push("--dbghelp-fuzzy".into());
         }
     }
-    if let Some(path) = opts.fma_obj {
-        args.extend(["--fma-obj".into(), path.as_os_str().to_owned()]);
+    args.extend([
+        "--fma-window".into(),
+        opts.audit.fma_window.to_string().into(),
+        "--mcpu".into(),
+        opts.mcpu.into(),
+    ]);
+    if action == "--inspect"
+        && let Some(path) = opts.fma_obj
+    {
+        args.extend(["--fma-obj".into(), path_arg(path)]);
     }
-    args.extend(["--inspect".into(), format!("0x{rva:x}").into()]);
+    if action == "--mca-detail"
+        && let Some(tool) = &opts.audit.llvm_mca
+    {
+        args.extend(["--llvm-mca".into(), path_arg(tool)]);
+    }
+    args.extend([action.into(), format!("0x{rva:x}").into()]);
     Ok(command_line(&args))
+}
+
+/// Exact inspection of a row in the audited artifact, independent of filters and rank.
+pub(in crate::audit) fn inspect_replay_command(
+    binary: &Path,
+    function: &FunctionReport,
+    image_base: u64,
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    audit_command(binary, function, image_base, opts, "--inspect")
+}
+
+/// Exact built-in MCA detail for a row in the audited artifact.
+pub(in crate::audit) fn mca_replay_command(
+    binary: &Path,
+    function: &FunctionReport,
+    image_base: u64,
+    opts: &InspectOptions<'_>,
+) -> Result<String, String> {
+    audit_command(binary, function, image_base, opts, "--mca-detail")
 }
 
 fn fast_command(function: &FunctionReport, cpu: &str) -> String {
@@ -202,27 +558,53 @@ fn fast_command(function: &FunctionReport, cpu: &str) -> String {
     ])
 }
 
-/// The prototype prints commands for the first three displayed rows.
+/// Print exact replay commands in the same order as the displayed rows.
 pub(in crate::audit) fn print_asm_commands(
     binary: &Path,
     ranked: &[&FunctionReport],
     image_base: u64,
     opts: &InspectOptions<'_>,
 ) -> Result<String, String> {
-    let path = artifact(binary, opts.fma_obj)?;
-    let mut out = String::from("  Option A cargo-show-asm Commands (copy to run):\n");
-    for function in ranked.iter().take(3) {
-        let command = if native_symbol(function) {
-            command_line(&bridge_args(&path, function, opts))
-        } else {
-            audit_command(binary, function, image_base, opts)?
-        };
-        let _ = writeln!(out, "    $ {command}");
-        if opts.fast_mode_hint && native_symbol(function) {
-            let _ = writeln!(out, "    $ {}", fast_command(function, opts.mcpu));
+    artifact(binary, opts.fma_obj)?;
+    let mut out = String::from("  Function replay commands (copy to run):\n");
+    let mut name_counts = HashMap::new();
+    if opts.fast_mode_hint {
+        for function in ranked {
+            *name_counts
+                .entry(function.short_name.as_str())
+                .or_insert(0usize) += 1;
+        }
+    }
+    for function in ranked {
+        let _ = writeln!(
+            out,
+            "    $ {}",
+            inspect_replay_command(binary, function, image_base, opts)?
+        );
+        if opts.mca {
+            let _ = writeln!(
+                out,
+                "    $ {}",
+                mca_replay_command(binary, function, image_base, opts)?
+            );
+        }
+        if native_symbol(function)
+            && !function.short_name.is_empty()
+            && name_counts.get(function.short_name.as_str()) == Some(&1)
+        {
+            let _ = writeln!(
+                out,
+                "    Fast-mode source hint: $ {}",
+                fast_command(function, opts.mcpu)
+            );
         }
     }
     Ok(out)
+}
+
+struct BridgeOutput {
+    assembly: String,
+    diagnostics: String,
 }
 
 /// Return an actual tool result, or a diagnostic explaining why we fall back.
@@ -231,7 +613,7 @@ fn run_bridge(
     path: &Path,
     function: &FunctionReport,
     opts: &InspectOptions<'_>,
-) -> Result<String, String> {
+) -> Result<BridgeOutput, String> {
     let args = bridge_args(path, function, opts);
     let output = Command::new("cargo")
         .args(&args)
@@ -247,11 +629,54 @@ fn run_bridge(
             .unwrap_or("no assembly output");
         return Err(format!("cargo asm ({}): {detail}", output.status));
     }
-    let mut result = stdout.into_owned();
-    if !stderr.trim().is_empty() {
-        let _ = writeln!(result, "\n  cargo asm diagnostics:\n{stderr}");
+    Ok(BridgeOutput {
+        assembly: stdout.into_owned(),
+        diagnostics: stderr.into_owned(),
+    })
+}
+
+impl BridgeBody {
+    fn verifies(&self, assembly: &str) -> bool {
+        let mut offset = 0;
+        // cargo-show-asm file mode prints an address and hex bytes before
+        // each instruction. Require contiguous coverage of the entire body.
+        for line in assembly
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let Some((label, rest)) = line.split_once(':') else {
+                return false;
+            };
+            if rest.is_empty()
+                && label
+                    .strip_prefix(".L")
+                    .is_some_and(|id| id.parse::<usize>().is_ok())
+            {
+                continue;
+            }
+            let address = u64::from_str_radix(label, 16).ok();
+            if address.is_none() || address != self.address.checked_add(offset as u64) {
+                return false;
+            }
+            let Some((hex, instruction)) = rest.trim_start().split_once("  ") else {
+                return false;
+            };
+            if hex.is_empty() || instruction.trim().is_empty() {
+                return false;
+            }
+            for byte in hex.split_ascii_whitespace() {
+                let Some(&expected) = self.bytes.get(offset) else {
+                    return false;
+                };
+                if byte.len() != 2 || u8::from_str_radix(byte, 16) != Ok(expected) {
+                    return false;
+                }
+                offset += 1;
+            }
+        }
+        offset == self.bytes.len()
     }
-    Ok(result)
 }
 
 /// Inspect the selected function from the original audit image; the optional
@@ -263,6 +688,15 @@ pub(in crate::audit) fn inspect_function(
     function: &FunctionReport,
     opts: &InspectOptions<'_>,
 ) -> Result<String, String> {
+    Ok(inspect_document(binary, image, function, opts)?.plain_text())
+}
+
+pub(in crate::audit) fn inspect_document(
+    binary: &Path,
+    image: &LoadedImage,
+    function: &FunctionReport,
+    opts: &InspectOptions<'_>,
+) -> Result<InspectDocument, String> {
     inspect_with_bridge(binary, image, function, opts, run_bridge)
 }
 
@@ -271,65 +705,105 @@ fn inspect_with_bridge(
     image: &LoadedImage,
     function: &FunctionReport,
     opts: &InspectOptions<'_>,
-    bridge: impl FnOnce(&Path, &FunctionReport, &InspectOptions<'_>) -> Result<String, String>,
-) -> Result<String, String> {
+    bridge: impl FnOnce(&Path, &FunctionReport, &InspectOptions<'_>) -> Result<BridgeOutput, String>,
+) -> Result<InspectDocument, String> {
     let path = artifact(binary, opts.fma_obj)?;
     if opts.mca
         && let Some(tool) = opts.audit.llvm_mca.as_deref()
     {
         crate::audit::mca::discover_llvm_mca(Some(tool))?;
     }
-    let mut out = format!(
-        "=== cargo-fma audit --inspect: {} (rva=0x{:06x} | origin={:?}) ===\n",
-        binary.display(),
-        function
-            .start_va
-            .checked_sub(image.image_base)
-            .ok_or("function VA precedes image base")?,
-        function.symbol_origin,
+    let rva = function_rva(function, image.image_base)?;
+    let origin = function.symbol_origin;
+    let inferred = if origin == SymbolOrigin::DbgHelp {
+        " (inferred)"
+    } else {
+        ""
+    };
+    let mut out = InspectDocument::default();
+    out.write_span(
+        InspectRole::Heading,
+        format_args!(
+            "=== cargo-fma audit --inspect: {} (rva=0x{rva:06x} | ",
+            binary.display()
+        ),
     );
+    out.write_span(
+        InspectRole::Symbol(origin),
+        format_args!("origin={origin:?}{inferred}"),
+    );
+    out.write_span(InspectRole::Heading, format_args!(") ===\n"));
     if native_symbol(function) {
-        let _ = writeln!(
-            out,
-            "  [Option A] Spawning: {}",
-            command_line(&bridge_args(&path, function, opts))
-        );
-        match bridge(&path, function, opts) {
-            Ok(assembly) => {
-                if opts.mca {
-                    // Some cargo-show-asm versions accept but ignore MCA in file mode.
-                    out.push_str(
-                        "  MCA flags forwarded; use --mca-detail for built-in MCA results.\n",
-                    );
-                    if opts.audit.llvm_mca.is_some() {
-                        out.push_str("  Use --mca-detail to run the explicit --llvm-mca tool.\n");
-                    }
-                }
-                out.push_str(&assembly);
-                return Ok(out);
-            }
-            Err(error) => {
-                let _ = writeln!(
-                    out,
-                    "  {error}\n  Hint: cargo install cargo-show-asm --features disasm"
+        match check_bridge_artifact(binary, &path, image, function) {
+            Err(reason) => out.write_span(InspectRole::Diagnostic, format_args!("  {reason}\n")),
+            Ok(body) => {
+                out.write_span(
+                    InspectRole::Heading,
+                    format_args!("  [Option A] Spawning: "),
                 );
+                out.write_span(
+                    InspectRole::Command,
+                    format_args!("{}\n", command_line(&bridge_args(&path, function, opts))),
+                );
+                match bridge(&path, function, opts) {
+                    Ok(output) if body.verifies(&output.assembly) => {
+                        if opts.mca {
+                            // Some versions accept but ignore MCA flags in file mode.
+                            let command =
+                                mca_replay_command(binary, function, image.image_base, opts)?;
+                            out.write_span(
+                                InspectRole::Text,
+                                format_args!(
+                                    "  MCA flags forwarded. For built-in MCA results:\n    $ "
+                                ),
+                            );
+                            out.write_span(InspectRole::Command, format_args!("{command}\n"));
+                        }
+                        out.write_span(
+                            InspectRole::ExternalAssembly,
+                            format_args!("{}", output.assembly),
+                        );
+                        if !output.diagnostics.trim().is_empty() {
+                            out.write_span(
+                                InspectRole::Diagnostic,
+                                format_args!(
+                                    "\n  cargo asm diagnostics:\n{}\n",
+                                    output.diagnostics
+                                ),
+                            );
+                        }
+                        return Ok(out);
+                    }
+                    Ok(_) => out.write_span(
+                        InspectRole::Diagnostic,
+                        format_args!(
+                            "  cargo asm output could not be verified against the selected body\n"
+                        ),
+                    ),
+                    Err(error) => out.write_span(
+                        InspectRole::Diagnostic,
+                        format_args!(
+                            "  {error}\n  Hint: cargo install cargo-show-asm --features disasm\n"
+                        ),
+                    ),
+                }
             }
         }
     }
     if opts.mca {
+        let command = mca_replay_command(binary, function, image.image_base, opts)?;
         return Err(format!(
-            "{out}Annotated inspection cannot run llvm-mca. Replace --inspect with --mca-detail using the same selector and remove --mca."
+            "{}Annotated inspection cannot run llvm-mca. Use --mca-detail for the same selector:\n    $ {command}",
+            out.plain_text()
         ));
     }
-    let _ = writeln!(
-        out,
-        "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n"
+    out.write_span(
+        InspectRole::Heading,
+        format_args!(
+            "  [Option A Fallback] Using annotated iced-x86 disassembler (audited image).\n\n"
+        ),
     );
-    out.push_str(&annotated_disassembly(
-        image,
-        function,
-        opts.audit.fma_window,
-    )?);
+    annotated_disassembly(&mut out, image, function, opts.audit.fma_window)?;
     Ok(out)
 }
 
@@ -420,22 +894,44 @@ fn data_comment(image: &LoadedImage, instr: &Instruction) -> Option<String> {
     })
 }
 
+fn vector_register_capacity(instructions: &[Instruction]) -> u8 {
+    // EVEX vector operands can address 32 vector registers even at 128/256
+    // bits. Look for actual vector operands, including VSIB indexes.
+    if instructions.iter().any(|instr| {
+        instr.encoding() == EncodingKind::EVEX
+            && (instr.memory_index().is_vector_register()
+                || (0..instr.op_count()).any(|i| {
+                    instr.op_kind(i) == OpKind::Register
+                        && instr.op_register(i).is_vector_register()
+                }))
+    }) {
+        32
+    } else {
+        16
+    }
+}
+
 fn annotated_disassembly(
+    out: &mut InspectDocument,
     image: &LoadedImage,
     function: &FunctionReport,
     window: usize,
-) -> Result<String, String> {
-    let span = image
-        .functions
-        .iter()
-        .find(|span| span.start_va == function.start_va && span.end_va == function.end_va)
-        .ok_or_else(|| format!("function bytes unavailable at {:#x}", function.start_va))?;
+) -> Result<(), String> {
+    let span = function_span(image, function)?;
     let instructions: Vec<_> =
         Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE)
             .into_iter()
             .collect();
     let annotations = instruction_annotations(&instructions, image, window);
     let mut formatter = IntelFormatter::new();
+    let formatting = formatter.options_mut();
+    formatting.set_first_operand_char_index(10);
+    formatting.set_space_after_operand_separator(true);
+    formatting.set_space_between_memory_add_operators(true);
+    formatting.set_rip_relative_addresses(true);
+    formatting.set_hex_prefix("0x");
+    formatting.set_hex_suffix("");
+    formatting.set_uppercase_hex(false);
     let pressure = if let Some(pressure) = &function.pressure {
         Some(pressure.clone())
     } else {
@@ -445,19 +941,34 @@ fn annotated_disassembly(
             .analyze::<true>(image, span, window)?
             .pressure
     };
-    let mut out = format!(
-        "  {}: // {} insns",
-        function.short_name,
-        function.stats.total_instructions()
+    out.write_span(
+        InspectRole::Symbol(function.symbol_origin),
+        format_args!(
+            "  {}:",
+            display_name(&function.short_name, function.symbol_origin)
+        ),
     );
+    let mut summary = format!(" // {} insns", function.stats.total_instructions());
     if let Some(p) = &pressure {
+        let capacity = vector_register_capacity(&instructions);
         let _ = write!(
-            out,
-            " | Peak Vec={} (Loop {}) | Spills={} direct + {} folded",
+            summary,
+            " | Peak Vec={}/{capacity} (Loop {}) | Spills={} direct + {} folded",
             p.peak_vec, p.loop_peak_vec, p.direct_spills, p.folded_spills
         );
+        match image.abi {
+            CallAbi::Win64 => {
+                let _ = write!(
+                    summary,
+                    " | Win64: {} volatile low 128-bit lanes, XMM6-XMM15 nonvolatile, upper vector bits volatile",
+                    capacity - 10
+                );
+            }
+            CallAbi::SysV => summary.push_str(" | SysV: all vector registers volatile"),
+            CallAbi::Unknown => summary.push_str(" | ABI unknown"),
+        }
     }
-    out.push('\n');
+    out.write_span(InspectRole::Comment, format_args!("{summary}\n"));
     let mut text = String::new();
     for (instr, annotation) in instructions.iter().zip(annotations) {
         let offset = usize::try_from(
@@ -477,7 +988,10 @@ fn annotated_disassembly(
             )
             .ok_or("instruction bytes outside span")?;
         if annotation.block_start {
-            let _ = writeln!(out, "  .L{:x}:", instr.ip());
+            out.write_span(
+                InspectRole::BlockLabel,
+                format_args!("  .L{:x}:\n", instr.ip()),
+            );
         }
         let hex = bytes
             .iter()
@@ -490,25 +1004,154 @@ fn annotated_disassembly(
         } else {
             formatter.format(instr, &mut text);
         }
-        let _ = write!(out, "    0x{:016x}  {:<44} {:<46}", instr.ip(), hex, text);
+        out.write_span(
+            InspectRole::Address,
+            format_args!("    0x{:016x}  ", instr.ip()),
+        );
+        out.write_span(InspectRole::Bytes, format_args!("{hex:<44} "));
+        out.write_span(InspectRole::Instruction, format_args!("{text:<46}"));
         if annotation.loop_depth != 0 {
-            let _ = write!(out, " [L{}]", annotation.loop_depth);
+            out.write_span(
+                InspectRole::LoopDepth,
+                format_args!(" [L{}]", annotation.loop_depth),
+            );
         }
         for tag in annotation.tags {
-            let _ = write!(out, " [{tag}]");
+            out.write_span(
+                InspectRole::Annotation(tag),
+                format_args!(" [{}]", tag.label()),
+            );
         }
         if let Some(comment) = data_comment(image, instr) {
-            let _ = write!(out, " {comment}");
+            out.write_span(InspectRole::Comment, format_args!(" {comment}"));
         }
-        out.push('\n');
+        out.write_span(InspectRole::Text, format_args!("\n"));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::model::FunctionSpan;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cargo-fma-inspect-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn static_pe() -> Vec<u8> {
+        // One file-backed byte of .text and a COFF symbol naming that byte.
+        let mut pe = vec![0; 0x416];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x8c..0x90].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x90..0x94].copy_from_slice(&1u32.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        pe[0x96..0x98].copy_from_slice(&0x22u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[opt + 24..opt + 32].copy_from_slice(&0x140000000u64.to_le_bytes());
+        for (offset, value) in [
+            (16, 0x1000u32),
+            (20, 0x1000),
+            (32, 0x1000),
+            (36, 0x200),
+            (56, 0x2000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            pe[opt + offset..opt + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        pe[0x188..0x18d].copy_from_slice(b".text");
+        for (offset, value) in [
+            (8, 1u32),
+            (12, 0x1000),
+            (16, 0x200),
+            (20, 0x200),
+            (36, 0x6000_0020),
+        ] {
+            pe[0x188 + offset..0x18c + offset].copy_from_slice(&value.to_le_bytes());
+        }
+        pe[0x200] = 0xc3;
+        pe[0x400..0x406].copy_from_slice(b"rotate");
+        pe[0x40c..0x410].copy_from_slice(&[1, 0, 0x20, 0]);
+        pe[0x410] = 2;
+        pe[0x412..0x416].copy_from_slice(&4u32.to_le_bytes());
+        pe
+    }
+
+    fn static_elf(duplicate: bool) -> Vec<u8> {
+        // ELF64 ET_REL with two distinct bodies and optional exact_rotate
+        // alias behind first_other at offset zero. All symbols are STT_FUNC.
+        let mut elf = vec![0; 0x240];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..20].copy_from_slice(&[1, 0, 0x3e, 0]);
+        elf[20] = 1;
+        elf[40..48].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[58..64].copy_from_slice(&[64, 0, 5, 0, 4, 0]);
+        elf[0x40..0x45].copy_from_slice(&[0x31, 0xc0, 0xc3, 0x90, 0xc3]);
+        let names = b"\0first_other\0exact_rotate\0";
+        elf[0xb0..0xb0 + names.len()].copy_from_slice(names);
+        let sections = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        elf[0xd0..0xd0 + sections.len()].copy_from_slice(sections);
+        let mut symbols = vec![(1u32, 0u64, 3u64), (13, 4, 1)];
+        if duplicate {
+            symbols.insert(1, (13, 0, 3));
+        }
+        for (index, &(name, value, size)) in symbols.iter().enumerate() {
+            let at = 0x50 + (index + 1) * 24;
+            elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            elf[at + 4..at + 8].copy_from_slice(&[2, 0, 1, 0]);
+            elf[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            elf[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        let sym_count = symbols.len() as u32 + 1;
+        for (index, (name, kind, flags, offset, size, align)) in [
+            (1u32, 1u32, 6u64, 0x40u64, 5u64, 1u64),
+            (7, 2, 0, 0x50, 24 * u64::from(sym_count), 8),
+            (15, 3, 0, 0xb0, names.len() as u64, 1),
+            (23, 3, 0, 0xd0, sections.len() as u64, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x100 + (index + 1) * 64;
+            elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            elf[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+            elf[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+            elf[at + 24..at + 32].copy_from_slice(&offset.to_le_bytes());
+            elf[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+            elf[at + 48..at + 56].copy_from_slice(&align.to_le_bytes());
+            if kind == 2 {
+                elf[at + 40..at + 44].copy_from_slice(&3u32.to_le_bytes());
+                elf[at + 44..at + 48].copy_from_slice(&sym_count.to_le_bytes());
+                elf[at + 56..at + 64].copy_from_slice(&24u64.to_le_bytes());
+            }
+        }
+        elf
+    }
 
     fn function(va: u64, name: &str, origin: SymbolOrigin) -> FunctionReport {
         FunctionReport {
@@ -555,6 +1198,39 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_names_list_all_candidate_rvas() {
+        let base = 0x400000;
+        let mut a = function(base + 0x10, "math::rotate", SymbolOrigin::Native);
+        a.full_name = "math::rotate::h1234567890abcdef".into();
+        let b = function(base + 0x20, "~math::rotate", SymbolOrigin::DbgHelp);
+        let c = function(base + 0x30, "math::rotate_wide", SymbolOrigin::Pdb);
+        let ranked = [&c, &b, &a];
+        for (query, expected) in [
+            ("math::rotate", &[0x20, 0x10][..]),
+            ("rotate", &[0x30, 0x20, 0x10][..]),
+            ("^math::rotate(_wide)?$", &[0x30, 0x20, 0x10][..]),
+            ("^math::rotate$", &[0x20, 0x10][..]),
+        ] {
+            let error = resolve_query(&ranked, base, query).unwrap_err();
+            assert!(error.contains("ambiguous"), "{error}");
+            let candidates: Vec<_> = error.lines().skip(1).collect();
+            assert_eq!(candidates.len(), expected.len(), "{error}");
+            for (candidate, rva) in candidates.iter().zip(expected) {
+                assert!(candidate.starts_with(&format!("  0x{rva:x}  ")), "{error}");
+            }
+            assert!(error.contains("~math::rotate (DbgHelp)"), "{error}");
+        }
+        assert!(std::ptr::eq(
+            resolve_query(&ranked, base, &a.full_name).unwrap(),
+            &a
+        ));
+        assert!(std::ptr::eq(
+            resolve_query(&ranked, base, "0x20").unwrap(),
+            &b
+        ));
+    }
+
+    #[test]
     fn commands_keep_origins_flags_and_mca_parser_syntax() {
         let a = function(1, "math::transform", SymbolOrigin::Pdb);
         let b = function(2, "~math::rotate<T>", SymbolOrigin::DbgHelp);
@@ -570,14 +1246,184 @@ mod tests {
             fast_mode_hint: true,
             audit: &audit,
         };
-        let commands = print_asm_commands(Path::new("a b.exe"), &[&a, &b], 0, &opts).unwrap();
-        assert!(commands.contains("cargo asm --file 'a b.exe' --intel --mca -M=-mcpu=znver2 -M=-bottleneck-analysis -- math::transform"), "{commands}");
+        let binary = Path::new("a b.exe");
+        let commands = print_asm_commands(binary, &[&a, &b], 0, &opts).unwrap();
+        let bridge = command_line(&bridge_args(binary, &a, &opts));
+        assert_eq!(
+            bridge,
+            "cargo asm --file 'a b.exe' --intel --no-color --mca -M=-mcpu=znver2 -M=-bottleneck-analysis -- math::transform"
+        );
         assert!(
-            commands.contains("cargo fma audit 'a b.exe' --dbghelp --dbghelp-fuzzy --inspect 0x2"),
+            commands.contains("cargo fma audit 'a b.exe' --dbghelp --dbghelp-fuzzy --fma-window 8 --mcpu znver2 --inspect 0x2"),
             "{commands}"
         );
+        assert!(commands.contains("--inspect 0x1"), "{commands}");
+        assert!(commands.contains("--mca-detail 0x1"), "{commands}");
+        assert!(commands.contains("--mca-detail 0x2"), "{commands}");
         assert!(commands.contains("cargo asm --release --target-cpu=znver2 -C=llvm-args=-fp-contract=fast --rust --intel -- math::transform"), "{commands}");
         assert!(!commands.contains("~math"));
+    }
+
+    #[test]
+    fn exact_replay_covers_every_row_and_preserves_audit_options() {
+        let binary = Path::new("image 'nightly'.exe");
+        let audit = AuditConfig {
+            pdb: Some("symbols with spaces.pdb".into()),
+            dbghelp: Some(DbgHelpConfig::Explicit("debug provider.dll".into())),
+            dbghelp_no_map: true,
+            dbghelp_fuzzy: true,
+            fma_window: 21,
+            llvm_mca: Some("tool directory/llvm-mca".into()),
+            ..Default::default()
+        };
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: true,
+            mcpu: "skylake-avx512",
+            fast_mode_hint: false,
+            audit: &audit,
+        };
+        let base = 0x1000;
+        let functions = [
+            function(base + 4, "math::same", SymbolOrigin::Native),
+            function(base + 2, "math::same", SymbolOrigin::Pdb),
+            function(base + 1, "~same", SymbolOrigin::DbgHelp),
+            function(base + 3, "sub_3", SymbolOrigin::Synthetic),
+            function(base + 5, "Jit::Same", SymbolOrigin::RyuJit),
+        ];
+        let ranked: Vec<_> = functions.iter().collect();
+        let commands = print_asm_commands(binary, &ranked, base, &opts).unwrap();
+        let lines: Vec<_> = commands.lines().skip(1).collect();
+        assert_eq!(lines.len(), 2 * ranked.len());
+        let quoted_binary = if cfg!(windows) {
+            "'image ''nightly''.exe'"
+        } else {
+            "'image '\\''nightly'\\''.exe'"
+        };
+        for (pair, function) in lines.as_chunks::<2>().0.iter().zip(ranked.iter().copied()) {
+            for (line, flag) in pair.iter().zip(["--inspect", "--mca-detail"]) {
+                assert!(
+                    line.starts_with(&format!("    $ cargo fma audit {quoted_binary} --pdb 'symbols with spaces.pdb' --dbghelp 'debug provider.dll' --dbghelp-no-map --dbghelp-fuzzy --fma-window 21 --mcpu skylake-avx512")),
+                    "{line}"
+                );
+                let (args, selector) = line.rsplit_once(&format!(" {flag} ")).unwrap();
+                assert_eq!(
+                    args.contains("--llvm-mca 'tool directory/llvm-mca'"),
+                    flag == "--mca-detail"
+                );
+                assert!(std::ptr::eq(
+                    resolve_query(&ranked, base, selector).unwrap(),
+                    function
+                ));
+            }
+        }
+        let opts = InspectOptions {
+            fma_obj: Some(Path::new("object file.fma.o")),
+            ..opts
+        };
+        assert!(
+            inspect_replay_command(binary, ranked[0], base, &opts)
+                .unwrap()
+                .ends_with("--fma-obj 'object file.fma.o' --inspect 0x4")
+        );
+        assert!(
+            mca_replay_command(binary, ranked[0], base, &opts)
+                .unwrap()
+                .ends_with("--llvm-mca 'tool directory/llvm-mca' --mca-detail 0x4")
+        );
+        let dash_path = Path::new("-image.exe");
+        let positional = Path::new(".").join(dash_path);
+        assert!(
+            inspect_replay_command(dash_path, ranked[0], base, &opts)
+                .unwrap()
+                .starts_with(&format!(
+                    "cargo fma audit {} ",
+                    quote(positional.to_str().unwrap())
+                ))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_replays_smart_quotes_and_option_like_paths() {
+        fn shell_args(command: &str) -> Vec<String> {
+            let script = format!(
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
+                function cargo {{ [Console]::Write(($args -join [char]0)) }}; {command}"
+            );
+            let result = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .split('\0')
+                .map(str::to_owned)
+                .collect()
+        }
+
+        let scratch = Scratch::new();
+        let target = Path::new("--image 'nightly'.exe");
+        std::fs::write(scratch.0.join(target), static_pe()).unwrap();
+        let image = crate::audit::loader::load_image(&scratch.0.join(target), false).unwrap();
+        let f = function(image.image_base + 0x1000, "rotate", SymbolOrigin::Native);
+        let audit = AuditConfig {
+            pdb: Some("-custom ’symbols’.pdb".into()),
+            ..Default::default()
+        };
+        for name in ["smart’quote.o", "--mixed‘’‚‛' apostrophes.o"] {
+            let object = Path::new(name);
+            std::fs::write(scratch.0.join(object), static_elf(false)).unwrap();
+            let opts = InspectOptions {
+                fma_obj: Some(object),
+                mca: false,
+                mcpu: "znver2",
+                fast_mode_hint: false,
+                audit: &audit,
+            };
+            let replay = inspect_replay_command(target, &f, image.image_base, &opts).unwrap();
+            let args = shell_args(&replay);
+            assert_eq!(args[..2], ["fma", "audit"]);
+            let (binary, config) = crate::audit::parse_args(&args[2..]).unwrap();
+            assert_eq!(binary.as_os_str(), path_arg(target));
+            assert_eq!(
+                config.pdb.unwrap().as_os_str(),
+                path_arg(audit.pdb.as_deref().unwrap())
+            );
+            let object_arg = config.fma_obj.as_deref().unwrap();
+            assert_eq!(object_arg.as_os_str(), path_arg(object));
+            assert_eq!(
+                std::fs::read(scratch.0.join(object_arg)).unwrap(),
+                static_elf(false)
+            );
+            let replay_image =
+                crate::audit::loader::load_image(&scratch.0.join(binary), false).unwrap();
+            let ranked = [&f];
+            assert!(std::ptr::eq(
+                resolve_query(
+                    &ranked,
+                    replay_image.image_base,
+                    config.inspect.as_deref().unwrap()
+                )
+                .unwrap(),
+                &f
+            ));
+
+            let args = bridge_args(object, &f, &opts);
+            assert_eq!(
+                shell_args(&command_line(&args)),
+                args.iter()
+                    .map(|arg| arg.to_str().unwrap())
+                    // PowerShell consumes the terminator for the capture function.
+                    .filter(|&arg| arg != "--")
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -704,15 +1550,91 @@ mod tests {
             .insert(0x1020, 0.5f32.to_le_bytes().repeat(4));
         let mut f = function(0x1000, "sub_1000", SymbolOrigin::Synthetic);
         f.end_va = 0x100b;
-        let out = annotated_disassembly(&image, &f, 8).unwrap();
+        let mut document = InspectDocument::default();
+        annotated_disassembly(&mut document, &image, &f, 8).unwrap();
+        let spans: Vec<_> = document.spans().collect();
+        for (role, expected) in [
+            (InspectRole::Symbol(SymbolOrigin::Synthetic), "sub_1000:"),
+            (InspectRole::BlockLabel, ".L1000:"),
+            (InspectRole::Address, "0x0000000000001000"),
+            (InspectRole::Bytes, "0f 59 05 19 00 00 00"),
+            (InspectRole::Instruction, "mulps     xmm0, [rip + 0x19]"),
+            (
+                InspectRole::Annotation(AnnotationTag::UnfusedFma),
+                "[UNFUSED-FMA]",
+            ),
+            (InspectRole::Comment, "# f32x4 = 0.5"),
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|&(r, text)| r == role && text.trim() == expected),
+                "{spans:?}"
+            );
+        }
+        let out = document.plain_text();
         assert!(
             out.contains("0x0000000000001000") && out.contains("0f 59 05 19 00 00 00"),
             "{out}"
         );
         assert!(
-            out.contains("mulps") && out.contains("[UNFUSED-FMA]") && out.contains("# f32x4 = 0.5"),
+            out.contains("mulps     xmm0, [rip + 0x19]")
+                && out.contains("[UNFUSED-FMA]")
+                && out.contains("# f32x4 = 0.5"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn disassembly_reports_vector_capacity_and_abi_from_the_audited_span() {
+        let binary = Path::new("program.exe");
+        let audit = AuditConfig::default();
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: false,
+            mcpu: "skylake-avx512",
+            fast_mode_hint: false,
+            audit: &audit,
+        };
+        let vex = &[0xc5, 0xf8, 0x58, 0xc1, 0xc3]; // vaddps xmm0,xmm0,xmm1; ret
+        let evex = &[0x62, 0xf1, 0x7c, 0x08, 0x58, 0xc1, 0xc3]; // EVEX.128 vaddps
+        let mask_only = &[0xc5, 0xf8, 0x90, 0xca, 0xc3]; // kmovw k1,k2; ret
+        for (bytes, abi, capacity, convention) in [
+            (&vex[..], CallAbi::Win64, 16, "Win64: 6 volatile"),
+            (&evex[..], CallAbi::Win64, 32, "Win64: 22 volatile"),
+            (
+                &evex[..],
+                CallAbi::SysV,
+                32,
+                "SysV: all vector registers volatile",
+            ),
+            (&vex[..], CallAbi::Unknown, 16, "ABI unknown"),
+            (
+                &mask_only[..],
+                CallAbi::SysV,
+                16,
+                "SysV: all vector registers volatile",
+            ),
+        ] {
+            let mut f = function(0x1000, "math::inferred", SymbolOrigin::DbgHelp);
+            f.end_va = f.start_va + bytes.len() as u64;
+            let image = LoadedImage {
+                abi,
+                functions: vec![FunctionSpan {
+                    start_va: f.start_va,
+                    end_va: f.end_va,
+                    bytes: bytes.to_vec(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let output = inspect_function(binary, &image, &f, &opts).unwrap();
+            assert!(output.contains("origin=DbgHelp (inferred)"), "{output}");
+            assert!(output.contains("  ~math::inferred:"), "{output}");
+            assert!(output.contains(&format!("/{capacity} (Loop ")), "{output}");
+            assert_eq!(output.contains("[EVEX]"), capacity == 32, "{output}");
+            assert!(output.contains(convention), "{output}");
+        }
     }
 
     #[test]
@@ -769,30 +1691,29 @@ mod tests {
             fast_mode_hint: false,
             audit: &audit,
         };
-        let image = LoadedImage {
-            image_base: 0x1000,
-            functions: vec![FunctionSpan {
-                start_va: 0x1000,
-                end_va: 0x1001,
-                bytes: vec![0xc3],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let mut f = function(0x1000, "math::transform", SymbolOrigin::Pdb);
-        let binary = Path::new("example.exe");
+        let scratch = Scratch::new();
+        let binary = &scratch.0.join("example.exe");
+        std::fs::write(binary, static_pe()).unwrap();
+        let image = crate::audit::loader::load_image(binary, false).unwrap();
+        let mut f = function(image.image_base + 0x1000, "rotate", SymbolOrigin::Pdb);
+        let assembly = "140001000: c3  ret\n";
         let output = inspect_with_bridge(binary, &image, &f, &opts, |path, selected, _| {
             assert_eq!(path, binary);
-            assert_eq!(selected.short_name, "math::transform");
-            Ok("actual external assembly\n".into())
+            assert_eq!(selected.short_name, "rotate");
+            Ok(BridgeOutput {
+                assembly: assembly.into(),
+                diagnostics: String::new(),
+            })
         })
-        .unwrap();
-        assert!(output.contains("origin=Pdb") && output.contains("actual external assembly"));
+        .unwrap()
+        .plain_text();
+        assert!(output.contains("origin=Pdb") && output.contains(assembly));
         assert!(output.contains("MCA flags forwarded") && !output.contains("Option A Fallback"));
         let error = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
             Err("cargo asm requires disasm feature".into())
         })
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(error.contains("cargo asm requires disasm feature"));
         assert!(error.contains("cargo install cargo-show-asm --features disasm"));
         assert!(error.contains("--mca-detail"));
@@ -800,7 +1721,8 @@ mod tests {
         let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
             Err("cargo asm requires disasm feature".into())
         })
-        .unwrap();
+        .unwrap()
+        .plain_text();
         assert!(output.contains("cargo asm requires disasm feature"));
         assert!(output.contains("cargo install cargo-show-asm --features disasm"));
         assert!(
@@ -808,34 +1730,135 @@ mod tests {
                 && output.contains("ret")
                 && output.contains("Peak Vec=0")
         );
+        for assembly in [
+            "140001001: c3  ret\n",
+            "140001000: 90  nop\n",
+            "140001000: c3  ret\n140001001: 90  nop\n",
+        ] {
+            let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
+                Ok(BridgeOutput {
+                    assembly: assembly.into(),
+                    diagnostics: String::new(),
+                })
+            })
+            .unwrap()
+            .plain_text();
+            assert!(
+                output.contains("output could not be verified against the selected body"),
+                "{output}"
+            );
+            assert!(output.contains("0x0000000140001000  c3"), "{output}");
+            assert!(!output.contains(assembly), "{output}");
+        }
         f.symbol_origin = SymbolOrigin::RyuJit;
         // This path must not invoke cargo at all.
         let output = inspect_with_bridge(binary, &image, &f, &opts, |_, _, _| {
             panic!("RyuJIT must use the built-in disassembler");
         })
-        .unwrap();
+        .unwrap()
+        .plain_text();
         assert!(output.contains("origin=RyuJit") && !output.contains("Spawning:"));
         assert_eq!(inspect_function(binary, &image, &f, &opts).unwrap(), output);
     }
 
     #[test]
-    fn selects_only_the_matching_sibling_or_explicit_object() {
-        let dir = std::env::temp_dir().join(format!(
-            "cargo-fma-inspect-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    fn colliding_native_selectors_skip_external_viewer_for_exact_rva() {
+        let opts = InspectOptions {
+            fma_obj: None,
+            mca: false,
+            mcpu: "znver2",
+            fast_mode_hint: false,
+            audit: &AuditConfig::default(),
+        };
+        let base = 0x1000;
+        let start = base + 0x10;
+        let mut f = function(start, "math::rotate", SymbolOrigin::Native);
+        f.raw_name = "_ZN4math6rotate17h1234567890abcdefE".into();
+        for collision in [
+            f.raw_name.as_str(),
+            "_ZN4math6rotate17hfedcba0987654321E",
+            "math::rotate_wide",
+        ] {
+            let image = LoadedImage {
+                image_base: base,
+                native_symbols: [(start, f.raw_name.clone()), (base + 0x20, collision.into())]
+                    .into(),
+                functions: vec![FunctionSpan {
+                    start_va: start,
+                    end_va: start + 1,
+                    bytes: vec![0xc3],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let selected = resolve_query(&[&f], base, "0x10").unwrap();
+            let output = inspect_with_bridge(
+                Path::new("program.exe"),
+                &image,
+                selected,
+                &opts,
+                |_, _, _| panic!("ambiguous selector {collision} must use audited bytes"),
+            )
+            .unwrap()
+            .plain_text();
+            assert!(
+                output.contains("also matches a symbol at RVA 0x20"),
+                "{output}"
+            );
+            assert!(output.contains("Option A Fallback"), "{output}");
+            assert!(output.contains("0x0000000000001010  c3"), "{output}");
         }
-        let scratch = Scratch(dir);
+    }
+
+    #[test]
+    fn alternate_elf_rejects_duplicate_hidden_behind_an_alias() {
+        let scratch = Scratch::new();
+        let binary = scratch.0.join("audited.o");
+        let alternate = scratch.0.join("alternate.o");
+        std::fs::write(&binary, static_elf(false)).unwrap();
+        std::fs::write(&alternate, static_elf(true)).unwrap();
+        let image = crate::audit::loader::load_image(&binary, false).unwrap();
+        let alternate_image = crate::audit::loader::load_image(&alternate, false).unwrap();
+        let f = function(0x1004, "exact_rotate", SymbolOrigin::Native);
+        let ranked = [&f];
+        let selected = resolve_query(&ranked, image.image_base, "0x1004").unwrap();
+        // The previous preflight saw only first_other at 0x1000 and accepted this.
+        assert_eq!(alternate_image.native_symbols[&0x1000], "first_other");
+        assert_eq!(alternate_image.native_symbols[&0x1004], "exact_rotate");
+        assert!(bridge_ambiguity(&alternate_image, selected, f.start_va).is_ok());
+        let opts = InspectOptions {
+            fma_obj: Some(&alternate),
+            mca: false,
+            mcpu: "znver2",
+            fast_mode_hint: false,
+            audit: &AuditConfig::default(),
+        };
+        let document = inspect_with_bridge(&binary, &image, selected, &opts, |_, _, _| {
+            panic!("duplicate exact_rotate definitions must skip the viewer")
+        })
+        .unwrap();
+        let output = document.plain_text();
+        assert!(
+            output.contains("also matches a symbol at object address 0x4"),
+            "{output}"
+        );
+        assert!(output.contains("Option A Fallback"), "{output}");
+        assert!(output.contains("0x0000000000001004  c3"), "{output}");
+        assert!(!output.contains("0x0000000000001000  31 c0"), "{output}");
+
+        std::fs::write(&alternate, static_elf(false)).unwrap();
+        let body = check_bridge_artifact(&binary, &alternate, &image, selected).unwrap();
+        assert_eq!(body.address, 4);
+        assert_eq!(body.bytes, [0xc3]);
+        assert!(body.verifies("       4: c3  ret\n"));
+        assert!(!body.verifies(
+            "       0: 31 c0  xor eax, eax\n       2: c3     ret\n       4: c3     ret\n"
+        ));
+    }
+
+    #[test]
+    fn selects_only_the_matching_sibling_or_explicit_object() {
+        let scratch = Scratch::new();
         let binary = scratch.0.join("program.exe");
         let sibling = scratch.0.join("program.fma.o");
         let unrelated = scratch.0.join("unrelated.fma.o");
@@ -845,6 +1868,83 @@ mod tests {
         assert_eq!(artifact(&binary, None).unwrap(), sibling);
         assert_eq!(artifact(&binary, Some(&unrelated)).unwrap(), unrelated);
         assert!(artifact(&binary, Some(&scratch.0.join("missing.o"))).is_err());
+
+        let image = LoadedImage::default();
+        let f = function(0x2000, "rotate", SymbolOrigin::Pdb);
+        assert!(
+            check_bridge_artifact(&binary, &binary, &image, &f)
+                .unwrap_err()
+                .contains("could not verify symbols")
+        );
+        assert!(
+            check_bridge_artifact(&binary, &unrelated, &image, &f)
+                .unwrap_err()
+                .contains("could not verify symbols")
+        );
+        // COFF .text with two one-byte functions under distinct symbol names.
+        let mut object = vec![0; 102];
+        object[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        object[2..4].copy_from_slice(&1u16.to_le_bytes());
+        object[8..12].copy_from_slice(&62u32.to_le_bytes());
+        object[12..16].copy_from_slice(&2u32.to_le_bytes());
+        object[20..25].copy_from_slice(b".text");
+        object[36..40].copy_from_slice(&2u32.to_le_bytes());
+        object[40..44].copy_from_slice(&60u32.to_le_bytes());
+        object[56..60].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        object[60..62].copy_from_slice(&[0xc3, 0xc3]);
+        for (at, offset, name) in [(62, 0u32, *b"rotate"), (80, 1, *b"update")] {
+            object[at..at + 6].copy_from_slice(&name);
+            object[at + 8..at + 12].copy_from_slice(&offset.to_le_bytes());
+            object[at + 12..at + 14].copy_from_slice(&1u16.to_le_bytes());
+            object[at + 14..at + 16].copy_from_slice(&0x20u16.to_le_bytes());
+            object[at + 16] = 2;
+        }
+        object[98..102].copy_from_slice(&4u32.to_le_bytes());
+        std::fs::write(&sibling, &object).unwrap();
+        check_bridge_artifact(&binary, &sibling, &image, &f).unwrap();
+
+        object[80..86].copy_from_slice(b"rotate");
+        std::fs::write(&sibling, &object).unwrap();
+        assert!(
+            check_bridge_artifact(&binary, &sibling, &image, &f)
+                .unwrap_err()
+                .contains("also matches a symbol")
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::audit) enum AnnotationTag {
+    V3,
+    Evex,
+    Prologue,
+    Epilogue,
+    UnfusedFma,
+    Fma3,
+    ZeroIdiom,
+    DivSqrt,
+    GprVecTransfer,
+    Spill,
+    FoldedSpill,
+    SseAvxHazard,
+}
+
+impl AnnotationTag {
+    fn label(self) -> &'static str {
+        match self {
+            Self::V3 => "V3",
+            Self::Evex => "EVEX",
+            Self::Prologue => "PROLOGUE",
+            Self::Epilogue => "EPILOGUE",
+            Self::UnfusedFma => "UNFUSED-FMA",
+            Self::Fma3 => "FMA3",
+            Self::ZeroIdiom => "ZERO-IDIOM",
+            Self::DivSqrt => "DIV/SQRT",
+            Self::GprVecTransfer => "GPR<->VEC",
+            Self::Spill => "SPILL",
+            Self::FoldedSpill => "FOLDED-SPILL",
+            Self::SseAvxHazard => "SSE-AVX-HAZARD",
+        }
     }
 }
 
@@ -852,7 +1952,7 @@ mod tests {
 struct InstructionAnnotation {
     loop_depth: usize,
     block_start: bool,
-    tags: Vec<&'static str>,
+    tags: Vec<AnnotationTag>,
 }
 
 /// Cold analysis of the selected span, using the same classification and CFG
@@ -868,6 +1968,7 @@ fn instruction_annotations(
         instruction_isa, is_div_sqrt, is_fma3, is_gpr_vec_transfer, is_internal_target, is_padding,
         mark_loops, memory_mode, record_fma, scalar_stack_op, simd_width, wide_avx,
     };
+    use AnnotationTag as Tag;
     use iced_x86::{EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpKind};
 
     let mut annotations = vec![InstructionAnnotation::default(); instructions.len()];
@@ -898,10 +1999,16 @@ fn instruction_annotations(
         }
 
         if instruction_isa(instr) == IsaGen::V3 {
-            tags.push("V3");
+            tags.push(Tag::V3);
         }
         if instr.encoding() == EncodingKind::EVEX {
-            tags.push("EVEX");
+            tags.push(Tag::Evex);
+        }
+        if save_sites[index] {
+            // These are matched saves and restores from the CFG, not arbitrary
+            // stack moves or every instruction in the entry and exit blocks.
+            let save = instr.mnemonic() == Mnemonic::Push || instr.op0_kind() == OpKind::Memory;
+            tags.push(if save { Tag::Prologue } else { Tag::Epilogue });
         }
 
         let width = simd_width(instr);
@@ -937,23 +2044,23 @@ fn instruction_annotations(
                     stats.unfused.windowed_total(),
                 )
             {
-                tags.push("UNFUSED-FMA");
+                tags.push(Tag::UnfusedFma);
             }
 
             if is_fma3(instr) {
-                tags.push("FMA3");
+                tags.push(Tag::Fma3);
             }
             if class == OpClass::ZeroIdiom {
-                tags.push("ZERO-IDIOM");
+                tags.push(Tag::ZeroIdiom);
             }
             if is_div_sqrt(instr.mnemonic()) {
-                tags.push("DIV/SQRT");
+                tags.push(Tag::DivSqrt);
             }
             if is_gpr_vec_transfer(instr.mnemonic())
                 && (0..instr.op_count())
                     .any(|i| instr.op_kind(i) == OpKind::Register && instr.op_register(i).is_gpr())
             {
-                tags.push("GPR<->VEC");
+                tags.push(Tag::GprVecTransfer);
             }
             Some(class)
         } else {
@@ -968,9 +2075,9 @@ fn instruction_annotations(
             && memory_mode(info) == MemMode::StackSpill
         {
             match op {
-                Some(OpClass::Move) => tags.push("SPILL"),
+                Some(OpClass::Move) => tags.push(Tag::Spill),
                 Some(OpClass::FpArith | OpClass::IntArith | OpClass::Logic | OpClass::CmpCvt) => {
-                    tags.push("FOLDED-SPILL");
+                    tags.push(Tag::FoldedSpill);
                 }
                 _ => {}
             }
@@ -1053,7 +2160,7 @@ fn instruction_annotations(
                     _ => false,
                 };
                 if legacy_sse || external_call || instr.flow_control() == FlowControl::Return {
-                    annotation.tags.push("SSE-AVX-HAZARD");
+                    annotation.tags.push(Tag::SseAvxHazard);
                 }
             }
             dirty |= wide_avx(instr);
@@ -1064,7 +2171,7 @@ fn instruction_annotations(
 
 #[cfg(test)]
 mod annotation_tests {
-    use super::instruction_annotations;
+    use super::{AnnotationTag as Tag, instruction_annotations};
     use crate::audit::model::{CallAbi, LoadedImage};
     use iced_x86::{Decoder, DecoderOptions};
 
@@ -1115,20 +2222,20 @@ mod annotation_tests {
             0xc3,
         ];
         let a = annotations(&code, CallAbi::SysV, 8);
-        assert!(a[0].tags.contains(&"V3"));
-        assert!(a[1].tags.contains(&"FOLDED-SPILL"));
-        assert!(a[1].tags.contains(&"SSE-AVX-HAZARD"));
-        assert!(!a[1].tags.contains(&"UNFUSED-FMA"));
-        assert!(a[3].tags.contains(&"UNFUSED-FMA"));
-        assert!(a[4].tags.contains(&"SPILL"));
-        assert!(!a[4].tags.contains(&"FOLDED-SPILL"));
-        assert!(!a[5].tags.contains(&"SSE-AVX-HAZARD"));
-        assert!(a[6].tags.contains(&"ZERO-IDIOM"));
-        assert!(a[7].tags.contains(&"FMA3"));
-        assert!(a[8].tags.contains(&"GPR<->VEC"));
-        assert!(a[9].tags.contains(&"DIV/SQRT"));
+        assert!(a[0].tags.contains(&Tag::V3));
+        assert!(a[1].tags.contains(&Tag::FoldedSpill));
+        assert!(a[1].tags.contains(&Tag::SseAvxHazard));
+        assert!(!a[1].tags.contains(&Tag::UnfusedFma));
+        assert!(a[3].tags.contains(&Tag::UnfusedFma));
+        assert!(a[4].tags.contains(&Tag::Spill));
+        assert!(!a[4].tags.contains(&Tag::FoldedSpill));
+        assert!(!a[5].tags.contains(&Tag::SseAvxHazard));
+        assert!(a[6].tags.contains(&Tag::ZeroIdiom));
+        assert!(a[7].tags.contains(&Tag::Fma3));
+        assert!(a[8].tags.contains(&Tag::GprVecTransfer));
+        assert!(a[9].tags.contains(&Tag::DivSqrt));
         let narrow = annotations(&code, CallAbi::SysV, 1);
-        assert!(!narrow[3].tags.contains(&"UNFUSED-FMA"));
+        assert!(!narrow[3].tags.contains(&Tag::UnfusedFma));
     }
 
     #[test]
@@ -1143,7 +2250,7 @@ mod annotation_tests {
         ];
         let tagged: Vec<_> = annotations(&code, CallAbi::SysV, 8)
             .iter()
-            .map(|annotation| annotation.tags.contains(&"FMA3"))
+            .map(|annotation| annotation.tags.contains(&Tag::Fma3))
             .collect();
         assert_eq!(tagged, [true, false, true, true, false, false]);
     }
@@ -1160,7 +2267,7 @@ mod annotation_tests {
         let sites: Vec<_> = a
             .iter()
             .enumerate()
-            .filter_map(|(i, x)| x.tags.contains(&"SSE-AVX-HAZARD").then_some(i))
+            .filter_map(|(i, x)| x.tags.contains(&Tag::SseAvxHazard).then_some(i))
             .collect();
         assert_eq!(sites, [3]);
     }
@@ -1170,10 +2277,10 @@ mod annotation_tests {
         // loop: addps xmm0,xmm1; vaddps ymm0,ymm0,ymm1; jnz loop; ret
         let code = [0x0f, 0x58, 0xc1, 0xc5, 0xfc, 0x58, 0xc1, 0x75, 0xf7, 0xc3];
         let a = annotations(&code, CallAbi::SysV, 8);
-        assert!(a[0].tags.contains(&"SSE-AVX-HAZARD"));
-        assert!(a[3].tags.contains(&"SSE-AVX-HAZARD"));
-        assert!(!a[1].tags.contains(&"SSE-AVX-HAZARD"));
-        assert!(!a[2].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(a[0].tags.contains(&Tag::SseAvxHazard));
+        assert!(a[3].tags.contains(&Tag::SseAvxHazard));
+        assert!(!a[1].tags.contains(&Tag::SseAvxHazard));
+        assert!(!a[2].tags.contains(&Tag::SseAvxHazard));
         assert_eq!(a[0].loop_depth, 1);
         assert_eq!(a[3].loop_depth, 0);
     }
@@ -1189,9 +2296,13 @@ mod annotation_tests {
         let win = annotations(&code, CallAbi::Win64, 8);
         let sysv = annotations(&code, CallAbi::SysV, 8);
         for i in [1, 3] {
-            assert!(!win[i].tags.contains(&"SPILL"));
-            assert!(sysv[i].tags.contains(&"SPILL"));
+            assert!(!win[i].tags.contains(&Tag::Spill));
+            assert!(sysv[i].tags.contains(&Tag::Spill));
         }
+        assert!(win[1].tags.contains(&Tag::Prologue));
+        assert!(win[3].tags.contains(&Tag::Epilogue));
+        assert!(!sysv[1].tags.contains(&Tag::Prologue));
+        assert!(!sysv[3].tags.contains(&Tag::Epilogue));
     }
 
     #[test]
@@ -1203,10 +2314,10 @@ mod annotation_tests {
             0xc1, 0xc3,
         ];
         let a = annotations(&code, CallAbi::SysV, 8);
-        assert!(a[1].tags.contains(&"ZERO-IDIOM"));
-        assert!(!a[2].tags.contains(&"UNFUSED-FMA"));
-        assert!(a[3].tags.contains(&"EVEX"));
-        assert!(!a[3].tags.contains(&"V3"));
-        assert!(a[4].tags.contains(&"SSE-AVX-HAZARD"));
+        assert!(a[1].tags.contains(&Tag::ZeroIdiom));
+        assert!(!a[2].tags.contains(&Tag::UnfusedFma));
+        assert!(a[3].tags.contains(&Tag::Evex));
+        assert!(!a[3].tags.contains(&Tag::V3));
+        assert!(a[4].tags.contains(&Tag::SseAvxHazard));
     }
 }
