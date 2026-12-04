@@ -151,16 +151,22 @@ The last command explicitly starts a line-oriented terminal session on a support
 | Input | Action |
 |---|---|
 | Left click rank, name or MCA metric | Inspect the exact displayed function or open its MCA detail; click a matched name in a diff to inspect the candidate |
-| Up / Down, Enter | Select and open the same exact action using the keyboard |
-| PageUp / PageDown, mouse wheel | Move between report pages |
+| Up / Down | Scroll one report line, retaining a selected action while it is visible |
+| Mouse wheel | Scroll three report lines |
+| PageUp / PageDown | Move a whole page |
+| Home / End | Jump to the start / end of the report |
+| Tab / Shift+Tab, Enter | Select the next / previous exact action (across pages), then open it |
 | `/`, `n`, `N` | Search displayed report lines and move between matches |
 | `b`, Esc | Return to the preceding report or leave a prompt |
-| `:` or Tab | Open a command prompt; Tab cycles completions, Shift+Tab cycles backward |
+| `:` | Open a command prompt; inside the prompt, Tab cycles completions, Shift+Tab cycles backward |
 | Ctrl+P / Ctrl+N | Navigate command history |
-| `c` | Print the selected exact replay command; set `CARGO_FMA_OSC52=1` to also request terminal clipboard copy when supported |
+| `y` | Copy the entire current report as plain text, including lines outside the viewport |
+| `c` | Print and copy the selected exact replay command |
 | `?`, `q`, Ctrl+C | Help, quit, interrupt |
 
 In the prompt, `inspect 0x1234`, `mca-detail 0x1234`, `audit <PATH> <OPTIONS>`, `--sort insns`, and `--fp --128` use the audit parser and real analysis. Use `preset pressure`, `preset matrix`, `preset mca`, or `preset diff BASE NEW` to apply the corresponding view; quote paths with spaces. Use `back`, `help`, and `quit` for navigation. Each active page has its own hit targets, so clicks stay associated with the displayed binary and function after a resize or sort change.
+
+On Windows, `y` and `c` write to the native Unicode clipboard; no external clipboard command is launched. The copied report contains the current filtered/sorted view (or inspection/MCA/diff detail), not just the visible page, without selection markers, paging controls, or ANSI styling. On other platforms, or when using a remote terminal, explicitly set `CARGO_FMA_OSC52=1` to request OSC52 clipboard delivery instead. Terminal support and permission determine whether OSC52 actually reaches the clipboard; cargo-fma does not claim delivery succeeded. If native clipboard copying fails, no native backend exists, or OSC52 is used, `y` also prints the complete plain report into scrollback for manual copying. Set `CARGO_FMA_CLIPBOARD=0` to disable both clipboard backends and print only. Press Enter or Esc to return from a copy notice. In mouse-reporting terminals such as Windows Terminal, holding Shift while selecting text bypasses mouse capture; then use the terminal's ordinary copy shortcut (Ctrl+Shift+C in Windows Terminal).
 
 ### Shell completion
 
