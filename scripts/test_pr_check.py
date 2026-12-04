@@ -233,9 +233,9 @@ class BaabRegressionTests(unittest.TestCase):
         wide = bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 6 + [0.5] * 2), mode="wall")
         self.assertLess(wide.diff, 0.05)
         self.assertGreater(wide.ci95[1], 0.05)
-        self.assertEqual(wide.verdict, "slower")
+        self.assertEqual(wide.verdict, "within-margin")
         self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.001, [0.001] * 8), mode="wall").verdict, "slower")
-        for kwargs in ({"abs_floor": 100.0}, {"rel_floor": 1.0}, {"unit": "ns", "abs_floor": 0.05},
+        for kwargs in ({"abs_floor": 100.0}, {"rel_floor": 1.0}, {"rel_floor": 0.050001}, {"unit": "ns", "abs_floor": 0.05},
                        {"abs_floor": float("inf")}, {"rel_floor": float("nan")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 bench_baab.evaluate_baab(self.blocks(10.0, [1.0] * 8), mode="stdout", **kwargs)
@@ -303,8 +303,9 @@ class BaabRegressionTests(unittest.TestCase):
         for differences, verdict in (
             ([-0.01, 0.01] * 4, "negligible"),
             ([0.0] * 8, "negligible"),
-            ([-0.5, 0.5] * 4, "inconclusive"),
-            ([0.5] * 8, "slower"),
+            ([-1.0, 1.0] * 4, "inconclusive"),
+            ([0.5] * 8, "within-margin"),
+            ([0.6] * 8, "slower"),
             ([-0.5] * 8, "faster"),
         ):
             with self.subTest(differences=differences):
@@ -326,7 +327,7 @@ class BaabRegressionTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_code:
             bench_baab.main()
         self.assertEqual(exit_code.exception.code, 2)
-        blocks = self.blocks(10.0, [-0.5, 0.5] * 4)
+        blocks = self.blocks(10.0, [-1.0, 1.0] * 4)
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "report.json"
             args = argv + ["--mode", "wall", "--unit", "ms", "--allow-slower", "--out", str(output)]
@@ -367,7 +368,7 @@ class BaabRegressionTests(unittest.TestCase):
         self.assertEqual(validate(report, approved=True), [])
         for before, after in (
             ("verdict: slower", "verdict: negligible"),
-            ("rel_floor: 0.02", "rel_floor: 100"),
+            ("rel_floor: 0.05", "rel_floor: 100"),
             ("abs_floor: 0.05", "abs_floor: 100"),
             ("format: baab v3", "format: baab v2"),
             ("mode: wall", "mode: stdout"),
@@ -383,6 +384,29 @@ class BaabRegressionTests(unittest.TestCase):
             with self.subTest(before=before):
                 self.assertIn(before, report)
                 self.assertTrue(validate(report.replace(before, after), approved=True))
+
+    def test_five_percent_margin_is_inclusive_and_recomputed(self):
+        for mode, unit in (("wall", "ms"), ("stdout", "ms"), ("stdout", "ns")):
+            for differences, verdict in (
+                ([3.0] * 8, "within-margin"),
+                ([5.0] * 8, "within-margin"),
+                ([5.01] * 8, "slower"),
+                ([4.0, 6.0] * 4, "inconclusive"),
+                ([-1.0, 4.0] * 4, "within-margin"),
+                ([-7.0] * 8, "faster"),
+            ):
+                with self.subTest(mode=mode, unit=unit, differences=differences):
+                    result = bench_baab.evaluate_baab(self.blocks(100.0, differences), mode=mode, unit=unit)
+                    self.assertEqual(result.verdict, verdict)
+                    report = bench_baab.format_markdown_report("margin", result, HEAD, "a" * 40, False, "release")
+                    ctx = PrContext(make_valid_body(extra="\n" + report), HEAD, [], set(), DiffSize(240, 18, 0, (), ()))
+                    self.assertEqual(bool(validate_pr(ctx)), verdict in {"slower", "inconclusive"})
+                    if verdict == "slower":
+                        ctx.body = ctx.body.replace("verdict: slower", "verdict: within-margin")
+                        self.assertTrue(any("contradicts recomputation" in e for e in validate_pr(ctx)))
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.0, [0.0] * 8), mode="wall").verdict, "negligible")
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.0, [0.001] * 8), mode="wall").verdict, "slower")
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(100.0, [3.0] * 8), mode="wall", rel_floor=0.02).verdict, "slower")
 
 
 class GovernanceHelpersTests(unittest.TestCase):
