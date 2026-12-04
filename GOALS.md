@@ -11,7 +11,7 @@
 
 - **`G-14` — Semantic terminal rendering (`product`, #57).** Add width-aware audit views and standard ANSI colors with a consistent TTY, environment, and `--color` policy. Preserve readable plain output, use text for every meaningful state, escape untrusted names, and keep JSON free of terminal controls.
 - **`G-15` — Exact inspection, symbol diagnostics, and analysis correctness (`product`, #58–#60).** Carry exact RVAs from report rows through inspection and replay. Make DbgHelp provider selection, resolution, and provenance diagnosable while keeping PE audits static. Verify that summary and annotated views agree on analysis results.
-- **`G-16` — MCA and interactive navigation (`product`, #61–#62).** Show real `llvm-mca` results for the selected function and region. Add an opt-in line-oriented session with clickable report text in supported terminals, keyboard activation, copyable exact-RVA commands, completion, presets, and paging.
+- **`G-16` — MCA and interactive navigation (`product`, #61–#62).** Show real `llvm-mca` results for the selected function and region. Add an opt-in line-oriented session with clickable report text in supported terminals, keyboard activation, copyable exact-RVA commands, prompt completion, shell completions for one-shot CLI invocations, presets, and paging.
 - **`G-17` — End-to-end verification and README (`product`, #63).** Exercise terminal styling and interaction, exact inspection and MCA replay, and static native PE in the existing verification pipeline. Document supported terminals, commands, fallbacks, and optional tool requirements.
 
 ## Completed Milestones
