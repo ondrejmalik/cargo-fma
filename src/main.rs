@@ -18,6 +18,8 @@ SUBCOMMANDS:
     nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
     audit      Disassemble a binary/object and report SSE, VEX 128/256, EVEX/AVX-512, and FMA3
                Run cargo fma audit --help for audit options.
+    completions bash|powershell
+               Emit shell completion definitions for cargo-fma and cargo fma.
 
 OPTIONS (for fast / contract / nuclear):
     --cpu <CPU>          Target CPU passed to rustc/opt/llc (default: x86-64-v3; supports `native`)
@@ -72,15 +74,17 @@ VIEWS AND ANALYSIS:
     --inspect <QUERY>   Inspect a function by #rank, 0xRVA or symbol (alias --asm)
     --fma-obj <PATH>    Override assembly bridge object selection
     --print-asm-cmds    Print copyable commands for displayed functions
-    --fast-mode-hint    Include fast-mode source/assembly commands
+    --fast-mode-hint    Include a source rebuild hint, separate from exact RVA replay
     --diff <BASE> <NEW>  Compare two binaries (candidate minus baseline, binary-wide)
     --sort <KEY>        Diff keys: fma-delta|unfused-delta|packed-fp-delta|spill-delta|insn-delta|pressure-delta
                         Diff default: fma-delta; --top limits text rows, not JSON pairs.
 
 OUTPUT:
     --color <WHEN>      auto|always|never (default: auto). Auto honors NO_COLOR and TERM=dumb.
-    --width <COLUMNS>   Override text width (default: COLUMNS or 80).
+    --width <COLUMNS>   Override text width (default: stdout terminal, COLUMNS, or 80).
     --expanded         Show full function names, RVAs, and detailed SIMD and FP breakdowns.
+    --interactive      Optional native terminal session with paging; requires terminal
+                        stdin and stdout. Incompatible with JSON and threshold gates.
     --json              Export structured audit or diff metrics to stdout
                         Single-binary JSON includes top 5 functions unless --top is supplied.
                         JSON takes precedence over matrix, crate rollups, and presentation options.
@@ -89,12 +93,179 @@ OUTPUT:
                         Diff gates check the candidate, not the signed delta.
     -h, --help          Show audit help.
 
+INTERACTIVE SESSION:
+    Up/Down + Enter or click a rank/name/metric to navigate by exact binary and RVA.
+    PageUp/PageDown or wheel: page; / and n/N: search; b/Esc: back.
+    : or Tab: command prompt/completion; Ctrl-P/N: command history.
+    c: print exact replay command; CARGO_FMA_OSC52=1 requests clipboard copy.
+    ? : help; q/Ctrl-C: quit. No shell execution from navigation.
+    Commands: inspect QUERY, mca-detail QUERY, audit [PATH] [OPTIONS],
+              preset pressure|matrix|mca, preset diff BASE NEW, back, help, quit.
+
 EXAMPLES:
     cargo fma audit target/release/my_app.exe
     cargo fma audit my_app --top 10 --pressure --expanded
     cargo fma audit --diff base.exe new.exe --top 10 --sort fma-delta
     cargo fma audit new.exe --json --fail-on-unfused 0 --fail-on-hazards 0
+    cargo fma audit my_app --top 10 --mca --interactive
 "#;
+
+const BASH_COMPLETIONS: &str = r###"# cargo-fma completion (Bash). Source this generated script.
+# Preserve an existing function-based Cargo completion for other subcommands.
+_cargo_fma_previous_spec=$(complete -p cargo 2>/dev/null || :)
+if [[ $_cargo_fma_previous_spec =~ -F[[:space:]]+([a-zA-Z0-9_.:-]+) ]] &&
+   [[ ${BASH_REMATCH[1]} != _cargo_fma_complete ]]; then
+    _cargo_fma_previous=${BASH_REMATCH[1]}
+fi
+unset _cargo_fma_previous_spec
+_cargo_fma_complete() {
+    local start=1 word i candidate trim='' logical='' pending=0
+    local -a words=() invoke=(cargo-fma)
+    COMPREPLY=()
+    if [[ ${COMP_WORDS[0]##*/} == cargo || ${COMP_WORDS[0]##*/} == cargo.exe ]]; then
+        if [[ ${COMP_WORDS[1]-} != fma || $COMP_CWORD -lt 2 ]]; then
+            if [[ -n ${_cargo_fma_previous-} ]] && declare -F "$_cargo_fma_previous" >/dev/null; then
+                "$_cargo_fma_previous" "$@"
+            elif (( COMP_CWORD == 1 )) && [[ fma == "${COMP_WORDS[1]-}"* ]]; then
+                COMPREPLY=(fma)
+            fi
+            return
+        fi
+        start=2
+        invoke=("${COMP_WORDS[0]}" fma)
+    else
+        invoke=("${COMP_WORDS[0]}")
+    fi
+    # Bash splits = and : by default, even within native option/path tokens.
+    # Rejoin these word breaks for the backend and return just the suffix
+    # readline is replacing. Never evaluate candidate strings as shell code.
+    for ((i=start; i<=COMP_CWORD; i++)); do
+        word=${COMP_WORDS[i]-}
+        if [[ $word == = || $word == : ]] && (( ${#words[@]} > 0 )); then
+            logical=${words[${#words[@]}-1]}$word
+            words[${#words[@]}-1]=$logical
+            pending=1
+            if (( i == COMP_CWORD )); then trim=$logical; fi
+        elif (( pending )); then
+            if (( i == COMP_CWORD )); then trim=$logical; fi
+            words[${#words[@]}-1]+=$word
+            pending=0
+        else
+            words+=("$word")
+        fi
+    done
+    while IFS= read -r candidate; do
+        candidate=${candidate%$'\r'}
+        [[ -n $candidate ]] || continue
+        if [[ -n $trim ]]; then
+            [[ $candidate == "$trim"* ]] || continue
+            candidate=${candidate#"$trim"}
+        fi
+        COMPREPLY+=("$candidate")
+    done < <("${invoke[@]}" __complete "${words[@]}" 2>/dev/null)
+    compopt -o filenames 2>/dev/null || :
+}
+complete -o default -F _cargo_fma_complete cargo-fma cargo-fma.exe cargo cargo.exe
+"###;
+
+const POWERSHELL_COMPLETIONS: &str = r###"# cargo-fma completion (PowerShell). Dot-source this generated script.
+$CargoFmaCompleter = {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $elements = @($commandAst.CommandElements)
+    if ($elements.Count -eq 0) { return }
+    $exe = $elements[0].Value
+    if (-not $exe) { return }
+    $isCargo = [IO.Path]::GetFileNameWithoutExtension($exe) -ieq 'cargo'
+    $words = [System.Collections.Generic.List[string]]::new()
+    foreach ($element in ($elements | Select-Object -Skip 1)) {
+        if ($element.Extent.StartOffset -ge $cursorPosition) { break }
+        if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+            ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and
+             $element.NestedExpressions.Count -eq 0)) {
+            $value = $element.Value
+        } elseif ($element -is [System.Management.Automation.Language.CommandParameterAst] -or
+                  $element -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+            $value = $element.Extent.Text
+        } else {
+            # Dynamic arguments are not evaluated by a completer.
+            return
+        }
+        if ($element.Extent.EndOffset -gt $cursorPosition) {
+            $value = $wordToComplete.Trim("'").Trim('"')
+        }
+        $words.Add([string]$value)
+    }
+    if ($isCargo) {
+        if ($words.Count -eq 0 -or $words[0] -cne 'fma') { return }
+        $words.RemoveAt(0)
+    }
+    $invokeArgs = @('__complete')
+    if ([string]::IsNullOrEmpty($wordToComplete)) {
+        # Windows PowerShell's legacy native argv conversion drops empty args.
+        $invokeArgs += '--empty-prefix'
+    }
+    $invokeArgs += $words.ToArray()
+    if ($isCargo) { $invokeArgs = @('fma') + $invokeArgs }
+    & $exe @invokeArgs 2>$null | ForEach-Object {
+        $candidate = [string]$_
+        if (-not $candidate) { return }
+        $replacement = $candidate
+        if ($candidate -notmatch '^[a-zA-Z0-9_./:=,+\\-]+$') {
+            $replacement = "'" + ($candidate -replace "['‘’‚‛]", '$0$0') + "'"
+        }
+        [System.Management.Automation.CompletionResult]::new(
+            $replacement, $candidate, 'ParameterValue', $candidate)
+    }
+}
+Register-ArgumentCompleter -Native -CommandName cargo-fma,cargo-fma.exe,cargo,cargo.exe -ScriptBlock $CargoFmaCompleter
+"###;
+
+fn emit_completions(args: &[String]) -> Result<(), String> {
+    match args {
+        [shell] if shell == "bash" => print_help(BASH_COMPLETIONS),
+        [shell] if shell == "powershell" => print_help(POWERSHELL_COMPLETIONS),
+        _ => Err("usage: cargo fma completions bash|powershell".into()),
+    }
+}
+
+fn complete_arguments(args: &[String]) -> Result<(), String> {
+    let mut args = args.to_vec();
+    if args.first().is_some_and(|arg| arg == "--empty-prefix") {
+        args.remove(0);
+        args.push(String::new());
+    }
+    let candidates = if args.len() <= 1 {
+        let prefix = args.first().map_or("", String::as_str);
+        [
+            "audit",
+            "fast",
+            "contract",
+            "nuclear",
+            "completions",
+            "help",
+        ]
+        .into_iter()
+        .filter(|arg| arg.starts_with(prefix))
+        .map(str::to_owned)
+        .collect()
+    } else if args[0] == "completions" && args.len() == 2 {
+        ["bash", "powershell"]
+            .into_iter()
+            .filter(|arg| arg.starts_with(&args[1]))
+            .map(str::to_owned)
+            .collect()
+    } else {
+        audit::complete_cli(&args)
+    };
+    let mut text = String::new();
+    for candidate in candidates {
+        if !candidate.is_empty() && !audit::presentation::has_terminal_controls(&candidate) {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "{candidate}");
+        }
+    }
+    print_help(&text)
+}
 
 fn print_help(text: &str) -> Result<(), String> {
     audit::presentation::write_output(std::io::stdout().lock(), text, Ok(()))
@@ -370,6 +541,8 @@ fn main() -> ExitCode {
         Some(("fast", rest)) => run_build(BuildMode::Fast, rest),
         Some(("contract", rest)) => run_build(BuildMode::Contract, rest),
         Some(("nuclear", rest)) => run_build(BuildMode::Nuclear, rest),
+        Some(("completions", rest)) => emit_completions(rest),
+        Some(("__complete", rest)) => complete_arguments(rest),
         Some(("audit", rest)) => {
             if rest
                 .iter()

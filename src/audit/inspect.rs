@@ -3,7 +3,6 @@
 //! Registered as a child of analyze so the opt-in inspector can reuse its
 //! exact instruction classifiers and CFG without changing the audit hot path.
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -553,16 +552,13 @@ pub(in crate::audit) fn mca_replay_command(
     audit_command(binary, function, image_base, opts, "--mca-detail")
 }
 
-fn fast_command(function: &FunctionReport, cpu: &str) -> String {
+fn fast_command(cpu: &str) -> String {
     command_line(&[
-        "asm".into(),
-        "--release".into(),
-        format!("--target-cpu={cpu}").into(),
-        "-C=llvm-args=-fp-contract=fast".into(),
-        "--rust".into(),
-        "--intel".into(),
+        "fma".into(),
+        "fast".into(),
+        "--cpu".into(),
+        cpu.into(),
         "--".into(),
-        function.short_name.clone().into(),
     ])
 }
 
@@ -575,14 +571,6 @@ pub(in crate::audit) fn print_asm_commands(
 ) -> Result<String, String> {
     artifact(binary, opts.fma_obj)?;
     let mut out = String::from("  Function replay commands (copy to run):\n");
-    let mut name_counts = HashMap::new();
-    if opts.fast_mode_hint {
-        for function in ranked {
-            *name_counts
-                .entry(function.short_name.as_str())
-                .or_insert(0usize) += 1;
-        }
-    }
     for function in ranked {
         let _ = writeln!(
             out,
@@ -596,16 +584,13 @@ pub(in crate::audit) fn print_asm_commands(
                 mca_replay_command(binary, function, image_base, opts)?
             );
         }
-        if native_symbol(function)
-            && !function.short_name.is_empty()
-            && name_counts.get(function.short_name.as_str()) == Some(&1)
-        {
-            let _ = writeln!(
-                out,
-                "    Fast-mode source hint: $ {}",
-                fast_command(function, opts.mcpu)
-            );
-        }
+    }
+    if opts.fast_mode_hint && !ranked.is_empty() {
+        let _ = writeln!(
+            out,
+            "    Fast-mode source rebuild (from Rust project root; append Cargo build args; not exact audited RVA): $ {}",
+            fast_command(opts.mcpu)
+        );
     }
     Ok(out)
 }
@@ -1306,7 +1291,12 @@ mod tests {
         assert!(commands.contains("--inspect 0x1"), "{commands}");
         assert!(commands.contains("--mca-detail 0x1"), "{commands}");
         assert!(commands.contains("--mca-detail 0x2"), "{commands}");
-        assert!(commands.contains("cargo asm --release --target-cpu=znver2 -C=llvm-args=-fp-contract=fast --rust --intel -- math::transform"), "{commands}");
+        assert!(
+            commands.contains("cargo fma fast --cpu znver2 --"),
+            "{commands}"
+        );
+        assert!(commands.contains("not exact audited RVA"), "{commands}");
+        assert_eq!(commands.matches("cargo fma fast").count(), 1);
         assert!(!commands.contains("~math"));
     }
 
