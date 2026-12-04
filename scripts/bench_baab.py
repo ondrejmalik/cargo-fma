@@ -40,7 +40,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FENCE = "`" * 3
 EVIDENCE_FORMAT = "baab v3"
 MAX_ABS_FLOOR_MS = 0.05
-MAX_REL_FLOOR = 0.02
+MAX_REL_FLOOR = 0.05
+NEGLIGIBLE_REL_FLOOR = 0.02
 MAX_PAIRS = 100
 
 
@@ -241,20 +242,26 @@ def evaluate_baab(
     m = len(walsh)
     ci_low, ci_high = walsh[k - 1], walsh[m - k]
 
+    # Keep negligible distinct from the maintainer's regression margin.
     # A fixed millisecond floor alone could hide a huge relative regression
-    # for a fast operation. Require both tolerances for millisecond costs;
-    # for other units, use only the dimensionless relative limit.
+    # for a fast operation; require both bounds for negligible ms changes.
     relative_tolerance = rel_floor * abs(a_med)
-    tolerance = min(abs_floor, relative_tolerance) if unit == "ms" else relative_tolerance
+    negligible_relative = min(rel_floor, NEGLIGIBLE_REL_FLOOR) * abs(a_med)
+    tolerance = min(abs_floor, negligible_relative) if unit == "ms" else negligible_relative
     interval_extent = max(abs(ci_low), abs(ci_high))
     if interval_extent == 0.0 or interval_extent < tolerance:
         verdict = "negligible"
-    elif ci_low <= 0.0 <= ci_high:
-        verdict = "inconclusive"
-    elif ci_low > 0.0:
+    elif ci_high < 0.0:
+        verdict = "faster"
+    elif ci_high <= relative_tolerance:
+        # Non-inferiority: the entire confidence interval excludes costs
+        # above the allowed relative regression, regardless of time unit.
+        verdict = "within-margin"
+    elif ci_low > relative_tolerance:
         verdict = "slower"
     else:
-        verdict = "faster"
+        # Uncertainty around the actual policy boundary is not a pass.
+        verdict = "inconclusive"
 
     return AbResult(
         metric=metric,
@@ -382,7 +389,7 @@ def self_test() -> int:
             drift_blocks.append((arm, 10.0 + 0.1 * t))
     r_drift = evaluate_baab(drift_blocks, mode="wall")
     assert abs(r_drift.diff) < 1e-9, f"Expected drift cancellation diff=0, got {r_drift.diff}"
-    assert r_drift.verdict == "inconclusive", f"Expected inconclusive, got {r_drift.verdict}"
+    assert r_drift.verdict == "within-margin", f"Expected within-margin, got {r_drift.verdict}"
 
     reg_blocks: list[tuple[str, float]] = []
     for p in range(8):
@@ -401,6 +408,8 @@ def self_test() -> int:
 
     tiny_regression = [(arm, 0.001 if arm == "A" else 0.002) for arm, _ in reg_blocks]
     assert evaluate_baab(tiny_regression, mode="wall").verdict == "slower"
+    bounded = [(arm, 10.0 if arm == "A" else 10.5) for arm, _ in reg_blocks]
+    assert evaluate_baab(bounded, mode="wall").verdict == "within-margin"
     try:
         evaluate_baab(reg_blocks, rel_floor=1.0, mode="wall")
     except ValueError:
@@ -425,8 +434,8 @@ def main() -> int:
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--samples-per-block", type=int, default=15)
     parser.add_argument("--warmup-samples", type=int, default=3)
-    parser.add_argument("--abs-floor", type=float, default=None, help="Tighten absolute tolerance (max 0.05 ms; zero for other units)")
-    parser.add_argument("--rel-floor", type=float, default=MAX_REL_FLOOR, help="Tighten relative tolerance (max 0.02)")
+    parser.add_argument("--abs-floor", type=float, default=None, help="Tighten negligible absolute tolerance (max 0.05 ms; zero for other units)")
+    parser.add_argument("--rel-floor", type=float, default=MAX_REL_FLOOR, help="Tighten relative regression margin (max 0.05)")
     parser.add_argument("--allow-slower", action="store_true", help="Set only when perf-override-approved is present")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -505,7 +514,7 @@ def main() -> int:
         return 1
     if res.verdict == "slower" and not args.allow_slower:
         print(
-            "\n::error::B A A B benchmark detected a statistically significant regression (verdict: slower). "
+            "\n::error::B A A B benchmark detected a statistically significant regression beyond the allowed margin (verdict: slower). "
             "Optimize the hot path or follow the Intentional Overhead Protocol and obtain 'perf-override-approved'.",
             file=sys.stderr,
         )

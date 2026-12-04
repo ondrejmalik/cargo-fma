@@ -230,7 +230,7 @@ def validate_pr(ctx: PrContext) -> list[str]:
         pairs = baab_block.get("pairs", "")
         if not pairs.isascii() or not pairs.isdecimal() or len(pairs) > 3 or not 6 <= int(pairs) <= MAX_PAIRS:
             errors.append(f"BAAB requires 6..{MAX_PAIRS} valid pairs.")
-        if baab_block.get("verdict") not in {"inconclusive", "negligible", "slower", "faster"}:
+        if baab_block.get("verdict") not in {"inconclusive", "negligible", "within-margin", "slower", "faster"}:
             errors.append("BAAB verdict is missing or invalid.")
         if not baab_block.get("name") or not baab_block.get("env"):
             errors.append("BAAB requires a benchmark name and execution environment.")

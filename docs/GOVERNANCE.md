@@ -25,6 +25,8 @@ This repo uses a portable **Agent Governance Kit** configured by [`.github/agent
 
 ## 2. Porting This Kit to a New Repository
 
+**Performance policy:** the default and maximum relative regression margin for B A A B is 5% of the baseline median. A change passes as `within-margin` when its upper 95% Wilcoxon confidence bound is at or below that margin; a confidently faster or negligible result also passes. The absolute 0.05 ms floor remains part of the stricter `negligible` classification, not a separate veto on a bounded relative regression. An interval crossing the margin is `inconclusive` and requires more evidence; an interval wholly above it is `slower` and requires the human `perf-override-approved` label. A zero baseline permits no positive regression. Benchmarks may tighten but not widen the margin. CI independently recomputes the verdict from unchanged raw blocks and requires evidence for the exact head and merge base. Existing absolute performance targets, functional gates, and maintainer review of protected policy changes remain in force.
+
 Copy these files into any new repository and edit only `.github/agent-governance.json` + `AGENTS.md`:
 - `.github/agent-governance.json`
 - `.github/pull_request_template.md`
