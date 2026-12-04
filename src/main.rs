@@ -94,10 +94,12 @@ OUTPUT:
     -h, --help          Show audit help.
 
 INTERACTIVE SESSION:
-    Up/Down + Enter or click a rank/name/metric to navigate by exact binary and RVA.
-    PageUp/PageDown or wheel: page; / and n/N: search; b/Esc: back.
-    : or Tab: command prompt/completion; Ctrl-P/N: command history.
-    c: print exact replay command; CARGO_FMA_OSC52=1 requests clipboard copy.
+    Up/Down: one line; wheel: three lines; PageUp/PageDown: page; Home/End: boundaries.
+    Tab/Shift-Tab: select action; Enter or click a rank/name/metric: open exact binary and RVA.
+    / and n/N: search; b/Esc: back; : opens command prompt (Tab completes); Ctrl-P/N: history.
+    y: copy full report as plain text; c: copy/print exact replay command.
+    Native Windows clipboard when available; CARGO_FMA_OSC52=1 opts in to OSC52.
+    CARGO_FMA_CLIPBOARD=0 disables clipboard integration; plain text fallback remains.
     ? : help; q/Ctrl-C: quit. No shell execution from navigation.
     Commands: inspect QUERY, mca-detail QUERY, audit [PATH] [OPTIONS],
               preset pressure|matrix|mca, preset diff BASE NEW, back, help, quit.

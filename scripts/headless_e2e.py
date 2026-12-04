@@ -330,6 +330,14 @@ def main() -> int:
     if rc != 0 or any(flag not in out for flag in ("SUBCOMMANDS:", "--audit-top", "--audit-mca")):
         raise SystemExit(f"headless_e2e: --help failed (rc={rc}): {err!r}")
 
+    rc, out, err = run_and_capture([str(binary), "audit", "--help"])
+    controls = ("Up/Down: one line", "wheel: three lines", "PageUp/PageDown: page",
+                "Home/End: boundaries", "Tab/Shift-Tab: select action", ": opens command prompt",
+                "y: copy full report", "c: copy/print exact replay command",
+                "Native Windows clipboard", "CARGO_FMA_OSC52=1", "CARGO_FMA_CLIPBOARD=0")
+    if rc != 0 or any(control not in out for control in controls):
+        raise SystemExit(f"headless_e2e: audit help controls stale (rc={rc}): {out!r} {err!r}")
+
     for args, message in ((["--audit-top", "0"], "positive integer"),
                           (["--audit-top"], "positive integer"),
                           (["--audit-top", "2"], "require --audit"),
