@@ -514,6 +514,10 @@ impl FpPrecisionMix {
         self.unknown.iter().sum()
     }
 
+    pub fn unknown_at_width(&self, width: SimdWidth) -> u64 {
+        self.unknown.get(width as usize).copied().unwrap_or(0)
+    }
+
     pub fn merge(&mut self, other: &Self) {
         for (lhs, rhs) in self
             .by_width
@@ -866,6 +870,29 @@ pub enum SortKey {
     PressureDelta,
 }
 
+impl SortKey {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Insns => "insns",
+            Self::Filtered => "filtered",
+            Self::PackedFp => "packed-fp",
+            Self::Fma => "fma",
+            Self::Unfused => "unfused",
+            Self::Spills => "spills",
+            Self::Pressure => "pressure",
+            Self::Vex => "vex",
+            Self::Legacy => "legacy",
+            Self::Hazards => "hazards",
+            Self::FmaDelta => "fma-delta",
+            Self::UnfusedDelta => "unfused-delta",
+            Self::PackedFpDelta => "packed-fp-delta",
+            Self::SpillDelta => "spill-delta",
+            Self::InsnDelta => "insn-delta",
+            Self::PressureDelta => "pressure-delta",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DbgHelpConfig {
     Auto,
@@ -953,6 +980,10 @@ impl Default for AuditConfig {
 }
 
 impl AuditConfig {
+    pub fn diff_sort(&self) -> SortKey {
+        self.sort.unwrap_or(SortKey::FmaDelta)
+    }
+
     pub fn effective_top(&self) -> Option<usize> {
         self.top
             .or((self.pressure || self.mca || self.print_asm_cmds).then_some(5))

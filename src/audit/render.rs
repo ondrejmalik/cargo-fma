@@ -1,8 +1,12 @@
-use super::model::diff::{CountDelta, DiffReport};
+use super::model::diff::{CountDelta, DiffReport, MatchTier};
 use super::model::{
     AnalysisStats, AuditConfig, AuditReport, BinaryFormat, CallAbi, DbgHelpConfig, Encoding,
     FilterSpec, FpPrecision, FunctionReport, IsaGen, MatrixAxis, MemMode, OpClass,
     RegisterPressure, SimdAggregate, SimdWidth, SortKey, SymbolOrigin,
+};
+use super::presentation::{
+    ActionTarget, Document, FunctionTarget, Layout, Style, has_terminal_controls, safe_inline,
+    text_width, truncate_middle,
 };
 use regex::Regex;
 use std::borrow::Cow;
@@ -127,12 +131,12 @@ fn filter_description(config: &AuditConfig) -> String {
 }
 
 fn render_matrix(
-    out: &mut String,
+    out: &mut Document<'_>,
     simd: &SimdAggregate,
     f: FilterSpec,
-    a: MatrixAxis,
-    b: MatrixAxis,
+    (a, b): (MatrixAxis, MatrixAxis),
     active: bool,
+    layout: Layout,
 ) -> Result<(), String> {
     if a == b {
         return Err("matrix requires distinct axes".into());
@@ -143,33 +147,77 @@ fn render_matrix(
         .filter(|(i, _)| restrict(f, b, *i).is_some())
         .collect();
     let slice = if active { "filtered slice" } else { "all SIMD" };
-    let _ = writeln!(
-        out,
-        "\n  2D Cross-Tab Matrix ({},{}): [{slice}]",
-        axis_name(a),
-        axis_name(b)
+    let _ = out.write_char('\n');
+    let (a_name, b_name) = (axis_name(a), axis_name(b));
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        &format!("  2D Cross-Tab Matrix ({a_name},{b_name}): [{slice}]"),
     );
-    let _ = write!(
-        out,
-        "  {:<12} |",
-        format!("{}\\{}", axis_name(a), axis_name(b))
-    );
-    for (_, label) in &columns {
-        let _ = write!(out, "{label:>12}");
-    }
-    let _ = writeln!(out, " | {:>12}", "TOTAL");
-    for (i, label) in labels(a).iter().enumerate() {
-        let Some(row) = restrict(f, a, i) else {
-            continue;
-        };
-        let _ = write!(out, "  {label:<12} |");
-        let mut total = 0;
-        for (j, _) in &columns {
-            let n = axis_count(simd, row, b, *j);
-            total += n;
-            let _ = write!(out, "{n:>12}");
+    let rows: Vec<_> = labels(a)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, label)| {
+            let row = restrict(f, a, i)?;
+            let mut counts = [0; 7];
+            for (k, (j, _)) in columns.iter().enumerate() {
+                counts[k] = axis_count(simd, row, b, *j);
+            }
+            Some((label, counts, counts.iter().sum::<u64>()))
+        })
+        .collect();
+    let min_cell = rows
+        .iter()
+        .map(|(_, _, n)| n.checked_ilog10().unwrap_or(0) as usize + 2)
+        .max()
+        .unwrap_or(0)
+        .max(columns.iter().map(|(_, s)| s.len() + 1).max().unwrap_or(0))
+        .max("TOTAL".len());
+    let cell_width = (layout.width.saturating_sub(19) / (columns.len() + 1)).min(12.max(min_cell));
+    if cell_width >= min_cell {
+        let axes = format!("{a_name}\\{b_name}");
+        out.span(Style::Label, None, format_args!("  {axes:<12} |"));
+        for (_, label) in &columns {
+            out.span(Style::Label, None, format_args!("{label:>cell_width$}"));
         }
-        let _ = writeln!(out, " | {total:>12}");
+        out.span(
+            Style::Label,
+            None,
+            format_args!(" | {:>cell_width$}", "TOTAL"),
+        );
+        let _ = out.write_char('\n');
+        for (label, counts, total) in rows {
+            out.span(Style::Label, None, format_args!("  {label:<12}"));
+            let _ = out.write_str(" |");
+            for n in &counts[..columns.len()] {
+                out.span(
+                    highlight_count(*n, Style::Plain),
+                    None,
+                    format_args!("{n:>cell_width$}"),
+                );
+            }
+            out.span(
+                Style::Emphasis,
+                None,
+                format_args!(" | {total:>cell_width$}"),
+            );
+            let _ = out.write_char('\n');
+        }
+    } else {
+        for (label, counts, total) in rows {
+            out.span(Style::Label, None, format_args!("  {a_name}={label}"));
+            let _ = writeln!(out, " | TOTAL={total}");
+            let cells = columns
+                .iter()
+                .zip(counts)
+                .map(|((_, label), count)| format!("{label}={count}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+            if !cells.is_empty() {
+                out.wrapped_line(Style::Plain, layout.width, 4, &format!("    {cells}"));
+            }
+        }
     }
     Ok(())
 }
@@ -288,27 +336,220 @@ fn sort_score(function: &FunctionReport, key: SortKey, filter: &FilterSpec) -> O
     })
 }
 
-fn trunc_mid(name: &str, max: usize) -> Cow<'_, str> {
-    let len = name.chars().count();
-    if len <= max {
-        return Cow::Borrowed(name);
-    }
-    let keep = (max - 3) / 2;
-    let end_keep = max - 3 - keep;
-    let first = name.char_indices().nth(keep).map_or(name.len(), |(i, _)| i);
-    let last = name
-        .char_indices()
-        .nth(len - end_keep)
-        .map_or(name.len(), |(i, _)| i);
-    Cow::Owned(format!("{}...{}", &name[..first], &name[last..]))
+fn highlight_count(count: u64, nonzero: Style) -> Style {
+    if count == 0 { Style::Muted } else { nonzero }
 }
 
-fn render_pressure(
-    out: &mut String,
+fn name_style(origin: SymbolOrigin) -> Style {
+    if origin == SymbolOrigin::DbgHelp {
+        Style::Inferred
+    } else {
+        Style::Plain
+    }
+}
+
+fn function_name<'a>(short: &'a str, full: &'a str, expanded: bool) -> &'a str {
+    if expanded && !full.is_empty() {
+        full
+    } else {
+        short
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Column<'a> {
+    label: &'a str,
+    width: usize,
+}
+
+impl<'a> Column<'a> {
+    fn new(label: &'a str, width: usize) -> Self {
+        Self {
+            label,
+            width: width.max(text_width(label)),
+        }
+    }
+}
+
+struct Cell<'text, 'a> {
+    value: Cow<'text, str>,
+    style: Style,
+    action: Option<ActionTarget<'a>>,
+}
+
+impl<'text, 'a> Cell<'text, 'a> {
+    fn new(value: impl Into<Cow<'text, str>>, style: Style) -> Self {
+        Self {
+            value: value.into(),
+            style,
+            action: None,
+        }
+    }
+
+    fn with_action(mut self, action: Option<ActionTarget<'a>>) -> Self {
+        self.action = action;
+        self
+    }
+}
+
+struct Table<'a> {
+    layout: Layout,
+    name: Column<'a>,
+    rank_width: usize,
+    columns: Vec<Column<'a>>,
+}
+
+impl<'a> Table<'a> {
+    fn new(
+        layout: Layout,
+        label: &'a str,
+        preferred_name_width: usize,
+        ranks: Option<usize>,
+        columns: Vec<Column<'a>>,
+    ) -> Self {
+        let rank_width = ranks.map_or(0, |n| (n.to_string().len() + 2).max(5));
+        let fixed = 2 + rank_width + columns.iter().map(|c| c.width + 3).sum::<usize>();
+        let name_width = layout.width.saturating_sub(fixed).min(preferred_name_width);
+        Self {
+            layout,
+            name: Column {
+                label,
+                width: name_width,
+            },
+            rank_width,
+            columns,
+        }
+    }
+
+    fn is_stacked(&self) -> bool {
+        self.layout.expanded || self.name.width < text_width(self.name.label)
+    }
+
+    fn header(&self, out: &mut Document<'_>) {
+        if self.is_stacked() {
+            return;
+        }
+        let rank = if self.rank_width != 0 { "#" } else { "" };
+        let name = self.name.label;
+        let rank_width = self.rank_width;
+        let name_width = self.name.width;
+        out.span(
+            Style::Label,
+            None,
+            format_args!("  {rank:<rank_width$}{name:<name_width$}"),
+        );
+        for col in &self.columns {
+            let pad = col.width - text_width(col.label);
+            out.span(
+                Style::Label,
+                None,
+                format_args!(" | {:pad$}{}", "", col.label),
+            );
+        }
+        let width =
+            rank_width + name_width + self.columns.iter().map(|c| c.width + 3).sum::<usize>();
+        out.span(
+            Style::Muted,
+            None,
+            format_args!("\n  {}", "-".repeat(width)),
+        );
+        let _ = out.write_char('\n');
+    }
+
+    fn row<'report>(
+        &self,
+        out: &mut Document<'report>,
+        rank: Option<usize>,
+        name: Cell<'_, 'report>,
+        groups: &[&[Cell<'_, 'report>]],
+    ) {
+        let cells = groups.iter().copied().flatten();
+        debug_assert_eq!(cells.clone().count(), self.columns.len());
+        let stacked = self.is_stacked()
+            || (name.action.is_some()
+                && self.name.width < 24
+                && text_width(&name.value) > self.name.width)
+            || self
+                .columns
+                .iter()
+                .zip(cells.clone())
+                .any(|(col, cell)| text_width(&cell.value) > col.width);
+        let _ = out.write_str("  ");
+        let mut prefix = 2;
+        if let Some(rank) = rank {
+            out.span(Style::Emphasis, name.action, format_args!("#{rank}"));
+            let rank_width = rank.to_string().len() + 1;
+            let pad = if stacked {
+                1
+            } else {
+                self.rank_width - rank_width
+            };
+            let _ = write!(out, "{:pad$}", "");
+            prefix += rank_width + pad;
+        }
+        let value = if self.layout.expanded {
+            Cow::Borrowed(name.value.as_ref())
+        } else {
+            truncate_middle(
+                &name.value,
+                if stacked {
+                    self.layout.width.saturating_sub(prefix)
+                } else {
+                    self.name.width
+                },
+            )
+        };
+        out.span(name.style, name.action, format_args!("{value}"));
+        if stacked {
+            self.stacked_cells(out, name.action, groups);
+        } else {
+            let pad = self.name.width - text_width(&value);
+            let _ = write!(out, "{:pad$}", "");
+            for (col, cell) in self.columns.iter().zip(cells) {
+                let pad = col.width - text_width(&cell.value);
+                let _ = write!(out, " | {:pad$}", "");
+                out.span(cell.style, cell.action, format_args!("{}", cell.value));
+            }
+        }
+        let _ = out.write_char('\n');
+    }
+
+    fn stacked_cells<'report>(
+        &self,
+        out: &mut Document<'report>,
+        action: Option<ActionTarget<'report>>,
+        groups: &[&[Cell<'_, 'report>]],
+    ) {
+        if self.layout.expanded
+            && let Some(ActionTarget::Inspect(target)) = action
+        {
+            let _ = out.write_str("\n    ");
+            out.span(Style::Muted, action, format_args!("rva={:#x}", target.rva));
+        }
+        let mut used = 0;
+        for (col, cell) in self.columns.iter().zip(groups.iter().copied().flatten()) {
+            let value_width = text_width(&cell.value);
+            let label_width = text_width(col.label) + 1;
+            let width = label_width + value_width;
+            if used == 0 || used + width + 3 > self.layout.width {
+                let _ = out.write_str("\n    ");
+                used = 4;
+            } else {
+                let _ = out.write_str(" | ");
+                used += 3;
+            }
+            out.span(Style::Label, None, format_args!("{}=", col.label));
+            out.span(cell.style, cell.action, format_args!("{}", cell.value));
+            used += width;
+        }
+    }
+}
+
+fn pressure_cells(
     pressure: Option<&RegisterPressure>,
     stats: &AnalysisStats,
     abi: CallAbi,
-) {
+) -> [Cell<'static, 'static>; 3] {
     if let Some(p) = pressure {
         let max_vec = if p.peak_vec > 16 || encoding_count(stats, Encoding::Evex) > 0 {
             32
@@ -322,9 +563,20 @@ fn render_pressure(
             CallAbi::SysV => p.nv_xmm_used.to_string(),
             CallAbi::Unknown => "N/A".into(),
         };
-        let _ = write!(out, " | {vec:>9} | {spills:>9} | {nv:>6}");
+        [
+            Cell::new(vec, Style::Plain),
+            Cell::new(
+                spills,
+                if spill_count(p) == 0 {
+                    Style::Muted
+                } else {
+                    Style::Warning
+                },
+            ),
+            Cell::new(nv, Style::Plain),
+        ]
     } else {
-        let _ = write!(out, " | {:>9} | {:>9} | {:>6}", "N/A", "N/A", "N/A");
+        std::array::from_fn(|_| Cell::new("N/A", Style::Muted))
     }
 }
 
@@ -353,64 +605,159 @@ fn rank_selected<'a>(
     ranked.into_iter().map(|(_, f)| f).collect()
 }
 
-fn render_top(
-    out: &mut String,
-    report: &AuditReport,
-    config: &AuditConfig,
+fn render_top<'a>(
+    out: &mut Document<'a>,
+    report: &'a AuditReport,
+    config: &'a AuditConfig,
     selection: &FunctionFilter<'_>,
     limit: usize,
+    layout: Layout,
 ) -> Result<(), String> {
     let mut ranked = rank_selected(report, config, selection);
+    let matched = ranked.len();
     ranked.truncate(limit);
     let count = ranked.len();
-    let _ = writeln!(out, "\n  Top {count} Functions:");
-    let mut header =
-        "  #    Function                           |  Insns |  PkdFP | Unfus".to_owned();
+    let sort = effective_sort(config).name();
+    let _ = out.write_char('\n');
+    out.wrapped_line(
+        Style::Muted,
+        layout.width,
+        4,
+        &format!("  Sort: {sort} | Matched functions: {matched}"),
+    );
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        &format!("  Top {count} Functions:"),
+    );
+    let mut cols = vec![
+        Column::new("Insns", 6),
+        Column::new("PkdFP", 6),
+        Column::new("Unfus", 5),
+    ];
     if config.pressure {
-        header.push_str(" | VecPk(Lp) | Spills(F) | NV-XMM");
+        cols.extend([
+            Column::new("VecPk(Lp)", 9),
+            Column::new("Spills(F)", 9),
+            Column::new("NV-XMM", 6),
+        ]);
     }
+    let mcpu = safe_inline(&config.mcpu);
+    let bottleneck = format!("Bottleneck ({mcpu})");
     if config.mca {
-        let _ = write!(header, " |   IPC | RThru | Bottleneck ({})", config.mcpu);
+        cols.extend([
+            Column::new("IPC", 5),
+            Column::new("RThru", 5),
+            Column::new(&bottleneck, 0),
+        ]);
     }
-    let _ = writeln!(out, "{header}\n  {}", "-".repeat(header.len() - 2));
+    let table = Table::new(
+        layout,
+        "Function",
+        (layout.width / 2).clamp(34, 80),
+        Some(count),
+        cols,
+    );
+    table.header(out);
     for (i, function) in ranked.iter().enumerate() {
         let s = &function.stats;
-        let name = trunc_mid(&function.short_name, 34);
-        let _ = write!(
+        let target = FunctionTarget::from_va(&report.binary, function.start_va, report.image_base);
+        let name = function_name(&function.short_name, &function.full_name, layout.expanded);
+        let name = Cell::new(safe_inline(name), name_style(function.symbol_origin))
+            .with_action(target.map(ActionTarget::Inspect));
+        let packed = s.fp_precision.packed();
+        let unfused = s.unfused.windowed_total();
+        let basic = [
+            Cell::new(s.total_instructions().to_string(), Style::Plain),
+            Cell::new(packed.to_string(), highlight_count(packed, Style::Positive)),
+            Cell::new(
+                unfused.to_string(),
+                highlight_count(unfused, Style::Warning),
+            ),
+        ];
+        let pressure = config
+            .pressure
+            .then(|| pressure_cells(function.pressure.as_ref(), s, report.abi));
+        let mca = config.mca.then(|| mca_cells(function, config, target));
+        table.row(
             out,
-            "  #{:<3} {:<34} | {:>6} | {:>6} | {:>5}",
-            i + 1,
+            Some(i + 1),
             name,
-            s.total_instructions(),
-            s.fp_precision.packed(),
-            s.unfused.windowed_total()
+            &[
+                &basic,
+                pressure.as_ref().map_or(&[], <[_; 3]>::as_slice),
+                mca.as_ref().map_or(&[], <[_; 3]>::as_slice),
+            ],
         );
-        if config.pressure {
-            render_pressure(out, function.pressure.as_ref(), s, report.abi);
-        }
-        if config.mca {
-            if let Some(metrics) = function.mca.as_ref().filter(|m| m.mcpu == config.mcpu) {
-                let _ = write!(
-                    out,
-                    " | {:>5.2} | {:>5.2} | {}",
-                    metrics.ipc,
-                    metrics.block_rthroughput,
-                    metrics.bottleneck.as_deref().unwrap_or("N/A")
-                );
-            } else {
-                let _ = write!(out, " | {:>5} | {:>5} | N/A", "N/A", "N/A");
-            }
-        }
-        out.push('\n');
     }
     if config.print_asm_cmds {
-        out.push('\n');
-        out.push_str(&super::inspect::print_asm_commands(
-            &report.binary,
-            &ranked,
-            report.image_base,
-            &super::inspect_options(config),
-        )?);
+        render_asm_commands(out, report, config, &ranked)?;
+    }
+    Ok(())
+}
+
+fn mca_cells<'a>(
+    function: &'a FunctionReport,
+    config: &'a AuditConfig,
+    target: Option<FunctionTarget<'a>>,
+) -> [Cell<'a, 'a>; 3] {
+    let Some(metrics) = function.mca.as_ref().filter(|m| m.mcpu == config.mcpu) else {
+        return std::array::from_fn(|_| Cell::new("N/A", Style::Muted));
+    };
+    let action = target.map(|function| ActionTarget::McaDetail {
+        function,
+        mcpu: &config.mcpu,
+    });
+    [
+        Cell::new(format!("{:.2}", metrics.ipc), Style::Emphasis).with_action(action),
+        Cell::new(format!("{:.2}", metrics.block_rthroughput), Style::Plain).with_action(action),
+        Cell::new(
+            safe_inline(metrics.bottleneck.as_deref().unwrap_or("N/A")),
+            Style::Plain,
+        )
+        .with_action(action),
+    ]
+}
+
+fn render_asm_commands(
+    out: &mut Document<'_>,
+    report: &AuditReport,
+    config: &AuditConfig,
+    ranked: &[&FunctionReport],
+) -> Result<(), String> {
+    let dbghelp = match config.dbghelp.as_ref() {
+        Some(DbgHelpConfig::Explicit(path)) => Some(path.as_path()),
+        _ => None,
+    };
+    let unsafe_path = [
+        Some(report.binary.as_path()),
+        config.pdb.as_deref(),
+        config.fma_obj.as_deref(),
+        dbghelp,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| has_terminal_controls(&path.to_string_lossy()));
+    let unsafe_name = ranked
+        .iter()
+        .take(3)
+        .any(|f| has_terminal_controls(&f.short_name));
+    let commands = super::inspect::print_asm_commands(
+        &report.binary,
+        ranked,
+        report.image_base,
+        &super::inspect_options(config),
+    )?;
+    let _ = out.write_char('\n');
+    if unsafe_path || unsafe_name || has_terminal_controls(&config.mcpu) {
+        // Escaping these controls would print a command with different arguments.
+        let _ = writeln!(
+            out,
+            "  Assembly commands unavailable for arguments containing terminal controls."
+        );
+    } else {
+        let _ = out.write_str(&commands);
     }
     Ok(())
 }
@@ -425,7 +772,12 @@ struct CrateTotals {
     missing_pressure: bool,
 }
 
-fn render_by_crate(out: &mut String, report: &AuditReport, selection: &FunctionFilter<'_>) {
+fn render_by_crate(
+    out: &mut Document<'_>,
+    report: &AuditReport,
+    selection: &FunctionFilter<'_>,
+    layout: Layout,
+) {
     let mut by_crate = BTreeMap::<&str, CrateTotals>::new();
     for function in selection.functions(report) {
         let name = if function.crate_or_ns.is_empty() {
@@ -447,21 +799,57 @@ fn render_by_crate(out: &mut String, report: &AuditReport, selection: &FunctionF
     }
     let mut rows: Vec<_> = by_crate.into_iter().collect();
     rows.sort_by_key(|(_, row)| Reverse((row.packed_fp, row.insns)));
-    let _ = writeln!(
-        out,
-        "\n  Per-Crate / Namespace Rollup:\n  Crate / NS       |   Insns | PackedFP |     VEX |  Legacy | Spills\n  -----------------+---------+----------+---------+---------+-------"
+    let _ = out.write_char('\n');
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        "  Per-Crate / Namespace Rollup:",
     );
+    let table = Table::new(
+        layout,
+        "Crate / NS",
+        16 + (layout.width.saturating_sub(80) / 2).min(48),
+        None,
+        vec![
+            Column::new("Insns", 7),
+            Column::new("PackedFP", 8),
+            Column::new("VEX", 7),
+            Column::new("Legacy", 7),
+            Column::new("Spills", 6),
+        ],
+    );
+    table.header(out);
     for (name, row) in rows {
-        let spills = if row.missing_pressure {
-            "N/A".to_owned()
-        } else {
-            row.spills.to_string()
-        };
-        let display = trunc_mid(name, 16);
-        let _ = writeln!(
+        table.row(
             out,
-            "  {display:<16} | {:>7} | {:>8} | {:>7} | {:>7} | {spills:>6}",
-            row.insns, row.packed_fp, row.vex, row.legacy
+            None,
+            Cell::new(safe_inline(name), Style::Emphasis),
+            &[&[
+                Cell::new(row.insns.to_string(), Style::Plain),
+                Cell::new(
+                    row.packed_fp.to_string(),
+                    if row.packed_fp == 0 {
+                        Style::Muted
+                    } else {
+                        Style::Positive
+                    },
+                ),
+                Cell::new(row.vex.to_string(), Style::Plain),
+                Cell::new(row.legacy.to_string(), Style::Plain),
+                if row.missing_pressure {
+                    Cell::new("N/A", Style::Muted)
+                } else {
+                    Cell::new(
+                        row.spills.to_string(),
+                        if row.spills == 0 {
+                            Style::Muted
+                        } else {
+                            Style::Warning
+                        },
+                    )
+                },
+            ]],
         );
     }
 }
@@ -477,7 +865,39 @@ fn spill_totals<'a>(functions: impl Iterator<Item = &'a FunctionReport>) -> Opti
     Some((direct, folded))
 }
 
+fn summary_metric(out: &mut Document<'_>, layout: Layout, label: &str, style: Style, value: &str) {
+    let prefix = format!("  {label:<19}: ");
+    if text_width(&prefix) + text_width(value) <= layout.width {
+        out.span(Style::Label, None, format_args!("{prefix}"));
+        out.span(style, None, format_args!("{value}"));
+        let _ = out.write_char('\n');
+    } else {
+        out.wrapped_line(style, layout.width, 4, &format!("{prefix}{value}"));
+    }
+}
+
+fn report_heading(out: &mut Document<'_>, layout: Layout, subject: &str, detail: &str) {
+    if text_width(subject) + text_width(detail) < layout.width {
+        out.span(Style::Heading, None, format_args!("{subject}"));
+        out.span(Style::Muted, None, format_args!(" {detail}"));
+        let _ = out.write_char('\n');
+    } else {
+        out.wrapped_line(Style::Heading, layout.width, 4, subject);
+        out.wrapped_line(Style::Muted, layout.width, 4, &format!("  {detail}"));
+    }
+}
+
+#[cfg(test)]
 pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Result<String, String> {
+    report_document(report, config, Layout::from_widths(None, None, None, false))
+        .map(|report| report.into_text(false))
+}
+
+pub(super) fn report_document<'a>(
+    report: &'a AuditReport,
+    config: &'a AuditConfig,
+    layout: Layout,
+) -> Result<Document<'a>, String> {
     let selection = FunctionFilter::new(config)?;
     let selected = selected_stats(report, &selection);
     let (stats, functions) = selected
@@ -497,73 +917,105 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
     };
     let dbghelp_suffix = match &config.dbghelp {
         Some(DbgHelpConfig::Auto) => " + dbghelp=auto".to_owned(),
-        Some(DbgHelpConfig::Explicit(p)) => format!(" + dbghelp={}", p.display()),
+        Some(DbgHelpConfig::Explicit(p)) => {
+            format!(" + dbghelp={}", safe_inline(&p.to_string_lossy()))
+        }
         None => String::new(),
     };
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "=== cargo-fma audit: {} ({:.2}ms via iced-x86 | {fmt}{dbghelp_suffix}) ===",
-        report.binary.display(),
-        report.decode_ms
+    let mut out = Document::default();
+    report_heading(
+        &mut out,
+        layout,
+        &format!(
+            "=== cargo-fma audit: {}",
+            safe_inline(&report.binary.to_string_lossy())
+        ),
+        &format!(
+            "({:.2}ms via iced-x86 | {fmt}{dbghelp_suffix}) ===",
+            report.decode_ms
+        ),
     );
-    let _ = writeln!(
-        out,
-        "  Total instructions : {all} ({} funcs, {:.1} KB .text)",
-        report.functions.len(),
-        report.text_bytes as f64 / 1024.0
+    summary_metric(
+        &mut out,
+        layout,
+        "Total instructions",
+        Style::Emphasis,
+        &format!(
+            "{all} ({} funcs, {:.1} KB .text)",
+            report.functions.len(),
+            report.text_bytes as f64 / 1024.0
+        ),
     );
     if active {
-        let _ = writeln!(
-            out,
-            "  Active filter      : {} -> matched {filtered} ({:.3}% of binary)",
-            filter_description(config),
-            pct(filtered, all)
+        summary_metric(
+            &mut out,
+            layout,
+            "Active filter",
+            Style::Warning,
+            &format!(
+                "{} -> matched {filtered} ({:.3}% of binary)",
+                safe_inline(&filter_description(config)),
+                pct(filtered, all)
+            ),
         );
     }
     if selected.is_some() {
-        let _ = writeln!(
-            out,
-            "  Selected functions : {functions} ({scope_total} instructions before SIMD/ISA filters)"
+        summary_metric(
+            &mut out,
+            layout,
+            "Selected functions",
+            Style::Emphasis,
+            &format!("{functions} ({scope_total} instructions before SIMD/ISA filters)"),
         );
     }
-    let _ = writeln!(
-        out,
-        "  SIMD width breakdown (non-SIMD instructions excluded):"
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        "  SIMD width breakdown (non-SIMD instructions excluded):",
     );
     for (i, label) in WIDTHS.iter().enumerate() {
         let Some(row) = restrict(f, MatrixAxis::Width, i) else {
             continue;
         };
         let count = stats.simd.sum(&row);
-        let detail = |axis| {
-            labels(axis)
-                .iter()
-                .enumerate()
-                .map(|(j, name)| format!("{name}={}", axis_count(&stats.simd, row, axis, j)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "  {label:<19}: {count} {} [{} | {} | {}]",
-            percentages(count, filtered, all, active),
-            detail(MatrixAxis::Op),
-            detail(MatrixAxis::Mem),
-            detail(MatrixAxis::Enc)
+        summary_metric(
+            &mut out,
+            layout,
+            label,
+            highlight_count(count, Style::Emphasis),
+            &format!("{count} {}", percentages(count, filtered, all, active)),
         );
+        if layout.expanded {
+            for axis in [MatrixAxis::Op, MatrixAxis::Mem, MatrixAxis::Enc] {
+                let detail = labels(axis)
+                    .iter()
+                    .enumerate()
+                    .map(|(j, name)| format!("{name}={}", axis_count(&stats.simd, row, axis, j)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.wrapped_line(
+                    Style::Muted,
+                    layout.width,
+                    6,
+                    &format!("    {}: {detail}", axis_name(axis)),
+                );
+            }
+        }
     }
 
     // These independent counters have no joint four-axis storage. Report
     // them on the entire selected function scope, never as filtered counts.
-    let _ = writeln!(
-        out,
-        "  Diagnostics ({}; independent of SIMD/ISA filters):",
-        if selected.is_some() {
-            "selected functions"
-        } else {
-            "whole binary"
-        }
+    let scope = if selected.is_some() {
+        "selected functions"
+    } else {
+        "whole binary"
+    };
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        &format!("  Diagnostics ({scope}; independent of SIMD/ISA filters):"),
     );
     let fp = &stats.fp_precision;
     let (packed, scalar) = (fp.packed(), fp.scalar());
@@ -581,23 +1033,53 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
         || "unavailable (unknown packed precision)".to_owned(),
         |n| n.to_string(),
     );
-    let _ = writeln!(
-        out,
-        "  True FP Compute    : Packed:Scalar = {packed}:{scalar} ({ratio}) | lane-weighted ops={lanes} (excl. zero/mov) | f16={}, f32={}, f64={}, unknown={}",
+    summary_metric(
+        &mut out,
+        layout,
+        "True FP Compute",
+        Style::Emphasis,
+        &format!(
+            "Packed:Scalar = {packed}:{scalar} ({ratio}) | lane-weighted ops={lanes} (excl. zero/mov)"
+        ),
+    );
+    let precision = format!(
+        "f16={}, f32={}, f64={}, unknown={}",
         fp.precision_total(FpPrecision::F16),
         fp.precision_total(FpPrecision::F32),
         fp.precision_total(FpPrecision::F64),
         fp.unknown_count()
     );
+    summary_metric(&mut out, layout, "FP precision", Style::Plain, &precision);
+    if layout.expanded {
+        for width in [
+            SimdWidth::Scalar,
+            SimdWidth::W128,
+            SimdWidth::W256,
+            SimdWidth::W512,
+        ] {
+            out.wrapped_line(
+                Style::Plain,
+                layout.width,
+                6,
+                &format!(
+                    "    {}: f16={}, f32={}, f64={}, unknown={}",
+                    WIDTH_KEYS[width as usize],
+                    fp.count(width, FpPrecision::F16),
+                    fp.count(width, FpPrecision::F32),
+                    fp.count(width, FpPrecision::F64),
+                    fp.unknown_at_width(width),
+                ),
+            );
+        }
+    }
 
     let generations: Vec<_> = IsaGen::ALL
         .iter()
         .enumerate()
         .map(|(i, &v)| format!("{}={:.2}%", ISA[i], pct(stats.isa.count(v), scope_total)))
         .collect();
-    let _ = writeln!(
-        out,
-        "  ISA Generations    : {}{}",
+    let histogram = format!(
+        "{}{}",
         generations.join(", "),
         if stats.isa.likely_runtime_dispatch() {
             " [likely runtime CPU dispatch]"
@@ -605,86 +1087,100 @@ pub(super) fn render_report(report: &AuditReport, config: &AuditConfig) -> Resul
             ""
         }
     );
+    summary_metric(
+        &mut out,
+        layout,
+        "ISA Generations",
+        Style::Plain,
+        &histogram,
+    );
     let minimum = stats
         .isa
         .effective_minimum_isa()
         .map_or("unknown", |v| ISA[v as usize]);
-    let _ = writeln!(
-        out,
-        "  Effective minimum ISA (observed): {minimum}{}",
-        if stats.isa.has_extensions() {
-            " + ext"
-        } else {
-            ""
-        }
+    summary_metric(
+        &mut out,
+        layout,
+        "Effective minimum ISA (observed)",
+        Style::Plain,
+        &format!(
+            "{minimum}{}",
+            if stats.isa.has_extensions() {
+                " + ext"
+            } else {
+                ""
+            }
+        ),
     );
     let fm = &stats.fma;
     let [scalar, w128, w256, w512] = fm.fma3_by_width;
-    let _ = writeln!(
-        out,
-        "  FMA3 TOTAL         : {} ({:.3}%) [scalar={}, 128b={}, 256b={}, 512b={}]",
-        fm.fma3_total(),
-        pct(fm.fma3_total(), scope_total),
-        scalar,
-        w128,
-        w256,
-        w512
+    let total = fm.fma3_total();
+    summary_metric(
+        &mut out,
+        layout,
+        "FMA3 TOTAL",
+        highlight_count(total, Style::Positive),
+        &format!(
+            "{total} ({:.3}%) [scalar={scalar}, 128b={w128}, 256b={w256}, 512b={w512}]",
+            pct(total, scope_total)
+        ),
     );
     let u = &stats.unfused;
-    let _ = writeln!(
-        out,
-        "  Unfused (win={})   : windowed={} (adj={}) [s={}, 128b={}, 256b={}, 512b={}]",
-        config.fma_window,
-        u.windowed_total(),
-        u.adjacent_total(),
-        u.windowed[0],
-        u.windowed[1],
-        u.windowed[2],
-        u.windowed[3]
+    let total = u.windowed_total();
+    summary_metric(
+        &mut out,
+        layout,
+        &format!("Unfused (win={})", config.fma_window),
+        highlight_count(total, Style::Warning),
+        &format!(
+            "windowed={total} (adj={}) [s={}, 128b={}, 256b={}, 512b={}]",
+            u.adjacent_total(),
+            u.windowed[0],
+            u.windowed[1],
+            u.windowed[2],
+            u.windowed[3]
+        ),
     );
     let h = &stats.hazards;
-    let _ = write!(out, "  Spills & Hazards   : ");
-    if config.needs_pressure_analysis() {
+    let spills = if config.needs_pressure_analysis() {
         match spill_totals(selection.functions(report)) {
-            Some((direct, folded)) => {
-                let _ = write!(out, "spills={direct} direct + {folded} folded");
-            }
-            None => {
-                let _ = write!(out, "spills=N/A");
-            }
+            Some((direct, folded)) => format!("spills={direct} direct + {folded} folded"),
+            None => "spills=N/A".into(),
         }
     } else {
         let spills = stats
             .simd
             .sum(&FilterSpec::default().with_mem(MemMode::StackSpill));
-        let _ = write!(out, "spills={spills} (SIMD stack accesses)");
-    }
-    let _ = writeln!(
-        out,
-        " | SSE<->AVX={} | vzeroupper={} | vhadd={} | div/sqrt={} | gather/scatter={} | gpr<->vec={} | fp<->int={}",
-        h.sse_avx_hazards,
-        h.vzeroupper,
-        h.horiz_ops,
-        h.div_sqrt,
-        h.gather_scatter,
-        h.gpr_vec_cross,
-        h.fp_int_cross
+        format!("spills={spills} (SIMD stack accesses)")
+    };
+    summary_metric(
+        &mut out,
+        layout,
+        "Spills & Hazards",
+        highlight_count(h.sse_avx_hazards, Style::Warning),
+        &format!("{spills} | SSE<->AVX={}", h.sse_avx_hazards),
     );
-    if let Some((a, b)) = config.matrix {
-        render_matrix(&mut out, &stats.simd, f, a, b, active)?;
+    out.wrapped_line(
+        Style::Muted, layout.width, 4,
+        &format!("    vzeroupper={} | vhadd={} | div/sqrt={} | gather/scatter={} | gpr<->vec={} | fp<->int={}",
+            h.vzeroupper, h.horiz_ops, h.div_sqrt, h.gather_scatter, h.gpr_vec_cross, h.fp_int_cross),
+    );
+    if let Some(axes) = config.matrix {
+        render_matrix(&mut out, &stats.simd, f, axes, active, layout)?;
     }
     let top = config.effective_top();
     if (top.is_some() || config.by_crate) && f.is_active() {
-        let _ = writeln!(
-            out,
-            "\n  Per-function and namespace columns count whole selected functions (independent of SIMD/ISA filters)."
+        let _ = out.write_char('\n');
+        out.wrapped_line(
+            Style::Muted, layout.width, 4,
+            "  Per-function and namespace columns count whole selected functions (independent of SIMD/ISA filters).",
         );
     }
     if config.by_crate {
-        render_by_crate(&mut out, report, &selection);
+        render_by_crate(&mut out, report, &selection, layout);
     }
     if let Some(limit) = top {
-        render_top(&mut out, report, config, &selection, limit)?;
+        render_top(&mut out, report, config, &selection, limit, layout)?;
     }
     Ok(out)
 }
@@ -762,12 +1258,14 @@ pub(super) fn render_json(report: &AuditReport, config: &AuditConfig) -> Result<
         isa_labels: &ISA,
         top_functions,
     };
-    serde_json::to_string_pretty(&document)
-        .map(|mut json| {
-            json.push('\n');
-            json
-        })
-        .map_err(|e| format!("JSON serialization failed: {e}"))
+    render_json_value(&document)
+}
+
+pub(super) fn render_json_value(value: &impl serde::Serialize) -> Result<String, String> {
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("JSON serialization failed: {e}"))?;
+    json.push('\n');
+    Ok(super::presentation::safe_json(json))
 }
 
 fn signed_count(delta: CountDelta) -> String {
@@ -777,29 +1275,70 @@ fn signed_count(delta: CountDelta) -> String {
     )
 }
 
-fn optional_count(delta: Option<CountDelta>) -> String {
-    delta.map_or_else(|| "N/A".into(), |d| format!("{:+}", d.delta))
+fn delta_style(direction: std::cmp::Ordering, increase_is_positive: bool) -> Style {
+    use std::cmp::Ordering::{Equal, Greater};
+    if direction == Equal {
+        Style::Muted
+    } else if (direction == Greater) == increase_is_positive {
+        Style::Positive
+    } else {
+        Style::Negative
+    }
 }
 
+fn count_delta(delta: Option<CountDelta>, increase_is_positive: bool) -> Cell<'static, 'static> {
+    delta.map_or_else(
+        || Cell::new("N/A", Style::Muted),
+        |d| {
+            Cell::new(
+                format!("{:+}", d.delta),
+                delta_style(d.delta.cmp(&0), increase_is_positive),
+            )
+        },
+    )
+}
+
+#[cfg(test)]
 pub(super) fn render_diff(report: &DiffReport, config: &AuditConfig) -> Result<String, String> {
-    let mut out = String::new();
+    Ok(
+        diff_document(report, config, Layout::from_widths(None, None, None, false))
+            .into_text(false),
+    )
+}
+
+pub(super) fn diff_document<'a>(
+    report: &'a DiffReport,
+    config: &'a AuditConfig,
+    layout: Layout,
+) -> Document<'a> {
+    let mut out = Document::default();
     let d = &report.summary;
-    let _ = writeln!(
-        out,
-        "=== cargo-fma audit --diff: {} -> {} ({:.2}ms via iced-x86) ===",
-        report.baseline.binary.display(),
-        report.candidate.binary.display(),
-        report.baseline.decode_ms + report.candidate.decode_ms
+    report_heading(
+        &mut out,
+        layout,
+        &format!(
+            "=== cargo-fma audit --diff: {} -> {}",
+            safe_inline(&report.baseline.binary.to_string_lossy()),
+            safe_inline(&report.candidate.binary.to_string_lossy())
+        ),
+        &format!(
+            "({:.2}ms via iced-x86) ===",
+            report.baseline.decode_ms + report.candidate.decode_ms
+        ),
     );
     let percent = d
         .text_percent
         .map_or_else(|| "N/A".into(), |v| format!("{v:+.1}%"));
-    let _ = writeln!(
-        out,
-        "  Binary Delta       : insns {} | .text {} ({})",
-        signed_count(d.insns),
-        percent,
-        signed_count(d.text_bytes)
+    summary_metric(
+        &mut out,
+        layout,
+        "Binary Delta",
+        Style::Emphasis,
+        &format!(
+            "insns {} | .text {percent} ({})",
+            signed_count(d.insns),
+            signed_count(d.text_bytes)
+        ),
     );
     let shifts = IsaGen::ALL
         .iter()
@@ -811,68 +1350,153 @@ pub(super) fn render_diff(report: &DiffReport, config: &AuditConfig) -> Result<S
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = writeln!(out, "  ISA Gen Shift      : {shifts}");
-    let _ = writeln!(
-        out,
-        "  FMA3 / Unfused     : FMA3 {} | Windowed Unfused {}",
-        signed_count(d.fma),
-        signed_count(d.unfused)
+    summary_metric(&mut out, layout, "ISA Gen Shift", Style::Plain, &shifts);
+    summary_metric(
+        &mut out,
+        layout,
+        "FMA3 / Unfused",
+        Style::Emphasis,
+        &format!(
+            "FMA3 {} | Windowed Unfused {}",
+            signed_count(d.fma),
+            signed_count(d.unfused)
+        ),
     );
     let spills = d.spills.map_or_else(|| "N/A".into(), signed_count);
-    let _ = writeln!(
-        out,
-        "  Spills & Hazards   : Stack Spills {spills} | SSE<->AVX Hazards {}",
-        signed_count(d.hazards)
+    summary_metric(
+        &mut out,
+        layout,
+        "Spills & Hazards",
+        delta_style(d.hazards.delta.cmp(&0), false),
+        &format!(
+            "Stack Spills {spills} | SSE<->AVX Hazards {}",
+            signed_count(d.hazards)
+        ),
     );
-    let _ = writeln!(out, "  Packed FP Arith    : {}", signed_count(d.packed_fp));
-    let _ = writeln!(
-        out,
-        "  Matches            : {} | Unmatched baseline={} candidate={}",
-        report.pairs.len(),
-        report.unmatched_baseline.len(),
-        report.unmatched_candidate.len()
+    summary_metric(
+        &mut out,
+        layout,
+        "Packed FP Arith",
+        delta_style(d.packed_fp.delta.cmp(&0), true),
+        &signed_count(d.packed_fp),
+    );
+    summary_metric(
+        &mut out,
+        layout,
+        "Matches",
+        Style::Emphasis,
+        &format!(
+            "{} | Unmatched baseline={} candidate={}",
+            report.pairs.len(),
+            report.unmatched_baseline.len(),
+            report.unmatched_candidate.len()
+        ),
     );
     let limit = config
         .effective_top()
         .unwrap_or(report.pairs.len())
         .min(report.pairs.len());
-    let _ = writeln!(
-        out,
-        "\n  Top {limit} Matched Functions (3-Tier Stripped Matcher):"
+    let sort = config.diff_sort();
+    let _ = out.write_char('\n');
+    out.wrapped_line(
+        Style::Muted,
+        layout.width,
+        4,
+        &format!("  Sort: {}", sort.name()),
     );
-    let _ = writeln!(
-        out,
-        "  Function                          | Match          | ΔInsns |  ΔFMA | ΔUnfus | ΔSpill | ΔVecPk |  ΔIPC"
+    out.wrapped_line(
+        Style::Heading,
+        layout.width,
+        4,
+        &format!("  Top {limit} Matched Functions (3-Tier Stripped Matcher):"),
     );
-    let _ = writeln!(
-        out,
-        "  ----------------------------------+----------------+--------+-------+--------+--------+--------+------"
-    );
-    for pair in report.pairs.iter().take(limit) {
-        let name = if pair.baseline.short_name == pair.candidate.short_name {
-            pair.candidate.short_name.clone()
-        } else {
-            format!(
-                "{} -> {}",
-                pair.baseline.short_name, pair.candidate.short_name
-            )
-        };
-        let name = trunc_mid(&name, 33);
-        let ipc = pair
-            .ipc
-            .map_or_else(|| "N/A".into(), |v| format!("{:+.2}", v.delta));
-        let _ = writeln!(
-            out,
-            "  {name:33} | {:14} | {:+6} | {:+5} | {:+6} | {:>6} | {:>6} | {ipc:>5}",
-            pair.tier.tag(),
-            pair.insns.delta,
-            pair.fma.delta,
-            pair.unfused.delta,
-            optional_count(pair.spills),
-            optional_count(pair.loop_peak_vec)
-        );
+    let show_packed = layout.expanded || sort == SortKey::PackedFpDelta;
+    let mut cols = vec![
+        Column::new("Match", 14),
+        Column::new("ΔInsns", 6),
+        Column::new("ΔFMA", 5),
+        Column::new("ΔUnfus", 6),
+        Column::new("ΔSpill", 6),
+        Column::new("ΔVecPk", 6),
+        Column::new("ΔIPC", 5),
+    ];
+    if show_packed {
+        cols.push(Column::new("ΔPkdFP", 6));
     }
-    Ok(out)
+    let table = Table::new(
+        layout,
+        "Function",
+        (layout.width / 2).clamp(33, 80),
+        None,
+        cols,
+    );
+    table.header(&mut out);
+    for pair in report.pairs.iter().take(limit) {
+        let old = function_name(
+            &pair.baseline.short_name,
+            &pair.baseline.full_name,
+            layout.expanded,
+        );
+        let new = function_name(
+            &pair.candidate.short_name,
+            &pair.candidate.full_name,
+            layout.expanded,
+        );
+        let name = if old == new {
+            safe_inline(new)
+        } else {
+            Cow::Owned(format!("{} -> {}", safe_inline(old), safe_inline(new)))
+        };
+        let target = FunctionTarget::from_va(
+            &report.candidate.binary,
+            pair.candidate.start_va,
+            report.candidate.image_base,
+        );
+        let origin = if pair.baseline.symbol_origin == SymbolOrigin::DbgHelp {
+            SymbolOrigin::DbgHelp
+        } else {
+            pair.candidate.symbol_origin
+        };
+        let name =
+            Cell::new(name, name_style(origin)).with_action(target.map(ActionTarget::Inspect));
+        let tier = match pair.tier {
+            MatchTier::Name => Style::Positive,
+            MatchTier::Anchor => Style::Warning,
+            MatchTier::CfgConst => Style::Label,
+        };
+        let ipc = pair.ipc.map_or_else(
+            || Cell::new("N/A", Style::Muted),
+            |v| {
+                Cell::new(
+                    format!("{:+.2}", v.delta),
+                    delta_style(
+                        v.delta
+                            .partial_cmp(&0.0)
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                        true,
+                    ),
+                )
+                .with_action(target.filter(|_| config.mca).map(|function| {
+                    ActionTarget::McaDetail {
+                        function,
+                        mcpu: &config.mcpu,
+                    }
+                }))
+            },
+        );
+        let cells = [
+            Cell::new(pair.tier.tag(), tier),
+            count_delta(Some(pair.insns), false),
+            count_delta(Some(pair.fma), true),
+            count_delta(Some(pair.unfused), false),
+            count_delta(pair.spills, false),
+            count_delta(pair.loop_peak_vec, false),
+            ipc,
+        ];
+        let packed = show_packed.then(|| count_delta(Some(pair.packed_fp), true));
+        table.row(&mut out, None, name, &[&cells, packed.as_slice()]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -921,8 +1545,13 @@ mod tests {
 
     #[test]
     fn diff_text_and_json_show_signed_deltas_and_unavailable_metrics() {
-        let mut base = AuditReport::default();
+        let mut base = AuditReport {
+            binary: "old.asm".into(),
+            image_base: 0x1000,
+            ..Default::default()
+        };
         let mut function = FunctionReport {
+            start_va: 0x1010,
             short_name: "kernel".into(),
             full_name: "kernel".into(),
             symbol_origin: SymbolOrigin::Native,
@@ -932,6 +1561,9 @@ mod tests {
         base.stats = function.stats.clone();
         base.functions.push(function);
         let mut candidate = base.clone();
+        candidate.binary = "candidate.asm".into();
+        candidate.image_base = 0x2000;
+        candidate.functions[0].start_va = 0x1_0000_2030;
         candidate.functions[0]
             .stats
             .record_instruction(IsaGen::V3, None);
@@ -962,6 +1594,137 @@ mod tests {
         let json = serde_json::to_string(&diff).unwrap();
         let decoded: DiffReport = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, diff);
+        let expanded = diff_document(
+            &diff,
+            &config,
+            Layout::from_widths(Some(75), None, None, true),
+        );
+        let target = FunctionTarget {
+            binary: &candidate.binary,
+            rva: 0x1_0000_0030,
+        };
+        assert!(expanded.spans().any(
+            |span| span.text == "kernel" && span.action == Some(ActionTarget::Inspect(target))
+        ));
+        let expanded = expanded.into_text(false);
+        assert!(expanded.contains("rva=0x100000030"));
+        assert!(expanded.contains("Sort: fma-delta"));
+    }
+
+    #[test]
+    fn narrow_text_keeps_counts_and_expanded_precision_keeps_its_scope() {
+        let mut report = ranking_fixture();
+        report.stats.fp_precision.record(SimdWidth::W512, None);
+        let config = AuditConfig {
+            top: Some(1),
+            matrix: Some((MatrixAxis::Width, MatrixAxis::Op)),
+            by_crate: true,
+            filter: FilterSpec::default().with_width(SimdWidth::W256),
+            ..Default::default()
+        };
+        let narrow = report_document(
+            &report,
+            &config,
+            Layout::from_widths(Some(40), None, None, false),
+        )
+        .unwrap()
+        .into_text(false);
+        assert!(
+            narrow.lines().all(|line| text_width(line) <= 40),
+            "{narrow}"
+        );
+        assert!(narrow.contains("Sort: filtered"));
+        assert!(narrow.contains("Matched functions: 3"));
+        assert!(narrow.contains("width=256 | TOTAL="));
+        assert!(narrow.contains("PackedFP="));
+        assert!(narrow.contains("Unfus"));
+        assert!(!narrow.contains("512: f16="));
+        let expanded = report_document(
+            &report,
+            &config,
+            Layout::from_widths(Some(100), None, None, true),
+        )
+        .unwrap()
+        .into_text(false);
+        assert!(expanded.contains("Diagnostics (whole binary; independent of SIMD/ISA filters)"));
+        assert!(expanded.contains("512: f16=0, f32=0, f64=0, unknown=1"));
+    }
+
+    #[test]
+    fn top_spans_address_duplicate_names_and_modeled_mca_rows() {
+        let mut report = ranking_fixture();
+        report.binary = "target\u{1b}[2J.asm".into();
+        report.image_base = 0x1000;
+        for (index, function) in report.functions.iter_mut().take(2).enumerate() {
+            function.start_va = 0x1010 + index as u64 * 0x10;
+            function.short_name = "~shared\u{9b}4m\nname".into();
+            function.full_name = "~namespace::nested::shared\u{9b}4m\nname".into();
+            function.symbol_origin = SymbolOrigin::DbgHelp;
+        }
+        report.functions[1].mca = Some(super::super::model::McaMetrics {
+            mcpu: "znver2".into(),
+            ipc: 2.25,
+            block_rthroughput: 1.5,
+            total_uops: 30,
+            bottleneck: Some("FPU\u{7}".into()),
+        });
+        let config = AuditConfig {
+            top: Some(2),
+            mca: true,
+            print_asm_cmds: true,
+            ..Default::default()
+        };
+        let document = |expanded| {
+            report_document(
+                &report,
+                &config,
+                Layout::from_widths(Some(70), None, None, expanded),
+            )
+            .unwrap()
+        };
+        let ranks = |document: &Document<'_>| {
+            document
+                .spans()
+                .filter_map(|span| match span.action {
+                    Some(ActionTarget::Inspect(target)) if span.text.starts_with('#') => {
+                        Some(target.rva)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let compact = document(false);
+        assert_eq!(ranks(&compact), [0x20, 0x10]);
+        let expanded = document(true);
+        assert_eq!(ranks(&expanded), ranks(&compact));
+        let mca = ActionTarget::McaDetail {
+            function: FunctionTarget {
+                binary: &report.binary,
+                rva: 0x20,
+            },
+            mcpu: "znver2",
+        };
+        assert!(
+            expanded
+                .spans()
+                .any(|span| span.text == "2.25" && span.action == Some(mca))
+        );
+        assert!(
+            expanded
+                .spans()
+                .all(|span| !span.text.contains(['\u{1b}', '\u{9b}', '\u{7}']))
+        );
+        let plain = expanded.into_text(false);
+        assert!(
+            plain.contains(r"~namespace::nested::shared\u{9b}4m\nname"),
+            "{plain}"
+        );
+        assert!(plain.contains("rva=0x20") && plain.contains("rva=0x10"));
+        assert!(plain.contains("Assembly commands unavailable"));
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        let colored = document(true).into_text(true);
+        assert!(sgr.is_match(&colored));
+        assert_eq!(sgr.replace_all(&colored, ""), plain);
     }
 
     fn fixture() -> AuditReport {
@@ -1019,9 +1782,15 @@ mod tests {
             filter: FilterSpec::default().with_op(OpClass::FpArith),
             ..AuditConfig::default()
         };
-        let out = render_report(&r, &c).unwrap();
+        let out = report_document(&r, &c, Layout::from_widths(Some(100), None, None, true))
+            .unwrap()
+            .into_text(false);
         assert!(out.contains("matched 3 (30.000% of binary)"));
-        assert!(out.contains("2 (66.67% of filt | 20.000% of all) [fp=2, int=0, logic=0, zero=0"));
+        assert!(
+            out.contains(
+                "2 (66.67% of filt | 20.000% of all)\n    op: fp=2, int=0, logic=0, zero=0"
+            )
+        );
         assert!(out.contains("Packed:Scalar = 2:1 (2.00:1) | lane-weighted ops=7"));
         assert_eq!(
             percentages(0, 0, 0, true),
@@ -1051,8 +1820,10 @@ mod tests {
                 if a == b {
                     continue;
                 }
-                let mut out = String::new();
-                render_matrix(&mut out, &r.stats.simd, f, a, b, true).unwrap();
+                let mut out = Document::default();
+                let layout = Layout::from_widths(None, None, None, false);
+                render_matrix(&mut out, &r.stats.simd, f, (a, b), true, layout).unwrap();
+                let out = out.into_text(false);
                 let mut sum = 0;
                 for line in out
                     .lines()
@@ -1069,16 +1840,17 @@ mod tests {
                 assert_eq!(sum, 2, "{out}");
             }
         }
-        let mut out = String::new();
+        let mut out = Document::default();
         render_matrix(
             &mut out,
             &r.stats.simd,
             f,
-            MatrixAxis::Width,
-            MatrixAxis::Op,
+            (MatrixAxis::Width, MatrixAxis::Op),
             true,
+            Layout::from_widths(None, None, None, false),
         )
         .unwrap();
+        let out = out.into_text(false);
         assert!(out.contains("128          |           1 |            1"));
         assert!(!out.contains("zero"));
     }
@@ -1216,16 +1988,26 @@ mod tests {
             print_asm_cmds: true,
             ..AuditConfig::default()
         };
-        let out = render_report(&report, &config).unwrap();
+        let out = report_document(
+            &report,
+            &config,
+            Layout::from_widths(Some(140), None, None, false),
+        )
+        .unwrap()
+        .into_text(false);
         assert_eq!(ranked_names(&out), ["beta", "alpha"]);
         assert!(out.contains("Bottleneck (znver2)"), "{out}");
-        let row = |name| {
+        let mca_columns = |name| {
             out.lines()
                 .find(|line| line.trim_start().starts_with('#') && line.contains(name))
                 .unwrap()
+                .rsplit('|')
+                .take(3)
+                .map(str::trim)
+                .collect::<Vec<_>>()
         };
-        assert!(row("beta").contains("2.25 |  1.50 | FPU0"), "{out}");
-        assert!(row("alpha").ends_with("N/A |   N/A | N/A"), "{out}");
+        assert_eq!(mca_columns("beta"), ["FPU0", "1.50", "2.25"], "{out}");
+        assert_eq!(mca_columns("alpha"), ["N/A", "N/A", "N/A"], "{out}");
         assert!(!out.contains("--inspect 0x20"), "{out}");
         let b = out.find("--inspect 0x10").unwrap();
         let a = out.find("--inspect 0x0").unwrap();
@@ -1369,22 +2151,18 @@ mod tests {
             ranked_names(&render_report(&report, &config).unwrap()).last(),
             Some(&"alpha")
         );
-        let mut out = String::new();
-        render_pressure(
-            &mut out,
+        let unknown = pressure_cells(
             report.functions[1].pressure.as_ref(),
             &report.functions[1].stats,
             CallAbi::Unknown,
         );
-        assert!(out.ends_with("   N/A"));
-        out.clear();
-        render_pressure(
-            &mut out,
+        assert_eq!(unknown[2].value, "N/A");
+        let sysv = pressure_cells(
             report.functions[1].pressure.as_ref(),
             &report.functions[1].stats,
             CallAbi::SysV,
         );
-        assert!(out.ends_with("     0"));
+        assert_eq!(sysv[2].value, "0");
         // EVEX usage selects 32-register architectural capacity.
         let mut evex_stats = AnalysisStats::default();
         evex_stats.record_instruction(
@@ -1397,14 +2175,12 @@ mod tests {
                 precision: Some(FpPrecision::F32),
             }),
         );
-        out.clear();
-        render_pressure(
-            &mut out,
+        let evex = pressure_cells(
             report.functions[1].pressure.as_ref(),
             &evex_stats,
             CallAbi::Win64,
         );
-        assert!(out.contains("9/32(8)"), "{out}");
+        assert_eq!(evex[0].value, "9/32(8)");
     }
 
     #[test]
@@ -1468,7 +2244,13 @@ mod tests {
                 sym: Some(pattern.into()),
                 ..config.clone()
             };
-            let out = render_report(&report, &config).unwrap();
+            let out = report_document(
+                &report,
+                &config,
+                Layout::from_widths(Some(100), None, None, false),
+            )
+            .unwrap()
+            .into_text(false);
             assert!(out.contains("matched 20 (44.444% of binary)"));
             assert!(out.contains("Selected functions : 1 (20 instructions"));
             assert!(out.contains("spills=2 direct + 3 folded"));

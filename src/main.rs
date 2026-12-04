@@ -3,12 +3,11 @@ mod ir;
 mod linker;
 
 use std::env;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-fn print_help() {
-    println!(
-        r#"cargo-fma — Global FMA3 contraction & IR fast-math optimizer for any Rust project
+const GENERAL_HELP: &str = r#"cargo-fma — Global FMA3 contraction & IR fast-math optimizer for any Rust project
 
 USAGE:
     cargo fma <SUBCOMMAND> [OPTIONS] [-- <CARGO_ARGS>...]
@@ -18,6 +17,7 @@ SUBCOMMANDS:
     contract   Method 2a: Fat-LTO + inject LLVM IR `contract` on all FP ops & relink
     nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
     audit      Disassemble a binary/object and report SSE, VEX 128/256, EVEX/AVX-512, and FMA3
+               Run cargo fma audit --help for audit options.
 
 OPTIONS (for fast / contract / nuclear):
     --cpu <CPU>          Target CPU passed to rustc/opt/llc (default: x86-64-v3; supports `native`)
@@ -32,11 +32,26 @@ OPTIONS (for fast / contract / nuclear):
     -V, --version        Show version
     -h, --help           Show this help
 
-AUDIT OPTIONS:
+EXAMPLES:
+    cargo fma fast -- --bin my_app
+    cargo fma nuclear --cpu native -- --profile release --bin my_app
+    cargo fma nuclear --profile extreme -- -p horizon-client --bin horizon-client
+"#;
+
+const AUDIT_HELP: &str = r#"cargo-fma audit — Static SIMD, FMA, and instruction analysis
+
+USAGE:
+    cargo fma audit <BINARY_OR_OBJECT> [OPTIONS]
+    cargo fma audit --diff <BASE> <NEW> [OPTIONS]
+
+FILTERS:
     --scalar --128 --256 --512 --mask --packed
     --fp --int --logic --zero --shuffle --mov --cvt --arith --compute --no-zero --no-mov
     --reg --mem --load --store --spill
     --leg --vex --evex --isa <v1|v2|v3|v4|ext> (repeatable)
+    Filters OR within an axis and AND across axes.
+
+VIEWS AND ANALYSIS:
     --matrix <width|op|mem|enc>,<width|op|mem|enc>
     --fma-window <N>     Maximum mul-to-add/sub instruction distance (default: 8)
     --sym <REGEX>        Select functions by symbol
@@ -61,23 +76,28 @@ AUDIT OPTIONS:
     --diff <BASE> <NEW>  Compare two binaries (candidate minus baseline, binary-wide)
     --sort <KEY>        Diff keys: fma-delta|unfused-delta|packed-fp-delta|spill-delta|insn-delta|pressure-delta
                         Diff default: fma-delta; --top limits text rows, not JSON pairs.
+
+OUTPUT:
+    --color <WHEN>      auto|always|never (default: auto). Auto honors NO_COLOR and TERM=dumb.
+    --width <COLUMNS>   Override text width (default: COLUMNS or 80).
+    --expanded         Show full function names, RVAs, and detailed SIMD and FP breakdowns.
     --json              Export structured audit or diff metrics to stdout
                         Single-binary JSON includes top 5 functions unless --top is supplied.
-                        JSON takes precedence over matrix and crate text views.
+                        JSON takes precedence over matrix, crate rollups, and presentation options.
     --fail-on-unfused <MAX> Fail if binary-wide windowed unfused FMA exceeds MAX
     --fail-on-hazards <MAX> Fail if binary-wide SSE/AVX hazards exceed MAX
                         Diff gates check the candidate, not the signed delta.
-    Filters OR within an axis and AND across axes.
+    -h, --help          Show audit help.
 
 EXAMPLES:
-    cargo fma fast -- --bin my_app
-    cargo fma nuclear --cpu native -- --profile release --bin my_app
-    cargo fma nuclear --profile extreme -- -p horizon-client --bin horizon-client
     cargo fma audit target/release/my_app.exe
+    cargo fma audit my_app --top 10 --pressure --expanded
     cargo fma audit --diff base.exe new.exe --top 10 --sort fma-delta
     cargo fma audit new.exe --json --fail-on-unfused 0 --fail-on-hazards 0
-"#
-    );
+"#;
+
+fn print_help(text: &str) -> Result<(), String> {
+    audit::presentation::write_output(std::io::stdout().lock(), text, Ok(()))
 }
 
 fn rustc_sysroot_and_host() -> Result<(PathBuf, String), String> {
@@ -178,8 +198,7 @@ fn run_build(mode: BuildMode, args: &[String]) -> Result<(), String> {
             }
             "--audit-mca" => audit_mca = true,
             "-h" | "--help" => {
-                print_help();
-                return Ok(());
+                return print_help(GENERAL_HELP);
             }
             other => {
                 // Forward unrecognized cargo flags directly (e.g. -p, --bin, --features, --target-dir)
@@ -341,34 +360,28 @@ fn main() -> ExitCode {
         args.remove(0);
     }
 
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_help();
-        return ExitCode::SUCCESS;
-    }
-    if matches!(args[0].as_str(), "-V" | "--version") {
+    if matches!(args.first().map(String::as_str), Some("-V" | "--version")) {
         println!("cargo-fma {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
-    let sub = args[0].as_str();
-    let rest = &args[1..];
-
-    let res = match sub {
-        "fast" => run_build(BuildMode::Fast, rest),
-        "contract" => run_build(BuildMode::Contract, rest),
-        "nuclear" => run_build(BuildMode::Nuclear, rest),
-        "audit" => {
+    let res = match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
+        None | Some(("-h" | "--help" | "help", _)) => print_help(GENERAL_HELP),
+        Some(("fast", rest)) => run_build(BuildMode::Fast, rest),
+        Some(("contract", rest)) => run_build(BuildMode::Contract, rest),
+        Some(("nuclear", rest)) => run_build(BuildMode::Nuclear, rest),
+        Some(("audit", rest)) => {
             if rest
                 .iter()
+                .take_while(|arg| arg.as_str() != "--")
                 .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
             {
-                print_help();
-                Ok(())
+                print_help(AUDIT_HELP)
             } else {
                 audit::run_cli(rest)
             }
         }
-        other => Err(format!(
+        Some((other, _)) => Err(format!(
             "unknown subcommand '{other}'. Run `cargo fma --help`."
         )),
     };
@@ -376,7 +389,11 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "error: {}",
+                audit::presentation::safe_block(&e)
+            );
             ExitCode::FAILURE
         }
     }

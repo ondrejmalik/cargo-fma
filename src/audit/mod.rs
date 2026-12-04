@@ -6,6 +6,7 @@ mod mca;
     reason = "Later audit stages consume the remaining shared model"
 )]
 mod model;
+pub(crate) mod presentation;
 mod render;
 mod symbols;
 
@@ -13,7 +14,12 @@ use analyze::inspect;
 use model::{
     AuditConfig, DbgHelpConfig, Encoding, IsaGen, MatrixAxis, MemMode, OpClass, SimdWidth, SortKey,
 };
+use presentation::{
+    ColorChoice, Document, FunctionTarget, Layout, Style, safe_block, safe_inline,
+    safe_legacy_output,
+};
 use regex::Regex;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use symbols::{DbgHelpPath, SymbolOptions};
 
@@ -57,6 +63,9 @@ fn sort_key(value: &str) -> Result<SortKey, String> {
 struct OutputOptions {
     baseline: Option<PathBuf>,
     json: bool,
+    color: ColorChoice,
+    width: Option<usize>,
+    expanded: bool,
     max_unfused: Option<u64>,
     max_hazards: Option<u64>,
 }
@@ -82,6 +91,31 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     let mut ambiguous_dbghelp = false;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if matches!(option, "--color" | "--width") {
+            let value = arg
+                .split_once('=')
+                .map(|(_, value)| value)
+                .or_else(|| args.next().map(String::as_str))
+                .unwrap_or("");
+            if option == "--color" {
+                output.color = match value {
+                    "auto" => ColorChoice::Auto,
+                    "always" => ColorChoice::Always,
+                    "never" => ColorChoice::Never,
+                    _ => return Err("--color requires auto, always or never".into()),
+                };
+            } else {
+                output.width = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--width requires a positive column count")?,
+                );
+            }
+            continue;
+        }
         let f = config.filter;
         config.filter = match arg.as_str() {
             "--scalar" => f.with_width(SimdWidth::Scalar),
@@ -166,6 +200,10 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             }
             "--json" => {
                 output.json = true;
+                f
+            }
+            "--expanded" => {
+                output.expanded = true;
                 f
             }
             "--diff" => {
@@ -391,9 +429,13 @@ fn load_report(
     require_jit_footer: bool,
 ) -> Result<(model::LoadedImage, model::AuditReport), String> {
     if !path.is_file() {
-        return Err(format!("binary not found: {}", path.display()));
+        return Err(format!(
+            "binary not found: {}",
+            safe_inline(&path.to_string_lossy())
+        ));
     }
-    let image = loader::load_image(path, require_jit_footer)?;
+    let image = loader::load_image(path, require_jit_footer)
+        .map_err(|error| safe_legacy_output(error, !path.to_string_lossy().contains('\n')))?;
     // The CFG pass is opt-in. Ranking by spills/pressure and rolling up spills
     // need it even when the user has not requested the pressure columns.
     let mut report = if !config.pressure && config.needs_pressure_analysis() {
@@ -470,11 +512,21 @@ fn populate_mca_addresses(
                 addresses.push(function.start_va);
                 regions.push(region);
             }
-            Err(error) => eprintln!("llvm-mca: {}: {error}", function.short_name),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "llvm-mca: {}: {}",
+                    safe_inline(&function.short_name),
+                    safe_inline(&error)
+                );
+            }
         }
     }
     if regions.is_empty() {
-        eprintln!("llvm-mca: unavailable (no modelable selected region)");
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "llvm-mca: unavailable (no modelable selected region)"
+        );
         return Ok(());
     }
     let metrics = mca::run_summary(&tool, &config.mcpu, &regions)?;
@@ -515,6 +567,14 @@ impl OutputOptions {
     fn has_thresholds(&self) -> bool {
         self.max_unfused.is_some() || self.max_hazards.is_some()
     }
+
+    fn layout(&self) -> Layout {
+        Layout::for_stdout(self.width, self.expanded)
+    }
+
+    fn text(&self, document: Document<'_>) -> String {
+        document.into_text(self.color.for_stdout(self.json))
+    }
 }
 
 // A failed threshold still has a complete report to print to stdout.
@@ -530,6 +590,8 @@ fn audit_output_with_options(
     }
     let (image, mut report) = load_report(path, config, options.has_thresholds())?;
     if let Some(query) = config.inspect.as_deref().or(config.mca_detail.as_deref()) {
+        use std::fmt::Write as _;
+
         let mut ranked = render::ranked_functions(&report, config)?;
         // A rank refers to the displayed table. Exact addresses and names
         // search the full function-filtered set, independent of top-N.
@@ -540,31 +602,59 @@ fn audit_output_with_options(
         }
         let function = inspect::resolve_query(&ranked, report.image_base, query)?;
         if config.inspect.is_some() {
+            // The legacy formatter joins structural newlines and inline values
+            // into one string. Escape all newlines when those values can supply one.
+            let preserve_newlines = !function.short_name.contains('\n')
+                && !config.mcpu.contains('\n')
+                && ![Some(path), config.fma_obj.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.to_string_lossy().contains('\n'));
             return inspect::inspect_function(path, &image, function, &inspect_options(config))
-                .map(|s| (s, Ok(())));
+                .map(|text| (safe_legacy_output(text, preserve_newlines), Ok(())))
+                .map_err(|error| safe_legacy_output(error, preserve_newlines));
         }
         let region = mca::select_region(function_span(&image, function)?)?;
         let tool = mca::discover_llvm_mca(config.llvm_mca.as_deref())?;
         let detail = mca::run_detail(&tool, &config.mcpu, &region)?;
-        return Ok((
-            format!(
-                "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===\n  {} (rva={:#x}) | {} at {:#x} ({} instructions)\n{detail}",
-                config.mcpu,
-                function.short_name,
-                function
-                    .start_va
-                    .checked_sub(report.image_base)
-                    .ok_or("function VA precedes image base")?,
-                if region.is_loop {
-                    "loop"
-                } else {
-                    "straight-line region"
-                },
-                region.start_va,
-                region.instruction_count()
+        let target = FunctionTarget::from_va(&report.binary, function.start_va, report.image_base)
+            .ok_or("function VA precedes image base")?;
+        let mut output = Document::default();
+        let layout = options.layout();
+        output.wrapped_line(
+            Style::Heading,
+            layout.width,
+            2,
+            &format!(
+                "=== llvm-mca -mcpu={} -bottleneck-analysis -timeline ===",
+                safe_inline(&config.mcpu)
             ),
-            Ok(()),
-        ));
+        );
+        let _ = write!(output, "  ");
+        let name = if layout.expanded && !function.full_name.is_empty() {
+            &function.full_name
+        } else {
+            &function.short_name
+        };
+        output.span(
+            Style::Emphasis,
+            Some(presentation::ActionTarget::Inspect(target)),
+            format_args!("{}", safe_inline(name)),
+        );
+        let _ = writeln!(
+            output,
+            " (rva={:#x}) | {} at {:#x} ({} instructions)",
+            target.rva,
+            if region.is_loop {
+                "loop"
+            } else {
+                "straight-line region"
+            },
+            region.start_va,
+            region.instruction_count(),
+        );
+        let _ = output.write_str(&safe_block(&detail));
+        return Ok((options.text(output), Ok(())));
     }
     if config.mca {
         populate_mca(&image, &mut report, config)?;
@@ -580,7 +670,7 @@ fn audit_output_with_options(
     let rendered = if options.json {
         render::render_json(&report, config)?
     } else {
-        render::render_report(&report, config)?
+        options.text(render::report_document(&report, config, options.layout())?)
     };
     Ok((rendered, gate))
 }
@@ -594,7 +684,7 @@ fn diff_output(
     use model::diff::DiffReport;
     let (base_image, mut base) = load_report(baseline, config, false)?;
     let (new_image, mut new) = load_report(candidate, config, options.has_thresholds())?;
-    let sort = config.sort.unwrap_or(SortKey::FmaDelta);
+    let sort = config.diff_sort();
     let mut diff = DiffReport::compare(&base, &new);
     diff.sort(sort)?;
     if config.mca {
@@ -612,11 +702,9 @@ fn diff_output(
         options,
     );
     let rendered = if options.json {
-        serde_json::to_string_pretty(&diff)
-            .map_err(|e| format!("JSON serialization failed: {e}"))?
-            + "\n"
+        render::render_json_value(&diff)?
     } else {
-        render::render_diff(&diff, config)?
+        options.text(render::diff_document(&diff, config, options.layout()))
     };
     Ok((rendered, gate))
 }
@@ -628,8 +716,7 @@ fn audit_output(path: &Path, config: &AuditConfig) -> Result<String, String> {
 
 fn run_audit(path: &Path, config: &AuditConfig, options: &OutputOptions) -> Result<(), String> {
     let (rendered, gate) = audit_output_with_options(path, config, options)?;
-    print!("{rendered}");
-    gate
+    presentation::write_output(std::io::stdout().lock(), &rendered, gate)
 }
 
 #[cfg(test)]
@@ -761,6 +848,9 @@ mod tests {
         };
         let options = OutputOptions {
             json: true,
+            color: ColorChoice::Always,
+            width: Some(22),
+            expanded: true,
             max_unfused: Some(0),
             max_hazards: Some(0),
             ..Default::default()
@@ -829,6 +919,36 @@ mod tests {
         }
         std::fs::write(&baseline.0, snippet).unwrap();
         assert!(invoke(true, Some("--fail-on-unfused")).is_ok());
+    }
+
+    #[test]
+    fn presentation_flags_parse_and_validate_independently_of_analysis() {
+        let parse =
+            |args: &[&str]| parse_cli(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>());
+        let (_, config, options) = parse(&[
+            "sample.asm",
+            "--color=always",
+            "--width",
+            "60",
+            "--expanded",
+        ])
+        .unwrap();
+        assert_eq!(config, AuditConfig::default());
+        assert_eq!(options.color, ColorChoice::Always);
+        assert_eq!(options.width, Some(60));
+        assert!(options.expanded);
+        let (_, _, options) = parse(&["sample.asm", "--color", "never", "--width=32"]).unwrap();
+        assert_eq!(options.color, ColorChoice::Never);
+        assert_eq!(options.width, Some(32));
+        for flag in [
+            "--color",
+            "--color=bad",
+            "--width",
+            "--width=0",
+            "--width=-1",
+        ] {
+            assert!(parse(&["sample.asm", flag]).is_err(), "{flag}");
+        }
     }
 
     #[test]
