@@ -773,7 +773,62 @@ pub(crate) fn discover_llvm_mca(explicit: Option<&Path>) -> Result<PathBuf, Stri
     )
 }
 
-fn run(tool: &Path, mcpu: &str, regions: &[McaRegion], mode: &[&str]) -> Result<String, String> {
+#[derive(Debug)]
+enum RunError {
+    Global(String),
+    Region(String),
+}
+
+impl RunError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Global(message) | Self::Region(message) => message,
+        }
+    }
+}
+
+// CPU and model diagnostics are global even when LLVM exits successfully or
+// also reports a source-level diagnostic. Unknown process diagnostics are
+// global rather than guessing that retrying smaller input can resolve them.
+fn diagnostic_error(diagnostics: &str, message: String) -> RunError {
+    let lower = diagnostics.to_ascii_lowercase();
+    let global = [
+        "not a recognized processor",
+        "unknown cpu",
+        "invalid cpu",
+        "unsupported cpu",
+        "unknown target",
+        "unable to get target",
+        "unable to find target",
+        "unable to find instruction-level scheduling information",
+        "no scheduling model",
+        "no scheduling information",
+        "unknown command line argument",
+        "unknown argument",
+        "unrecognized option",
+    ];
+    if global.iter().any(|pattern| lower.contains(pattern)) {
+        return RunError::Global(message);
+    }
+    let region = [
+        "<stdin>:",
+        "unsupported instruction",
+        "instruction is unsupported",
+        "invalid instruction",
+        "invalid operand for instruction",
+        "unrecognized instruction mnemonic",
+        "no assembly instructions found",
+        "no instructions found",
+        "empty code region",
+    ];
+    if region.iter().any(|pattern| lower.contains(pattern)) {
+        RunError::Region(message)
+    } else {
+        RunError::Global(message)
+    }
+}
+
+fn run(tool: &Path, mcpu: &str, regions: &[McaRegion], mode: &[&str]) -> Result<String, RunError> {
     let assembly = render_regions(regions);
     let mut child = Command::new(tool)
         .arg("-mtriple=x86_64-unknown-linux-gnu")
@@ -784,11 +839,16 @@ fn run(tool: &Path, mcpu: &str, regions: &[McaRegion], mode: &[&str]) -> Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to start llvm-mca ({}): {e}", tool.display()))?;
+        .map_err(|e| {
+            RunError::Global(format!(
+                "failed to start llvm-mca ({}): {e}",
+                tool.display()
+            ))
+        })?;
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("llvm-mca stdin unavailable".into());
+        return Err(RunError::Global("llvm-mca stdin unavailable".into()));
     };
     // Read stdout and stderr while writing stdin: large batches can otherwise
     // deadlock when both sides fill their respective pipe buffers.
@@ -797,27 +857,39 @@ fn run(tool: &Path, mcpu: &str, regions: &[McaRegion], mode: &[&str]) -> Result<
         let output = child.wait_with_output();
         (output, writer.join())
     });
-    let output = output.map_err(|e| format!("failed to wait for llvm-mca: {e}"))?;
+    let output =
+        output.map_err(|e| RunError::Global(format!("failed to wait for llvm-mca: {e}")))?;
+    let diagnostics = String::from_utf8(output.stderr)
+        .map_err(|e| RunError::Global(format!("llvm-mca diagnostics are not UTF-8: {e}")))?;
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| RunError::Global(format!("llvm-mca output is not UTF-8: {e}")))?;
+    written
+        .map_err(|_| RunError::Global("llvm-mca stdin writer failed".into()))?
+        .map_err(|e| {
+            RunError::Global(format!(
+                "failed to write llvm-mca input: {e}; {}",
+                diagnostics.trim()
+            ))
+        })?;
     if !output.status.success() {
-        return Err(format!(
-            "llvm-mca failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+        return Err(diagnostic_error(
+            &diagnostics,
+            format!(
+                "llvm-mca failed ({}): {}",
+                output.status,
+                diagnostics.trim()
+            ),
         ));
     }
-    written
-        .map_err(|_| "llvm-mca stdin writer failed".to_string())?
-        .map_err(|e| format!("failed to write llvm-mca input: {e}"))?;
     // LLVM can exit zero after assembler errors and skip unsupported
     // instructions. Fail closed rather than report partial simulation results.
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
     if !diagnostics.trim().is_empty() {
-        return Err(format!(
-            "llvm-mca reported diagnostics: {}",
-            diagnostics.trim()
+        return Err(diagnostic_error(
+            &diagnostics,
+            format!("llvm-mca reported diagnostics: {}", diagnostics.trim()),
         ));
     }
-    String::from_utf8(output.stdout).map_err(|e| format!("llvm-mca output is not UTF-8: {e}"))
+    Ok(stdout)
 }
 
 #[derive(Deserialize)]
@@ -866,28 +938,28 @@ struct JsonResource {
     resource_usage: f64,
 }
 
-fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetrics>, String> {
-    let report: JsonReport =
-        serde_json::from_str(text).map_err(|e| format!("invalid llvm-mca JSON: {e}"))?;
+fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetrics>, RunError> {
+    let report: JsonReport = serde_json::from_str(text)
+        .map_err(|e| RunError::Global(format!("invalid llvm-mca JSON: {e}")))?;
     if report.code_regions.len() != counts.len() {
-        return Err(format!(
+        return Err(RunError::Region(format!(
             "llvm-mca returned {} regions; expected {}",
             report.code_regions.len(),
             counts.len()
-        ));
+        )));
     }
     report.code_regions.into_iter().zip(counts).enumerate().map(|(id, (region, &count))| {
         let expected = format!("region{id}");
         if region.name != expected {
-            return Err(format!("llvm-mca region mismatch: expected {expected}, got {}", region.name));
+            return Err(RunError::Region(format!("llvm-mca region mismatch: expected {expected}, got {}", region.name)));
         }
         let n = region.instructions.len();
         if n == 0 || n != count {
-            return Err(format!("llvm-mca returned an invalid instruction count for {expected}: {n} (emitted {count})"));
+            return Err(RunError::Region(format!("llvm-mca returned an invalid instruction count for {expected}: {n} (emitted {count})")));
         }
         let summary = region.summary_view;
         if !summary.ipc.is_finite() || summary.ipc < 0.0 || !summary.block_rthroughput.is_finite() || summary.block_rthroughput < 0.0 {
-            return Err(format!("invalid llvm-mca summary metrics for {expected}"));
+            return Err(RunError::Region(format!("invalid llvm-mca summary metrics for {expected}")));
         }
         let mut top: Option<(usize, f64)> = None;
         let mut positive_individual = false;
@@ -895,7 +967,7 @@ fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetr
             if resource.instruction_index > n || resource.resource_index >= report.target_info.resources.len()
                 || !resource.resource_usage.is_finite() || resource.resource_usage < 0.0
             {
-                return Err(format!("invalid llvm-mca resource pressure for {expected}"));
+                return Err(RunError::Region(format!("invalid llvm-mca resource pressure for {expected}")));
             }
             // Index N is the aggregate pressure over the complete region,
             // not the per-instruction entries 0..N-1.
@@ -908,7 +980,7 @@ fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetr
             }
         }
         if positive_individual && top.is_none() {
-            return Err(format!("llvm-mca omitted aggregate resource pressure for {expected}"));
+            return Err(RunError::Region(format!("llvm-mca omitted aggregate resource pressure for {expected}")));
         }
         Ok(McaMetrics {
             mcpu: mcpu.to_owned(),
@@ -920,18 +992,61 @@ fn parse_summary(text: &str, mcpu: &str, counts: &[usize]) -> Result<Vec<McaMetr
     }).collect()
 }
 
-/// Analyze all selected functions in one process. Results match input order.
+// Retry only a failed slice, splitting it into two disjoint contiguous
+// slices. Region labels are local to each process; strict parsing verifies
+// their order/count before any results are appended to the original order.
+fn isolate_summary(
+    regions: &[McaRegion],
+    attempt: &mut impl FnMut(&[McaRegion]) -> Result<Vec<McaMetrics>, RunError>,
+    results: &mut Vec<Result<McaMetrics, String>>,
+) -> Result<(), String> {
+    if regions.is_empty() {
+        return Ok(());
+    }
+    let outcome = attempt(regions).and_then(|metrics| {
+        if metrics.len() == regions.len() {
+            Ok(metrics)
+        } else {
+            Err(RunError::Region(format!(
+                "llvm-mca returned {} regions; expected {}",
+                metrics.len(),
+                regions.len()
+            )))
+        }
+    });
+    match outcome {
+        Ok(metrics) => results.extend(metrics.into_iter().map(Ok)),
+        Err(RunError::Global(message)) => return Err(message),
+        Err(RunError::Region(message)) if regions.len() == 1 => results.push(Err(message)),
+        Err(RunError::Region(_)) => {
+            let (left, right) = regions.split_at(regions.len() / 2);
+            isolate_summary(left, attempt, results)?;
+            isolate_summary(right, attempt, results)?;
+        }
+    }
+    Ok(())
+}
+
+/// Analyze all selected regions in one process on the successful path.
+/// Isolate regional failures by bisection (at most 2N-1 attempts).
+/// Each result corresponds to the original region at the same index.
+/// Global tool/contract failures abort the whole operation.
 pub(crate) fn run_summary(
     tool: &Path,
     mcpu: &str,
     regions: &[McaRegion],
-) -> Result<Vec<McaMetrics>, String> {
-    if regions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let counts: Vec<_> = regions.iter().map(McaRegion::instruction_count).collect();
-    let output = run(tool, mcpu, regions, &["-json"])?;
-    parse_summary(&output, mcpu, &counts)
+) -> Result<Vec<Result<McaMetrics, String>>, String> {
+    let mut results = Vec::with_capacity(regions.len());
+    isolate_summary(
+        regions,
+        &mut |slice| {
+            let counts: Vec<_> = slice.iter().map(McaRegion::instruction_count).collect();
+            let output = run(tool, mcpu, slice, &["-json"])?;
+            parse_summary(&output, mcpu, &counts)
+        },
+        &mut results,
+    )?;
+    Ok(results)
 }
 
 pub(crate) fn run_detail(tool: &Path, mcpu: &str, region: &McaRegion) -> Result<String, String> {
@@ -940,7 +1055,8 @@ pub(crate) fn run_detail(tool: &Path, mcpu: &str, region: &McaRegion) -> Result<
         mcpu,
         std::slice::from_ref(region),
         &["-bottleneck-analysis", "-timeline"],
-    )?;
+    )
+    .map_err(RunError::into_message)?;
     if output.trim().is_empty() {
         return Err("llvm-mca returned no detail output".into());
     }
@@ -1191,18 +1307,31 @@ mod tests {
 
     #[test]
     fn rejects_missing_misordered_partial_and_malformed_results() {
-        assert!(parse_summary("{}", "znver2", &[2]).is_err());
-        assert!(parse_summary(&mocked_json(vec![]), "znver2", &[2]).is_err());
-        assert!(
+        assert!(matches!(
+            parse_summary("{}", "znver2", &[2]),
+            Err(RunError::Global(_))
+        ));
+        assert!(matches!(
+            parse_summary("{", "znver2", &[2]),
+            Err(RunError::Global(_))
+        ));
+        assert!(matches!(
+            parse_summary(&mocked_json(vec![]), "znver2", &[2]),
+            Err(RunError::Region(_))
+        ));
+        assert!(matches!(
             parse_summary(
                 &mocked_json(vec![mocked_region("region1"), mocked_region("region0")]),
                 "znver2",
                 &[2, 2]
-            )
-            .is_err()
-        );
+            ),
+            Err(RunError::Region(_))
+        ));
         let complete = mocked_json(vec![mocked_region("region0")]);
-        assert!(parse_summary(&complete, "znver2", &[3]).is_err());
+        assert!(matches!(
+            parse_summary(&complete, "znver2", &[3]),
+            Err(RunError::Region(_))
+        ));
         let mut empty = mocked_region("region0");
         empty["Instructions"] = json!([]);
         assert!(parse_summary(&mocked_json(vec![empty]), "znver2", &[2]).is_err());
@@ -1215,7 +1344,207 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .truncate(1);
-        assert!(parse_summary(&mocked_json(vec![no_aggregate]), "znver2", &[2]).is_err());
+        assert!(matches!(
+            parse_summary(&mocked_json(vec![no_aggregate]), "znver2", &[2]),
+            Err(RunError::Region(_))
+        ));
+        let mut wrong_schema = mocked_region("region0");
+        wrong_schema["SummaryView"]["IPC"] = json!("2.5");
+        assert!(matches!(
+            parse_summary(&mocked_json(vec![wrong_schema]), "znver2", &[2]),
+            Err(RunError::Global(_))
+        ));
+    }
+
+    #[test]
+    fn diagnostics_distinguish_global_failures_from_region_errors() {
+        for diagnostic in [
+            "'invalid-test-cpu' is not a recognized processor for this target (ignoring processor)",
+            "error: unable to find instruction-level scheduling information for target triple",
+            "llvm-mca: Unknown command line argument '-bad-option'",
+            "error: unknown target",
+            "unexpected tool failure",
+            "",
+            "error: unknown CPU\n<stdin>:2:3: error: invalid instruction",
+        ] {
+            assert!(matches!(
+                diagnostic_error(diagnostic, diagnostic.into()),
+                RunError::Global(message) if message == diagnostic
+            ));
+        }
+        for diagnostic in [
+            "<stdin>:2:3: error: invalid operand for instruction",
+            "warning: found an unsupported instruction in the input assembly sequence.",
+            "error: no assembly instructions found.",
+        ] {
+            assert!(matches!(
+                diagnostic_error(diagnostic, diagnostic.into()),
+                RunError::Region(message) if message == diagnostic
+            ));
+        }
+    }
+
+    fn fixture_regions(n: usize) -> Vec<McaRegion> {
+        (0..n)
+            .map(|index| {
+                let mut region =
+                    select_region(&span(&[0x0f, 0x58, 0xc1, 0x0f, 0x59, 0xc2, 0xc3])).unwrap();
+                region.start_va = BASE + index as u64;
+                region
+            })
+            .collect()
+    }
+
+    fn fixture_metrics(slice: &[McaRegion]) -> Result<Vec<McaMetrics>, RunError> {
+        let rows = slice
+            .iter()
+            .enumerate()
+            .map(|(index, region)| {
+                let mut row = mocked_region(&format!("region{index}"));
+                // Equal instruction counts but different measurements test
+                // original identity rather than accidentally matching by size.
+                row["SummaryView"]["IPC"] = json!(region.start_va - BASE + 1);
+                row
+            })
+            .collect();
+        let counts: Vec<_> = slice.iter().map(McaRegion::instruction_count).collect();
+        parse_summary(&mocked_json(rows), "znver2", &counts)
+    }
+
+    #[test]
+    fn isolation_preserves_order_and_never_reruns_successful_slices() {
+        let regions = fixture_regions(5);
+        for failures in [vec![], vec![0], vec![2], vec![4], vec![0, 1, 2, 3, 4]] {
+            let mut attempts = Vec::new();
+            let mut successes = Vec::new();
+            let mut results = Vec::new();
+            isolate_summary(
+                &regions,
+                &mut |slice| {
+                    let ids: Vec<_> = slice.iter().map(|region| region.start_va - BASE).collect();
+                    attempts.push(ids.clone());
+                    if ids.iter().any(|id| failures.contains(id)) {
+                        Err(RunError::Region(format!("failed regions {ids:?}")))
+                    } else {
+                        successes.extend(ids);
+                        fixture_metrics(slice)
+                    }
+                },
+                &mut results,
+            )
+            .unwrap();
+            assert_eq!(results.len(), regions.len());
+            assert!(attempts.len() < 2 * regions.len());
+            assert_eq!(
+                successes,
+                (0..regions.len() as u64)
+                    .filter(|id| !failures.contains(id))
+                    .collect::<Vec<_>>()
+            );
+            for (index, result) in results.into_iter().enumerate() {
+                if failures.contains(&(index as u64)) {
+                    assert_eq!(result.unwrap_err(), format!("failed regions [{index}]"));
+                } else {
+                    assert_eq!(result.unwrap().ipc, index as f64 + 1.0);
+                }
+            }
+            match failures.as_slice() {
+                [] => assert_eq!(attempts, [vec![0, 1, 2, 3, 4]]),
+                [2] => assert_eq!(
+                    attempts,
+                    [
+                        vec![0, 1, 2, 3, 4],
+                        vec![0, 1],
+                        vec![2, 3, 4],
+                        vec![2],
+                        vec![3, 4]
+                    ]
+                ),
+                [0, 1, 2, 3, 4] => assert_eq!(attempts.len(), 9),
+                _ => {}
+            }
+        }
+        isolate_summary(
+            &[],
+            &mut |_| panic!("empty selections must not invoke the runner"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn isolation_retries_bad_counts_and_names_but_aborts_global_errors() {
+        let regions = fixture_regions(3);
+        for malformed_count in [false, true] {
+            let mut results = Vec::new();
+            let mut attempts = 0;
+            isolate_summary(
+                &regions,
+                &mut |slice| {
+                    attempts += 1;
+                    if slice.len() > 1 {
+                        if malformed_count {
+                            return Ok(Vec::new());
+                        }
+                        let rows = slice.iter().map(|_| mocked_region("wrong-name")).collect();
+                        let counts = vec![2; slice.len()];
+                        return parse_summary(&mocked_json(rows), "znver2", &counts);
+                    }
+                    fixture_metrics(slice)
+                },
+                &mut results,
+            )
+            .unwrap();
+            assert_eq!(attempts, 5);
+            assert_eq!(
+                results
+                    .into_iter()
+                    .map(|r| r.unwrap().ipc)
+                    .collect::<Vec<_>>(),
+                [1.0, 2.0, 3.0]
+            );
+        }
+        for global_message in [
+            "invalid CPU",
+            "pipe failed",
+            "invalid UTF-8",
+            "invalid JSON schema",
+        ] {
+            let mut attempts = 0;
+            let mut results = Vec::new();
+            let err = isolate_summary(
+                &regions,
+                &mut |_| {
+                    attempts += 1;
+                    Err(RunError::Global(global_message.into()))
+                },
+                &mut results,
+            )
+            .unwrap_err();
+            assert_eq!(err, global_message);
+            assert_eq!(attempts, 1);
+            assert!(results.is_empty());
+        }
+        // A global error in a retry aborts immediately, even after another
+        // subtree succeeded; no subsequent subtree can be trusted.
+        let mut attempts = 0;
+        let err = isolate_summary(
+            &regions,
+            &mut |slice| {
+                attempts += 1;
+                if slice.len() == 3 {
+                    Err(RunError::Region("initial batch failed".into()))
+                } else if slice[0].start_va == BASE {
+                    fixture_metrics(slice)
+                } else {
+                    Err(RunError::Global("global retry failure".into()))
+                }
+            },
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "global retry failure");
+        assert_eq!(attempts, 3);
     }
 
     #[test]
@@ -1256,12 +1585,64 @@ mod tests {
         ];
         let metrics = run_summary(&tool, "znver2", &regions).unwrap();
         assert_eq!(metrics.len(), 2);
-        assert!(
-            metrics
-                .iter()
-                .all(|m| m.ipc > 0.0 && m.total_uops > 0 && m.bottleneck.is_some())
-        );
+        assert!(metrics.iter().all(|m| {
+            m.as_ref()
+                .is_ok_and(|m| m.ipc > 0.0 && m.total_uops > 0 && m.bottleneck.is_some())
+        }));
         let detail = run_detail(&tool, "znver2", &regions[0]).unwrap();
         assert!(detail.contains("Timeline view"), "{detail}");
+    }
+
+    #[test]
+    #[ignore = "requires an installed llvm-mca"]
+    fn real_llvm_isolates_unsupported_region_and_rejects_unknown_cpu() {
+        let tool = discover_llvm_mca(None).unwrap();
+        let good = select_region(&span(&[0x0f, 0x58, 0xc1, 0xc3])).unwrap();
+        let other = select_region(&span(&[0x0f, 0x59, 0xc1, 0x0f, 0x59, 0xc2, 0xc3])).unwrap();
+        // LLVM versions differ in the set of unsupported instructions. Find
+        // a genuinely failing decoded region, never manufacture a failure.
+        // Include valid arithmetic so the unsupported operation can produce
+        // diagnostic/partial output instead of an empty selection.
+        let bad = [
+            &[0x0f, 0xa2][..],                     // cpuid
+            &[0x0f, 0xae, 0x20],                   // xsave [rax]
+            &[0x0f, 0xae, 0x28],                   // xrstor [rax]
+            &[0x0f, 0x30],                         // wrmsr
+            &[0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1], // vaddps zmm0,zmm0,zmm1
+        ]
+        .into_iter()
+        .find_map(|bytes| {
+            let code = [&[0x0f, 0x58, 0xc1][..], bytes, &[0xc3]].concat();
+            let region = select_region(&span(&code)).unwrap();
+            if region.instruction_count() != 2 {
+                return None;
+            }
+            let mut outcomes = run_summary(&tool, "znver2", std::slice::from_ref(&region)).unwrap();
+            match outcomes.pop().unwrap() {
+                Ok(_) => None,
+                Err(reason) => {
+                    eprintln!("LLVM unsupported-region fixture {bytes:02x?}: {reason}");
+                    Some(region)
+                }
+            }
+        })
+        .expect("installed LLVM must reject at least one decoded unsupported-region fixture");
+        let baseline = run_summary(&tool, "znver2", std::slice::from_ref(&good))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let other_baseline = run_summary(&tool, "znver2", std::slice::from_ref(&other))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let regions = [good, bad, other];
+        let results = run_summary(&tool, "znver2", &regions).unwrap();
+        assert_eq!(results.len(), regions.len());
+        assert_eq!(results[0].as_ref().unwrap(), &baseline);
+        assert!(results[1].is_err(), "{results:?}");
+        assert_eq!(results[2].as_ref().unwrap(), &other_baseline);
+        assert!(run_summary(&tool, "cargo-fma-invalid-test-cpu", &regions).is_err());
     }
 }

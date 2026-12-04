@@ -188,6 +188,13 @@ fn render_matrix(
             format_args!(" | {:>cell_width$}", "TOTAL"),
         );
         let _ = out.write_char('\n');
+        // Match the visible width of the header, without extra table cells.
+        // The narrow stacked representation has no shared column header.
+        out.span(
+            Style::Muted,
+            None,
+            format_args!("  {}\n", "-".repeat(17 + cell_width * (columns.len() + 1))),
+        );
         for (label, counts, total) in rows {
             out.span(Style::Label, None, format_args!("  {label:<12}"));
             let _ = out.write_str(" |");
@@ -628,6 +635,7 @@ fn render_top<'a>(
     selection: &FunctionFilter<'_>,
     limit: usize,
     layout: Layout,
+    failures: &BTreeMap<u64, String>,
 ) -> Result<(), String> {
     let mut ranked = rank_selected(report, config, selection);
     let matched = ranked.len();
@@ -695,7 +703,14 @@ fn render_top<'a>(
         let pressure = config
             .pressure
             .then(|| pressure_cells(function.pressure.as_ref(), s, report.abi));
-        let mca = config.mca.then(|| mca_cells(function, config, target));
+        let mca = config.mca.then(|| {
+            mca_cells(
+                function,
+                config,
+                target,
+                failures.contains_key(&function.start_va),
+            )
+        });
         table.row(
             out,
             Some(i + 1),
@@ -717,7 +732,11 @@ fn mca_cells<'a>(
     function: &'a FunctionReport,
     config: &'a AuditConfig,
     target: Option<FunctionTarget<'a>>,
+    failed: bool,
 ) -> [Cell<'a, 'a>; 3] {
+    if failed {
+        return std::array::from_fn(|_| Cell::new("ERR", Style::Warning));
+    }
     let Some(metrics) = function.mca.as_ref().filter(|m| m.mcpu == config.mcpu) else {
         return std::array::from_fn(|_| Cell::new("N/A", Style::Muted));
     };
@@ -727,7 +746,7 @@ fn mca_cells<'a>(
     });
     [
         Cell::new(format!("{:.2}", metrics.ipc), Style::Emphasis).with_action(action),
-        Cell::new(format!("{:.2}", metrics.block_rthroughput), Style::Plain).with_action(action),
+        Cell::new(format!("{:.1}", metrics.block_rthroughput), Style::Plain).with_action(action),
         Cell::new(
             safe_inline(metrics.bottleneck.as_deref().unwrap_or("N/A")),
             Style::Plain,
@@ -906,7 +925,7 @@ fn report_heading(out: &mut Document<'_>, layout: Layout, subject: &str, detail:
 /// Render the inspector's typed roles directly. Only the producer determines
 /// which text represents an annotation; symbol and diagnostic text cannot
 /// masquerade as an instruction tag.
-pub(super) fn inspection_document(document: &InspectDocument) -> Document<'static> {
+pub(super) fn inspection_document<'a>(document: &InspectDocument) -> Document<'a> {
     let mut out = Document::default();
     for (role, text) in document.spans() {
         let style = match role {
@@ -958,6 +977,16 @@ pub(super) fn report_document<'a>(
     report: &'a AuditReport,
     config: &'a AuditConfig,
     layout: Layout,
+) -> Result<Document<'a>, String> {
+    report_document_with_mca_failures(report, config, layout, &BTreeMap::new())
+}
+
+/// Attempted MCA regions that failed are keyed by this image's exact start VA.
+pub(crate) fn report_document_with_mca_failures<'a>(
+    report: &'a AuditReport,
+    config: &'a AuditConfig,
+    layout: Layout,
+    failures: &BTreeMap<u64, String>,
 ) -> Result<Document<'a>, String> {
     let selection = FunctionFilter::new(config)?;
     let selected = selected_stats(report, &selection);
@@ -1040,6 +1069,9 @@ pub(super) fn report_document<'a>(
             continue;
         };
         let count = stats.simd.sum(&row);
+        if active && count == 0 && matches!(SimdWidth::ALL[i], SimdWidth::W512 | SimdWidth::Mask) {
+            continue;
+        }
         summary_metric(
             &mut out,
             layout,
@@ -1049,12 +1081,22 @@ pub(super) fn report_document<'a>(
         );
         if layout.expanded {
             for axis in [MatrixAxis::Op, MatrixAxis::Mem, MatrixAxis::Enc] {
+                if axis == MatrixAxis::Op && SimdWidth::ALL[i] == SimdWidth::Mask {
+                    continue;
+                }
                 let detail = labels(axis)
                     .iter()
                     .enumerate()
-                    .map(|(j, name)| format!("{name}={}", axis_count(&stats.simd, row, axis, j)))
+                    .filter_map(|(j, name)| {
+                        let bucket = restrict(row, axis, j)?;
+                        let count = stats.simd.sum(&bucket);
+                        (axis != MatrixAxis::Op || count != 0).then(|| format!("{name}={count}"))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
+                if detail.is_empty() {
+                    continue;
+                }
                 out.wrapped_line(
                     Style::Muted,
                     layout.width,
@@ -1241,7 +1283,9 @@ pub(super) fn report_document<'a>(
         render_by_crate(&mut out, report, &selection, layout);
     }
     if let Some(limit) = top {
-        render_top(&mut out, report, config, &selection, limit, layout)?;
+        render_top(
+            &mut out, report, config, &selection, limit, layout, failures,
+        )?;
     }
     Ok(out)
 }
@@ -1371,6 +1415,18 @@ pub(super) fn diff_document<'a>(
     report: &'a DiffReport,
     config: &'a AuditConfig,
     layout: Layout,
+) -> Document<'a> {
+    diff_document_with_mca_failures(report, config, layout, &BTreeMap::new(), &BTreeMap::new())
+}
+
+/// Failure addresses belong to their respective images, never to the pair's
+/// rank or the other side's address space.
+pub(crate) fn diff_document_with_mca_failures<'a>(
+    report: &'a DiffReport,
+    config: &'a AuditConfig,
+    layout: Layout,
+    baseline_failures: &BTreeMap<u64, String>,
+    candidate_failures: &BTreeMap<u64, String>,
 ) -> Document<'a> {
     let mut out = Document::default();
     let d = &report.summary;
@@ -1525,26 +1581,33 @@ pub(super) fn diff_document<'a>(
             MatchTier::Anchor => Style::Warning,
             MatchTier::CfgConst => Style::Label,
         };
-        let ipc = pair.ipc.map_or_else(
-            || Cell::new("N/A", Style::Muted),
-            |v| {
-                Cell::new(
-                    format!("{:+.2}", v.delta),
-                    delta_style(
-                        v.delta
-                            .partial_cmp(&0.0)
-                            .unwrap_or(std::cmp::Ordering::Equal),
-                        true,
-                    ),
-                )
-                .with_action(target.filter(|_| config.mca).map(|function| {
-                    ActionTarget::McaDetail {
-                        function,
-                        mcpu: &config.mcpu,
-                    }
-                }))
-            },
-        );
+        let failed = config.mca
+            && (baseline_failures.contains_key(&pair.baseline.start_va)
+                || candidate_failures.contains_key(&pair.candidate.start_va));
+        let ipc = if failed {
+            Cell::new("ERR", Style::Warning)
+        } else {
+            pair.ipc.map_or_else(
+                || Cell::new("N/A", Style::Muted),
+                |v| {
+                    Cell::new(
+                        format!("{:+.2}", v.delta),
+                        delta_style(
+                            v.delta
+                                .partial_cmp(&0.0)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                            true,
+                        ),
+                    )
+                    .with_action(target.filter(|_| config.mca).map(
+                        |function| ActionTarget::McaDetail {
+                            function,
+                            mcpu: &config.mcpu,
+                        },
+                    ))
+                },
+            )
+        };
         let cells = [
             Cell::new(pair.tier.tag(), tier),
             count_delta(Some(pair.insns), false),
@@ -1960,11 +2023,10 @@ mod tests {
             .unwrap()
             .into_text(false);
         assert!(out.contains("matched 3 (30.000% of binary)"));
-        assert!(
-            out.contains(
-                "2 (66.67% of filt | 20.000% of all)\n    op: fp=2, int=0, logic=0, zero=0"
-            )
-        );
+        assert!(out.contains("2 (66.67% of filt | 20.000% of all)\n    op: fp=2\n"));
+        assert!(!out.contains(", int=0"));
+        assert!(!out.contains("512-bit (zmm)"));
+        assert!(!out.contains("Opmask (k0-k7)"));
         assert!(out.contains("Packed:Scalar = 2:1 (2.00:1) | lane-weighted ops=7"));
         assert_eq!(
             percentages(0, 0, 0, true),
@@ -2027,6 +2089,127 @@ mod tests {
         let out = out.into_text(false);
         assert!(out.contains("128          |           1 |            1"));
         assert!(!out.contains("zero"));
+    }
+
+    #[test]
+    fn matrix_divider_matches_table_width_and_is_absent_in_stacked_mode() {
+        let report = fixture();
+        let axes = [
+            MatrixAxis::Width,
+            MatrixAxis::Op,
+            MatrixAxis::Mem,
+            MatrixAxis::Enc,
+        ];
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        let mut saw_table = false;
+        let mut saw_stacked = false;
+        for filter in [
+            FilterSpec::default(),
+            FilterSpec::default()
+                .with_op(OpClass::FpArith)
+                .with_mem(MemMode::RegOnly),
+        ] {
+            for a in axes {
+                for b in axes {
+                    if a == b {
+                        continue;
+                    }
+                    for width in [40, 80, 120] {
+                        let document = || {
+                            let mut out = Document::default();
+                            render_matrix(
+                                &mut out,
+                                &report.stats.simd,
+                                filter,
+                                (a, b),
+                                filter.is_active(),
+                                Layout::from_widths(Some(width), None, None, false),
+                            )
+                            .unwrap();
+                            out
+                        };
+                        let plain = document().into_text(false);
+                        assert_eq!(sgr.replace_all(&document().into_text(true), ""), plain);
+                        assert!(
+                            plain.lines().all(|line| text_width(line) <= width),
+                            "{plain}"
+                        );
+                        let lines: Vec<_> = plain.lines().collect();
+                        let is_divider = |line: &str| {
+                            let line = line.trim();
+                            !line.is_empty() && line.bytes().all(|byte| byte == b'-')
+                        };
+                        let expected = report.stats.simd.sum(&filter);
+                        let sum: u64 = if let Some(header) =
+                            lines.iter().position(|line| line.ends_with("TOTAL"))
+                        {
+                            saw_table = true;
+                            assert!(is_divider(lines[header + 1]), "{plain}");
+                            assert_eq!(lines[header].len(), lines[header + 1].len());
+                            let pipes = |line: &str| {
+                                line.match_indices('|').map(|(i, _)| i).collect::<Vec<_>>()
+                            };
+                            let header_pipes = pipes(lines[header]);
+                            lines[header + 2..]
+                                .iter()
+                                .map(|line| {
+                                    assert_eq!(pipes(line), header_pipes, "{plain}");
+                                    let cells: Vec<_> = line.split('|').collect();
+                                    let row: u64 = cells[1]
+                                        .split_whitespace()
+                                        .map(|value| value.parse::<u64>().unwrap())
+                                        .sum();
+                                    assert_eq!(row, cells[2].trim().parse::<u64>().unwrap());
+                                    row
+                                })
+                                .sum()
+                        } else {
+                            saw_stacked = true;
+                            assert!(!lines.iter().any(|line| is_divider(line)), "{plain}");
+                            lines
+                                .iter()
+                                .filter_map(|line| line.split_once("TOTAL="))
+                                .map(|(_, total)| total.parse::<u64>().unwrap())
+                                .sum()
+                        };
+                        assert_eq!(sum, expected, "{plain}");
+                    }
+                }
+            }
+        }
+        assert!(saw_table && saw_stacked);
+    }
+
+    #[test]
+    fn expanded_width_details_keep_only_relevant_operation_buckets() {
+        let mut report = fixture();
+        report.stats.record_instruction(
+            IsaGen::V4,
+            Some(SimdInstruction {
+                width: SimdWidth::Mask,
+                op: OpClass::Logic,
+                mem: MemMode::RegOnly,
+                enc: Encoding::Evex,
+                precision: None,
+            }),
+        );
+        let expanded = report_document(
+            &report,
+            &AuditConfig::default(),
+            Layout::from_widths(Some(120), None, None, true),
+        )
+        .unwrap()
+        .into_text(false);
+        assert!(expanded.contains("op: fp=2, zero=1"));
+        let mask = expanded
+            .split_once("Opmask (k0-k7)")
+            .unwrap()
+            .1
+            .split_once("Diagnostics")
+            .unwrap()
+            .0;
+        assert!(!mask.contains("op:"), "{mask}");
+        assert!(mask.contains("evex=1"), "{mask}");
     }
     #[test]
     fn symbols_and_crate_prefix_filter_before_aggregation() {
@@ -2180,12 +2363,158 @@ mod tests {
                 .map(str::trim)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(mca_columns("beta"), ["FPU0", "1.50", "2.25"], "{out}");
+        assert_eq!(mca_columns("beta"), ["FPU0", "1.5", "2.25"], "{out}");
         assert_eq!(mca_columns("alpha"), ["N/A", "N/A", "N/A"], "{out}");
         assert!(!out.contains("--inspect 0x20"), "{out}");
         let b = out.find("--inspect 0x10").unwrap();
         let a = out.find("--inspect 0x0").unwrap();
         assert!(b < a, "{out}");
+    }
+
+    #[test]
+    fn failed_mca_cells_are_warnings_without_actions_and_other_rows_survive() {
+        let mut report = ranking_fixture();
+        report.binary = "sample.asm".into();
+        report.image_base = 0x1000;
+        for (index, function) in report.functions.iter_mut().enumerate() {
+            function.start_va = 0x1010 + index as u64 * 0x10;
+        }
+        let metrics = super::super::model::McaMetrics {
+            mcpu: "znver2".into(),
+            ipc: 2.25,
+            block_rthroughput: 1.5,
+            total_uops: 30,
+            bottleneck: Some("FPU0".into()),
+        };
+        // Even stale metrics must never override an explicitly failed attempt.
+        report.functions[0].mca = Some(metrics.clone());
+        report.functions[1].mca = Some(metrics);
+        let failures = BTreeMap::from([(0x1010, "region failed".into())]);
+        let config = AuditConfig {
+            top: Some(3),
+            mca: true,
+            ..Default::default()
+        };
+        let target = |rva| FunctionTarget {
+            binary: &report.binary,
+            rva,
+        };
+        let sgr = Regex::new(r"\x1b\[[0-9;]+m").unwrap();
+        for expanded in [false, true] {
+            let document = || {
+                report_document_with_mca_failures(
+                    &report,
+                    &config,
+                    Layout::from_widths(Some(140), None, None, expanded),
+                    &failures,
+                )
+                .unwrap()
+            };
+            let doc = document();
+            let errors: Vec<_> = doc.spans().filter(|span| span.text == "ERR").collect();
+            assert_eq!(errors.len(), 3);
+            assert!(
+                errors
+                    .iter()
+                    .all(|span| span.style == Style::Warning && span.action.is_none())
+            );
+            let available: Vec<_> = doc
+                .spans()
+                .filter_map(|span| match span.action {
+                    Some(ActionTarget::McaDetail { function, mcpu }) => {
+                        assert_eq!(function, target(0x20));
+                        assert_eq!(mcpu, "znver2");
+                        Some(span.text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(available, ["2.25", "1.5", "FPU0"]);
+            assert!(
+                doc.spans()
+                    .any(|span| span.action == Some(ActionTarget::Inspect(target(0x10))))
+            );
+            let plain = doc.into_text(false);
+            assert_eq!(plain.matches("N/A").count(), 3, "{plain}");
+            let colored = document().into_text(true);
+            assert_eq!(sgr.replace_all(&colored, ""), plain);
+        }
+    }
+
+    #[test]
+    fn diff_mca_failures_use_each_images_address_space() {
+        let mut baseline = ranking_fixture();
+        baseline.binary = "base.exe".into();
+        baseline.image_base = 0x1000;
+        for (index, function) in baseline.functions.iter_mut().enumerate() {
+            function.start_va = 0x1010 + index as u64 * 0x10;
+            function.mca = Some(super::super::model::McaMetrics {
+                mcpu: "znver2".into(),
+                ipc: 1.0,
+                block_rthroughput: 2.0,
+                total_uops: 20,
+                bottleneck: None,
+            });
+        }
+        let mut candidate = baseline.clone();
+        candidate.binary = "candidate.exe".into();
+        // Reorder the VAs across images so using the wrong side's address
+        // would mark the successful gamma pair as failed.
+        for (function, address) in candidate.functions.iter_mut().zip([0x1010, 0x1030, 0x1020]) {
+            function.start_va = address;
+            function.mca.as_mut().unwrap().ipc = 1.25;
+        }
+        let diff = DiffReport::compare(&baseline, &candidate);
+        assert_eq!(diff.pairs.len(), 3);
+        let config = AuditConfig {
+            diff: true,
+            mca: true,
+            top: Some(3),
+            ..Default::default()
+        };
+        let baseline_failures = BTreeMap::from([(0x1010, "baseline alpha failed".into())]);
+        let candidate_failures = BTreeMap::from([(0x1030, "candidate beta failed".into())]);
+        let document = || {
+            diff_document_with_mca_failures(
+                &diff,
+                &config,
+                Layout::from_widths(Some(140), None, None, false),
+                &baseline_failures,
+                &candidate_failures,
+            )
+        };
+        let doc = document();
+        let errors: Vec<_> = doc.spans().filter(|span| span.text == "ERR").collect();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors
+                .iter()
+                .all(|span| span.style == Style::Warning && span.action.is_none())
+        );
+        let metrics: Vec<_> = doc
+            .spans()
+            .filter(|span| matches!(span.action, Some(ActionTarget::McaDetail { .. })))
+            .collect();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].text, "+0.25");
+        assert_eq!(
+            metrics[0].action,
+            Some(ActionTarget::McaDetail {
+                function: FunctionTarget {
+                    binary: &candidate.binary,
+                    rva: 0x20,
+                },
+                mcpu: "znver2",
+            })
+        );
+        let plain = doc.into_text(false);
+        let colored = document().into_text(true);
+        assert_eq!(
+            Regex::new(r"\x1b\[[0-9;]+m")
+                .unwrap()
+                .replace_all(&colored, ""),
+            plain
+        );
     }
 
     fn ranked_names(out: &str) -> Vec<&str> {
