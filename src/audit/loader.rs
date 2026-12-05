@@ -317,9 +317,22 @@ fn pe_ranges(pe: &PeFile64<'_>) -> Result<Vec<(Range, u64)>, String> {
         return Ok(Vec::new());
     };
     let table = pe.section_table();
+    let (directory_rva, directory_size) = directory.address_range();
     let data = directory
         .data(pe.data(), &table)
         .map_err(|e| e.to_string())?;
+    let executable_range = |begin: u32, end: u32| {
+        begin < end
+            && table.iter().any(|section| {
+                section.characteristics.get(object::LittleEndian)
+                    & object::pe::IMAGE_SCN_MEM_EXECUTE
+                    != 0
+                    && section.contains_rva(begin)
+                    && section.contains_rva(end - 1)
+                    && section.pe_data_at(pe.data(), begin).is_some()
+                    && section.pe_data_at(pe.data(), end - 1).is_some()
+            })
+    };
     if data.len() % 12 != 0 {
         return Err("Invalid PE runtime function directory length".into());
     }
@@ -335,30 +348,101 @@ fn pe_ranges(pe: &PeFile64<'_>) -> Result<Vec<(Range, u64)>, String> {
         let mut current = (begin, end, unwind);
         let mut visited = BTreeSet::new();
         let mut fragments = vec![(begin, end)];
+        let mut parent = begin;
+        let mut complete_chain = true;
         loop {
-            if !visited.insert(current.2) || visited.len() > 256 {
+            // RUNTIME_FUNCTION_INDIRECT is a tagged RVA to another
+            // RUNTIME_FUNCTION, not an UNWIND_INFO address. It can appear in
+            // the chained record embedded in UNWIND_INFO (and in the table
+            // itself), so resolve it before interpreting the target.
+            let indirect = current.2 & 1 != 0;
+            let target = if indirect { current.2 & !1 } else { current.2 };
+            if !visited.insert((indirect, target)) || visited.len() > 256 {
                 return Err("Cyclic PE chained unwind info".into());
             }
-            let info = table
-                .pe_data_at(pe.data(), current.2)
-                .ok_or("Invalid PE unwind RVA")?;
-            let header = info.get(..4).ok_or("Truncated PE unwind header")?;
-            if header[0] >> 3 & 4 == 0 {
+
+            if indirect {
+                // RUNTIME_FUNCTION records are DWORD-aligned and 12 bytes
+                // long. The indirect RVA must identify an exact entry in the
+                // exception directory; do not reinterpret arbitrary bytes in
+                // another section as a parent record.
+                let Some(offset) = target.checked_sub(directory_rva) else {
+                    complete_chain = false;
+                    break;
+                };
+                let Some(end) = offset.checked_add(12) else {
+                    complete_chain = false;
+                    break;
+                };
+                if target & 3 != 0 || offset % 12 != 0 || end > directory_size {
+                    complete_chain = false;
+                    break;
+                }
+                let Some(parent_data) = data.get(offset as usize..) else {
+                    complete_chain = false;
+                    break;
+                };
+                let Some(indirect_parent) = runtime_function(parent_data) else {
+                    complete_chain = false;
+                    break;
+                };
+                if !executable_range(indirect_parent.0, indirect_parent.1) {
+                    complete_chain = false;
+                    break;
+                }
+                fragments.push((indirect_parent.0, indirect_parent.1));
+                current = indirect_parent;
+                parent = current.0;
+                continue;
+            }
+
+            // UNWIND_INFO is DWORD-aligned. Only versions 1 and 2 have the
+            // code-count semantics understood here. Unknown versions or
+            // reserved flag combinations must not be mistaken for CHAININFO:
+            // real binaries can contain opaque/rewritten records whose first
+            // bytes happen to set the chain bit.
+            if target & 3 != 0 {
+                complete_chain = false;
+                break;
+            }
+            let Some(info) = table.pe_data_at(pe.data(), target) else {
+                complete_chain = false;
+                break;
+            };
+            let Some(header) = info.get(..4) else {
+                complete_chain = false;
+                break;
+            };
+            let version = header[0] & 0x07;
+            let flags = header[0] >> 3;
+            if !matches!(version, 1 | 2) || flags > 4 {
+                complete_chain = false;
+                break;
+            }
+            if flags & 4 == 0 {
                 break;
             }
             // Unwind codes are 2-byte slots, padded to an even slot count.
             let chain_offset = 4 + usize::from(header[2]).div_ceil(2) * 4;
-            current = runtime_function(
-                info.get(chain_offset..)
-                    .ok_or("Truncated chained unwind info")?,
-            )
-            .ok_or("Truncated chained runtime function")?;
-            if current.0 >= current.1 {
-                return Err("Invalid chained PE runtime function range".into());
+            let Some(chained) = info.get(chain_offset..).and_then(runtime_function) else {
+                complete_chain = false;
+                break;
+            };
+            if !executable_range(chained.0, chained.1) {
+                complete_chain = false;
+                break;
             }
+            current = chained;
+            parent = current.0;
             fragments.push((current.0, current.1));
         }
-        groups.entry(current.0).or_default().extend(fragments);
+        if !complete_chain {
+            // Keep the authoritative outer .pdata function span, but do not
+            // associate it with a partially decoded or fabricated parent.
+            parent = begin;
+            fragments.truncate(1);
+        }
+        groups.entry(parent).or_default().extend(fragments);
     }
     let base = pe.relative_address_base();
     let mut result = Vec::new();
@@ -1325,6 +1409,95 @@ mod tests {
         let mut cyclic = pe_fixture();
         w32(&mut cyclic, 0x820, 0x3010);
         assert!(load_bytes(&cyclic, false).unwrap_err().contains("Cyclic"));
+    }
+
+    #[test]
+    fn pe_opaque_unwind_metadata_keeps_the_runtime_function_range() {
+        let mut opaque = pe_fixture();
+        // Elden Ring contains records whose bytes are not a supported
+        // UNWIND_INFO header. This one looks like version 3 with reserved
+        // flags set; interpreting its random payload as CHAININFO used to
+        // fabricate a parent with UnwindData RVA 4 and abort the whole audit.
+        put(&mut opaque, 0x830, &[0xab, 0xf0, 0x84, 0x17]);
+        w32(&mut opaque, 0x93c, 5);
+        w32(&mut opaque, 0x940, 0x1efdd2);
+        w32(&mut opaque, 0x944, 4);
+
+        let image = load_bytes(&opaque, false).unwrap();
+        let base = image.image_base;
+        assert!(image.functions.iter().any(|function| {
+            function.start_va == base + 0x100e && function.end_va == base + 0x1011
+        }));
+        assert!(
+            !image
+                .functions
+                .iter()
+                .any(|function| function.start_va == base + 5)
+        );
+    }
+
+    #[test]
+    fn pe_indirect_runtime_function_uses_its_parent_entry() {
+        let mut indirect = pe_fixture();
+        // The chain record describes the current fragment, while its tagged
+        // UnwindData points to the parent RUNTIME_FUNCTION at .pdata + 0.
+        w32(&mut indirect, 0x818, 0x1005);
+        w32(&mut indirect, 0x81c, 0x100a);
+        w32(&mut indirect, 0x820, 0x2001);
+
+        let image = load_bytes(&indirect, false).unwrap();
+        let base = image.image_base;
+        assert!(image.functions.iter().any(|function| {
+            function.start_va == base + 0x1000
+                && function.end_va == base + 0x100a
+                && function.raw_name.as_deref() == Some("parent")
+        }));
+        assert!(!image.functions.iter().any(|function| {
+            function.start_va == base + 0x1005 && function.end_va == base + 0x100a
+        }));
+    }
+
+    #[test]
+    fn pe_malformed_chained_parent_falls_back_to_the_outer_range() {
+        let mut malformed = pe_fixture();
+        // The parent record is structurally readable but points at .rdata,
+        // not an executable section. Do not let that bad link poison the
+        // otherwise valid outer function range.
+        w32(&mut malformed, 0x844, 0x3000);
+        w32(&mut malformed, 0x848, 0x3004);
+        w32(&mut malformed, 0x84c, 0x3000);
+
+        let image = load_bytes(&malformed, false).unwrap();
+        let base = image.image_base;
+        assert!(image.functions.iter().any(|function| {
+            function.start_va == base + 0x1014
+                && function.end_va == base + 0x1018
+                && function.raw_name.is_none()
+        }));
+        assert!(image.functions.iter().any(|function| {
+            function.start_va == base + 0x1000
+                && function.end_va == base + 0x100a
+                && function.raw_name.as_deref() == Some("parent")
+        }));
+    }
+
+    #[test]
+    fn pe_indirect_pointer_cannot_treat_other_section_bytes_as_a_parent() {
+        let mut indirect = pe_fixture();
+        // A tagged RVA into .rdata is not a RUNTIME_FUNCTION table entry, even
+        // if the bytes there happen to decode as one.
+        w32(&mut indirect, 0x620, 0x3061);
+        w32(&mut indirect, 0x860, 0x1000);
+        w32(&mut indirect, 0x864, 0x100a);
+        w32(&mut indirect, 0x868, 0x3000);
+
+        let image = load_bytes(&indirect, false).unwrap();
+        let base = image.image_base;
+        assert!(image.functions.iter().any(|function| {
+            function.start_va == base + 0x100e
+                && function.end_va == base + 0x1011
+                && function.raw_name.is_none()
+        }));
     }
 
     struct ElfSection<'a> {
