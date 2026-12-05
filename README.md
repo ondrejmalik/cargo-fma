@@ -164,13 +164,16 @@ The last command explicitly starts a line-oriented terminal session on a support
 | Tab / Shift+Tab, Enter | Select the next / previous exact action (across pages), then open it |
 | `/`, `n`, `N` | Search displayed report lines and move between matches |
 | `b`, Esc | Return to the preceding report or leave a prompt |
-| `:` | Open a command prompt; inside the prompt, Tab cycles completions, Shift+Tab cycles backward |
-| Ctrl+P / Ctrl+N | Navigate command history |
+| `:` | Open a command prompt; matching options and values appear above the input as you type |
+| Tab / Shift+Tab (inside command prompt) | Insert/cycle the next or previous completion; Enter runs the edited command |
+| Up / Down (inside command prompt), Ctrl+P / Ctrl+N | Navigate command history; Down past newest restores your draft |
 | `y` | Copy the entire current report as plain text, including lines outside the viewport |
 | `c` | Print and copy the selected exact replay command |
 | `?`, `q`, Ctrl+C | Help, quit, interrupt |
 
-In the prompt, `inspect 0x1234`, `mca-detail 0x1234`, `audit <PATH> <OPTIONS>`, `--sort insns`, and `--fp --128` use the audit parser and real analysis. Use `preset pressure`, `preset matrix`, `preset mca`, or `preset diff BASE NEW` to apply the corresponding view; quote paths with spaces. Use `back`, `help`, and `quit` for navigation. Each active page has its own hit targets, so clicks stay associated with the displayed binary and function after a resize or sort change.
+In the prompt, omit the leading `--` from audit options: for example, `top 10 sort unfused fp 128` or `name 'Transform' crate glam top 20 sort packed-fp`. The latter uses `name` as an alias for `sym`. These commands replace the view flags on the current binary; combine the filters you want in one command. Existing dashed options and pasted full CLI replay commands still work. The standalone CLI still requires its usual flags. Use `inspect 0x1234`, `mca-detail 0x1234`, `audit <PATH> <OPTIONS>`, `preset pressure`, `preset matrix`, `preset mca`, or `preset diff BASE NEW` for more views. Quote paths and values with spaces; prefix a filename identical to a bare option with `./`, or use `--` to terminate options. Use `back`, `help`, and `quit` for navigation. Each active page has its own hit targets, so clicks stay associated with the displayed binary and function after a resize or sort change.
+
+The most recent 500 command entries are saved across sessions, skipping consecutive duplicates. History is local to your user account: `%LOCALAPPDATA%/cargo-fma/history.json` on Windows and `$XDG_STATE_HOME/cargo-fma/history.json` (default `~/.local/state/cargo-fma/history.json`) on POSIX. Commands may contain paths or symbol queries; set `CARGO_FMA_HISTORY=0` to keep history in memory only, or set it to a custom file path. Persistence is best-effort and does not prevent the session from working if the file is unavailable.
 
 On Windows, `y` and `c` write to the native Unicode clipboard; no external clipboard command is launched. The copied report contains the current filtered/sorted view (or inspection/MCA/diff detail), not just the visible page, without selection markers, paging controls, or ANSI styling. On other platforms, or when using a remote terminal, explicitly set `CARGO_FMA_OSC52=1` to request OSC52 clipboard delivery instead. Terminal support and permission determine whether OSC52 actually reaches the clipboard; cargo-fma does not claim delivery succeeded. If native clipboard copying fails, no native backend exists, or OSC52 is used, `y` also prints the complete plain report into scrollback for manual copying. Set `CARGO_FMA_CLIPBOARD=0` to disable both clipboard backends and print only. Press Enter or Esc to return from a copy notice. In mouse-reporting terminals such as Windows Terminal, holding Shift while selecting text bypasses mouse capture; then use the terminal's ordinary copy shortcut (Ctrl+Shift+C in Windows Terminal).
 
