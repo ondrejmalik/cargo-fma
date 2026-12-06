@@ -835,6 +835,49 @@ fn strip_cargo_prefix(args: &[String]) -> &[String] {
     }
 }
 
+// Only recognize known option names in option positions. Values (including
+// regexes that happen to be option names), and paths after --, stay literal.
+fn bare_audit_flag(name: &str) -> Option<&'static str> {
+    if name == "name" {
+        return Some("--sym");
+    }
+    AUDIT_FLAGS.iter().copied().find(|flag| {
+        flag.strip_prefix("--")
+            .is_some_and(|bare| !bare.is_empty() && bare == name)
+    })
+}
+
+fn prompt_audit_args(args: &[String]) -> Vec<String> {
+    let mut result = Vec::with_capacity(args.len());
+    let mut remaining: usize = 0;
+    let mut optional_dbghelp = false;
+    let mut end = false;
+    for arg in args {
+        if remaining != 0 || end {
+            remaining = remaining.saturating_sub(1);
+            result.push(arg.clone());
+            continue;
+        }
+        let canonical = if let Some(flag) = bare_audit_flag(arg) {
+            flag.to_owned()
+        } else if let Some((name @ ("color" | "width"), value)) = arg.split_once('=') {
+            format!("--{name}={value}")
+        } else {
+            arg.clone()
+        };
+        if optional_dbghelp && !canonical.starts_with('-') {
+            optional_dbghelp = false;
+            result.push(arg.clone());
+            continue;
+        }
+        optional_dbghelp = canonical == "--dbghelp";
+        end = canonical == "--";
+        remaining = value_arity(&canonical);
+        result.push(canonical);
+    }
+    result
+}
+
 fn prompt_quote(value: &str) -> String {
     if value.is_empty()
         || value
@@ -855,6 +898,80 @@ fn prompt_quote(value: &str) -> String {
     }
 }
 
+fn complete_prompt_audit(
+    prior: &[String],
+    prefix: &str,
+    diff: bool,
+    bare: bool,
+    direct: bool,
+) -> Vec<String> {
+    let normalized;
+    let prior = if bare {
+        normalized = prompt_audit_args(prior);
+        &normalized
+    } else {
+        prior
+    };
+    let state = completion_state(prior);
+    let diff =
+        state.diff || (diff && !state.end && (!state.path || (direct && state.ambiguous_dbghelp)));
+    if let Some((flag, _)) = state.pending {
+        return complete_value(flag, prefix, diff);
+    }
+    if state.end {
+        return if state.path && !state.ambiguous_dbghelp {
+            Vec::new()
+        } else {
+            complete_paths(prefix)
+        };
+    }
+    if let Some((name, value)) = prefix.split_once('=') {
+        let flag = if bare {
+            bare_audit_flag(name).unwrap_or(name)
+        } else {
+            name
+        };
+        if matches!(flag, "--color" | "--width") {
+            return complete_value(flag, value, diff)
+                .into_iter()
+                .map(|value| format!("{name}={value}"))
+                .collect();
+        }
+    }
+    let mut values = if bare && !prefix.starts_with('-') {
+        AUDIT_FLAGS
+            .iter()
+            .filter_map(|flag| flag.strip_prefix("--"))
+            .filter(|flag| !flag.is_empty() && flag.starts_with(prefix))
+            .map(str::to_owned)
+            .chain(prefixed(&["name"], prefix))
+            .collect()
+    } else if prefix.is_empty() || prefix.starts_with('-') {
+        prefixed(AUDIT_FLAGS, prefix)
+    } else {
+        Vec::new()
+    };
+    if !prefix.starts_with('-')
+        && (!direct || !prior.is_empty())
+        && (!state.path || state.optional_dbghelp || state.ambiguous_dbghelp)
+    {
+        values.extend(complete_paths(prefix).into_iter().map(|path| {
+            if bare
+                && (bare_audit_flag(&path).is_some()
+                    || path.starts_with("color=")
+                    || path.starts_with("width="))
+            {
+                format!("./{path}")
+            } else {
+                path
+            }
+        }));
+    }
+    values.sort();
+    values.dedup();
+    values
+}
+
 fn complete_prompt(line: &str, diff: bool) -> Vec<String> {
     let Ok(args) = split_prompt(line, true) else {
         return Vec::new();
@@ -863,47 +980,39 @@ fn complete_prompt(line: &str, diff: bool) -> Vec<String> {
     let Some((prefix, prior)) = stripped.split_last() else {
         return Vec::new();
     };
+    // Pasted replay commands retain the exact one-shot CLI grammar.
+    let bare = stripped.len() == args.len();
     let values = match prior {
-        [] if !prefix.starts_with('-') => prefixed(
-            &[
-                "audit",
-                "inspect",
-                "mca-detail",
-                "preset",
-                "ls",
-                "back",
-                "help",
-                "quit",
-            ],
-            prefix,
-        ),
+        [] if bare => {
+            let mut values = complete_prompt_audit(prior, prefix, diff, true, true);
+            if !prefix.contains('=') {
+                values.extend(prefixed(
+                    &["audit", "preset", "ls", "back", "help", "quit"],
+                    prefix,
+                ));
+                values.sort();
+                values.dedup();
+            }
+            values
+        }
+        [] => prefixed(&["audit"], prefix),
         [cmd] if cmd == "preset" => prefixed(&["pressure", "matrix", "mca", "diff"], prefix),
         [cmd, kind, rest @ ..] if cmd == "preset" && kind == "diff" && rest.len() < 2 => {
             complete_paths(prefix)
         }
         [cmd] if cmd == "ls" => complete_paths(prefix),
-        [cmd] if matches!(cmd.as_str(), "inspect" | "mca-detail") => {
+        [cmd] if matches!(cmd.as_str(), "inspect" | "asm" | "mca-detail") => {
             complete_value("--inspect", prefix, false)
         }
         [cmd, rest @ ..] if cmd == "audit" => {
-            let state = completion_state(rest);
-            if diff && !state.diff && !state.path && rest.last().is_some_and(|arg| arg == "--sort")
-            {
-                complete_value("--sort", prefix, true)
-            } else {
-                complete_cli(stripped)
-            }
+            complete_prompt_audit(rest, prefix, diff, bare, false)
         }
-        _ if stripped.first().is_some_and(|arg| arg.starts_with('-')) => {
-            let state = completion_state(prior);
-            if diff && !state.diff && !state.path && prior.last().is_some_and(|arg| arg == "--sort")
-            {
-                complete_value("--sort", prefix, true)
-            } else {
-                let mut audit = vec!["audit".into()];
-                audit.extend_from_slice(stripped);
-                complete_cli(&audit)
-            }
+        _ if prior.first().is_some_and(|arg| {
+            arg.starts_with('-')
+                || (bare && prompt_audit_args(std::slice::from_ref(arg))[0].starts_with('-'))
+        }) =>
+        {
+            complete_prompt_audit(prior, prefix, diff, bare, true)
         }
         _ => Vec::new(),
     };
@@ -1991,7 +2100,8 @@ impl AuditSession {
 
 const SESSION_HELP: &str = "\
 audit [BINARY] [FLAGS]       replace the audit/view; omit paths to reuse current ones\n\
---top 10 --sort unfused      replace view flags on current binary\n\
+top 10 sort unfused fp       replace view flags on current binary\n\
+sym REGEX / name REGEX       filter functions by name\n\
 inspect QUERY / --inspect QUERY       inspect by #rank, name or 0xRVA\n\
 mca-detail QUERY / --mca-detail QUERY  model that exact function\n\
 preset pressure | matrix | mca        apply a view preset\n\
@@ -2000,6 +2110,9 @@ ls [DIRECTORY]                       list files (no shell commands)\n\
 back                                 previous detail or report\n\
 help                                 show these commands\n\
 quit                                 end session\n\
+Use bare option names or the usual --flags; quote values containing spaces.\n\
+For a path that matches an option name, use ./PATH or audit -- PATH.\n\
+Pasted cargo fma audit commands use the original CLI syntax.\n\
 Use keyboard or mouse actions, paging and search to navigate the visible report.";
 
 impl Session for AuditSession {
@@ -2065,8 +2178,26 @@ impl Session for AuditSession {
     }
 
     fn command(&mut self, line: &str) -> Result<CommandOutcome, String> {
-        let args = split_prompt(line, false)?;
-        let args = strip_cargo_prefix(&args);
+        let tokens = split_prompt(line, false)?;
+        let stripped = strip_cargo_prefix(&tokens);
+        let normalized;
+        let args = if stripped.len() == tokens.len() {
+            match stripped {
+                [cmd, rest @ ..] if cmd == "audit" => {
+                    normalized = std::iter::once(cmd.clone())
+                        .chain(prompt_audit_args(rest))
+                        .collect::<Vec<_>>();
+                    &normalized
+                }
+                [cmd, ..] if !matches!(cmd.as_str(), "preset" | "ls") => {
+                    normalized = prompt_audit_args(stripped);
+                    &normalized
+                }
+                _ => stripped,
+            }
+        } else {
+            stripped
+        };
         match args {
             [] => Ok(CommandOutcome::Redraw),
             [cmd] if matches!(cmd.as_str(), "quit" | "exit" | "q") => Ok(CommandOutcome::Quit),
@@ -2266,6 +2397,74 @@ mod tests {
     }
 
     #[test]
+    fn bare_prompt_options_preserve_required_values_and_positional_paths() {
+        let parse = |line: &str| {
+            let args = split_prompt(line, false).unwrap();
+            parse_cli(&prompt_audit_args(&args)).unwrap()
+        };
+        let (path, config, options) = parse(
+            r#"top 10 sort unfused --fp name 'Game\..*' crate fp color=never 'game files.asm'"#,
+        );
+        assert_eq!(path, Path::new("game files.asm"));
+        assert_eq!(config.top, Some(10));
+        assert_eq!(config.sort, Some(SortKey::Unfused));
+        assert_eq!(config.filter.ops, OpClass::FpArith.bit());
+        assert_eq!(config.sym.as_deref(), Some(r"Game\..*"));
+        assert_eq!(config.crate_prefix.as_deref(), Some("fp"));
+        assert!(matches!(options.color, ColorChoice::Never));
+
+        let (path, config, _) = parse("name sort top 5 dbghelp fp -- spill");
+        assert_eq!(path, Path::new("spill"));
+        assert_eq!(config.sym.as_deref(), Some("sort"));
+        assert_eq!(config.dbghelp, Some(DbgHelpConfig::Auto));
+        assert_eq!(config.filter.ops, OpClass::FpArith.bit());
+        let (path, config, _) = parse("dbghelp 'custom proxy.dll' ./fp");
+        assert_eq!(path, Path::new("./fp"));
+        assert_eq!(
+            config.dbghelp,
+            Some(DbgHelpConfig::Explicit("custom proxy.dll".into()))
+        );
+        let (path, config, options) = parse("diff fp sort name pressure sort fma-delta");
+        assert_eq!(path, Path::new("sort"));
+        assert_eq!(options.baseline, Some("fp".into()));
+        assert_eq!(config.sym.as_deref(), Some("pressure"));
+        assert_eq!(config.sort, Some(SortKey::FmaDelta));
+        assert!(parse_cli(&arguments(&["top", "10", "game.asm"])).is_err());
+        assert_eq!(parse_cli(&arguments(&["fp"])).unwrap().0, Path::new("fp"));
+    }
+
+    #[test]
+    fn bare_prompt_completion_uses_context_and_retains_spelling() {
+        let complete = |line| complete_prompt(line, false);
+        for expected in ["top", "fp", "sort", "sym", "name", "inspect", "help"] {
+            assert!(complete("").contains(&expected.into()), "{expected}");
+        }
+        assert_eq!(complete("so"), ["sort"]);
+        assert_eq!(
+            complete("audit file.asm top 1 so"),
+            ["audit file.asm top 1 sort"]
+        );
+        assert_eq!(complete("top 1 --so"), ["top 1 --sort"]);
+        assert_eq!(complete("sort fma"), ["sort fma"]);
+        assert_eq!(complete_prompt("sort fma", true), ["sort fma-delta"]);
+        assert_eq!(
+            complete("diff old.exe new.exe sort fma"),
+            ["diff old.exe new.exe sort fma-delta"]
+        );
+        assert_eq!(
+            complete("audit 'game files.asm' matrix width,o"),
+            ["audit 'game files.asm' matrix width,op"]
+        );
+        assert_eq!(complete("color=a"), ["color=auto", "color=always"]);
+        assert_eq!(complete("isa v"), ["isa v1", "isa v2", "isa v3", "isa v4"]);
+        assert!(complete("name so").is_empty());
+        assert_eq!(complete("name sort --so"), ["name sort --sort"]);
+        assert!(complete("dbghelp --dbghelp-f").contains(&"dbghelp --dbghelp-fuzzy".into()));
+        assert!(complete("cargo fma audit fp --so").contains(&"cargo fma audit fp --sort".into()));
+        assert!(complete("cargo fma audit fp so").is_empty());
+    }
+
+    #[test]
     fn prompt_tokenization_preserves_paths_regexes_and_rank_without_shell_expansion() {
         let line = r#"cargo fma audit "C:\Game Files\fixture.asm" --sym 'Game\..*' --inspect #2"#;
         let args = split_prompt(line, false).unwrap();
@@ -2417,6 +2616,12 @@ mod tests {
         assert!(session.command("inspect #2").is_err());
         assert!(session.command("audit --inspect 0x20").is_ok());
         assert_eq!(session.pages[session.current.unwrap()].0, inspect(0x20));
+        assert!(session.command("top 2 sort insns").is_ok());
+        assert_eq!(session.config.top, Some(2));
+        assert!(session.command("audit inspect 0x20").is_ok());
+        assert_eq!(session.pages[session.current.unwrap()].0, inspect(0x20));
+        assert!(session.command("name Duplicate top 2").is_ok());
+        assert_eq!(session.config.sym.as_deref(), Some("Duplicate"));
         assert!(session.command("--json").is_err());
         assert!(session.command("preset diff").is_err());
         assert!(matches!(

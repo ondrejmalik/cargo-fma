@@ -21,6 +21,9 @@ use super::presentation::{
     ActionTarget, Document, Style, display_units, safe_block, safe_inline, stdout_terminal_size,
 };
 
+mod history;
+use history::History;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum OwnedAction {
     Inspect {
@@ -670,7 +673,9 @@ struct Prompt {
     history_index: Option<usize>,
     draft: String,
     completions: Vec<String>,
-    completion_index: usize,
+    completion_index: Option<usize>,
+    completion_prefix: String,
+    menu_rows: u16,
 }
 
 impl Prompt {
@@ -682,7 +687,9 @@ impl Prompt {
             history_index: None,
             draft: String::new(),
             completions: Vec::new(),
-            completion_index: 0,
+            completion_index: None,
+            completion_prefix: String::new(),
+            menu_rows: 0,
         }
     }
 
@@ -694,6 +701,7 @@ impl Prompt {
     fn edited(&mut self) {
         self.history_index = None;
         self.completions.clear();
+        self.completion_index = None;
     }
 
     fn previous_char(&self) -> usize {
@@ -715,6 +723,7 @@ impl Prompt {
             return;
         }
         self.completions.clear();
+        self.completion_index = None;
         if previous {
             let index = if let Some(index) = self.history_index {
                 index.saturating_sub(1)
@@ -735,34 +744,56 @@ impl Prompt {
         }
     }
 
+    fn refresh_completions(&mut self, session: &impl Session) {
+        self.completion_index = None;
+        self.completions = if self.kind == PromptKind::Command && self.caret == self.input.len() {
+            session.complete(&self.input)
+        } else {
+            Vec::new()
+        };
+        // Show just the token being completed when the previous command
+        // prefix is common to all candidates. Long combined filters must
+        // not hide their distinguishing suffix off the right edge.
+        self.completion_prefix.clear();
+        if let Some((index, _)) = self.input.rmatch_indices(char::is_whitespace).next() {
+            let end = index + self.input[index..].chars().next().unwrap().len_utf8();
+            let prefix = &self.input[..end];
+            if self
+                .completions
+                .iter()
+                .all(|candidate| candidate.starts_with(prefix))
+            {
+                self.completion_prefix.push_str(prefix);
+            }
+        }
+    }
+
     fn complete(&mut self, session: &impl Session, reverse: bool) {
-        if self.kind != PromptKind::Command {
+        if self.kind != PromptKind::Command || self.caret != self.input.len() {
             return;
         }
         if self.completions.is_empty() {
-            self.completions = session.complete(&self.input);
+            self.refresh_completions(session);
             if self.completions.is_empty() {
                 return;
             }
-            self.completion_index = if reverse {
-                self.completions.len() - 1
-            } else {
-                0
-            };
-        } else {
-            self.completion_index = if reverse {
-                (self.completion_index + self.completions.len() - 1) % self.completions.len()
-            } else {
-                (self.completion_index + 1) % self.completions.len()
-            };
         }
-        self.replace(self.completions[self.completion_index].clone());
+        let len = self.completions.len();
+        let index = match (self.completion_index, reverse) {
+            (None, false) => 0,
+            (None, true) => len - 1,
+            (Some(index), false) => (index + 1) % len,
+            (Some(index), true) => (index + len - 1) % len,
+        };
+        self.completion_index = Some(index);
+        self.replace(self.completions[index].clone());
         self.history_index = None;
     }
 
     fn key(&mut self, key: KeyEvent, history: &[String], session: &impl Session) {
         let altgr = altgr_text(key);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !altgr;
+        let before = (self.input.clone(), self.caret);
         match key.code {
             KeyCode::Up | KeyCode::Char('p') if ctrl || key.code == KeyCode::Up => {
                 self.history(history, true)
@@ -798,9 +829,49 @@ impl Prompt {
             }
             _ => {}
         }
+        let history_key = matches!(key.code, KeyCode::Up | KeyCode::Down)
+            || (ctrl && matches!(key.code, KeyCode::Char('p' | 'n')));
+        if !history_key
+            && !matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && (self.input != before.0 || self.caret != before.1)
+        {
+            self.refresh_completions(session);
+        }
     }
 
-    fn draw(&self, geometry: Geometry) -> Result<(), String> {
+    fn menu_lines(&self, rows: usize) -> Vec<String> {
+        if rows == 0 || self.completions.is_empty() {
+            return Vec::new();
+        }
+        let count = self.completions.len();
+        let capacity = rows.saturating_sub(1).max(1);
+        let selected = self.completion_index.unwrap_or(0);
+        let start = selected.saturating_sub(capacity - 1);
+        let end = (start + capacity).min(count);
+        let mut lines = Vec::new();
+        if rows > 1 {
+            lines.push(format!(
+                "Completion {}/{} · Tab / Shift-Tab",
+                selected + 1,
+                count
+            ));
+        }
+        for index in start..end {
+            let marker = if self.completion_index == Some(index) {
+                ">"
+            } else {
+                " "
+            };
+            let candidate = &self.completions[index];
+            let label = candidate
+                .strip_prefix(&self.completion_prefix)
+                .unwrap_or(candidate);
+            lines.push(format!("{marker} {}", safe_inline(label)));
+        }
+        lines
+    }
+
+    fn draw(&mut self, geometry: Geometry) -> Result<(), String> {
         let mut out = io::stdout();
         let prefix = if self.kind == PromptKind::Search {
             "/ "
@@ -808,6 +879,37 @@ impl Prompt {
             ": "
         };
         let width = geometry.width();
+        // Reserve a small strip in the normal scrollback instead of covering
+        // report rows. Subsequent keystrokes rewrite only that strip.
+        let rows = if self.kind == PromptKind::Command {
+            geometry.rows.saturating_sub(4).min(8)
+        } else {
+            0
+        };
+        if rows > 0 {
+            let result = (|| -> io::Result<()> {
+                if self.menu_rows == 0 {
+                    for _ in 0..rows {
+                        out.write_all(b"\r\n")?;
+                    }
+                    self.menu_rows = rows;
+                }
+                execute!(out, cursor::MoveUp(rows))?;
+                let lines = self.menu_lines(usize::from(rows));
+                for index in 0..usize::from(rows) {
+                    write!(out, "\r{:width$}\r", "")?;
+                    if let Some(text) = index
+                        .checked_sub(usize::from(rows).saturating_sub(lines.len()))
+                        .and_then(|i| lines.get(i))
+                    {
+                        out.write_all(truncate(text, width).as_bytes())?;
+                    }
+                    out.write_all(b"\r\n")?;
+                }
+                Ok(())
+            })();
+            result.map_err(|e| format!("write completion menu: {e}"))?;
+        }
         let before = safe_inline(&self.input[..self.caret]);
         let after = safe_inline(&self.input[self.caret..]);
         let available = width - prefix.len();
@@ -1129,7 +1231,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
     let mut pending = VecDeque::new();
     let mut active = draw_page(&pager, geometry, session.color(), &mut pending)?;
     let mut prompt: Option<Prompt> = None;
-    let mut history: Vec<String> = Vec::new();
+    let mut history = History::load();
     let mut search = String::new();
     let mut mouse_press: Option<MousePress> = None;
     loop {
@@ -1147,7 +1249,8 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                 true,
             );
             active = draw_page(&pager, geometry, session.color(), &mut pending)?;
-            if let Some(prompt) = &prompt {
+            if let Some(prompt) = &mut prompt {
+                prompt.menu_rows = 0;
                 prompt.draw(geometry)?;
             }
             continue;
@@ -1177,9 +1280,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                             return Ok(());
                         }
                     } else if !input.trim().is_empty() {
-                        if history.last() != Some(&input) {
-                            history.push(input.clone());
-                        }
+                        history.record(&input);
                         if !execute_command(session, &mut pager, geometry, &input, &mut pending)? {
                             return Ok(());
                         }
@@ -1197,7 +1298,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                     active = draw_page(&pager, geometry, session.color(), &mut pending)?;
                 }
                 _ => {
-                    edit.key(key, &history, session);
+                    edit.key(key, history.entries(), session);
                     edit.draw(geometry)?;
                 }
             }
@@ -1276,7 +1377,9 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                         }
                         true
                     } else {
-                        prompt = Some(Prompt::new(PromptKind::Command));
+                        let mut edit = Prompt::new(PromptKind::Command);
+                        edit.refresh_completions(session);
+                        prompt = Some(edit);
                         false
                     }
                 }
@@ -1288,7 +1391,9 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                         PromptKind::Command
                     });
                     if let Key::History(previous) = action {
-                        edit.history(&history, previous);
+                        edit.history(history.entries(), previous);
+                    } else {
+                        edit.refresh_completions(session);
                     }
                     prompt = Some(edit);
                     false
@@ -1334,7 +1439,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
                 Key::Help => {
                     if !notice(
                         &format!(
-                            "{HELP}\nType : for session commands; Tab cycles whole-input completions inside the prompt. Native Windows clipboard is used by default; set {OSC52_ENV}=1 to request OSC52 instead, or {CLIPBOARD_ENV}=0 to disable clipboard writes."
+                            "{HELP}\nType : for session commands. Live completion appears above the input; Tab/Shift-Tab cycle candidates, Enter runs the command. Up/Down or Ctrl-P/N recall command history. Native Windows clipboard is used by default; set {OSC52_ENV}=1 to request OSC52 instead, or {CLIPBOARD_ENV}=0 to disable clipboard writes."
                         ),
                         &mut pending,
                     )? {
@@ -1347,7 +1452,7 @@ fn run_pages(session: &mut impl Session, mut geometry: Geometry) -> Result<(), S
             },
             _ => false,
         };
-        if let Some(edit) = &prompt {
+        if let Some(edit) = &mut prompt {
             edit.draw(geometry)?;
         } else if redraw {
             mouse_press = None;
@@ -1617,8 +1722,11 @@ mod tests {
             Ok(CommandOutcome::Redraw)
         }
         fn complete(&self, input: &str) -> Vec<String> {
-            assert_eq!(input, "au");
-            vec!["audit one".into(), "audit two".into()]
+            if input == "au" {
+                vec!["audit one".into(), "audit two".into()]
+            } else {
+                Vec::new()
+            }
         }
         fn replay(&self, _action: &OwnedAction) -> Result<String, String> {
             Ok("exact command".into())
@@ -1626,6 +1734,35 @@ mod tests {
         fn color(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn prompt_live_menu_is_bounded_and_tab_selects_visible_candidate() {
+        let mut prompt = Prompt::new(PromptKind::Command);
+        for ch in ['a', 'u'] {
+            prompt.key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &[],
+                &Fake,
+            );
+        }
+        assert_eq!(prompt.input, "au");
+        assert_eq!(prompt.completions, ["audit one", "audit two"]);
+        assert_eq!(prompt.menu_lines(0), Vec::<String>::new());
+        assert_eq!(prompt.menu_lines(1), ["  audit one"]);
+        assert_eq!(prompt.menu_lines(3).len(), 3);
+        prompt.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &[], &Fake);
+        assert_eq!(prompt.input, "audit one");
+        assert_eq!(prompt.menu_lines(1), ["> audit one"]);
+        prompt.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &[], &Fake);
+        assert_eq!(prompt.input, "audit two");
+        assert_eq!(prompt.menu_lines(1), ["> audit two"]);
+        prompt.key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &[],
+            &Fake,
+        );
+        assert!(prompt.menu_lines(3).is_empty());
     }
 
     #[test]
