@@ -15,18 +15,20 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-const WIDTHS: [&str; 5] = [
-    "Scalar FP (ss/sd)",
-    "128-bit (xmm)",
-    "256-bit (ymm)",
-    "512-bit (zmm)",
-    "Opmask (k0-k7)",
-];
+const WIDTH_LABELS: [&str; 5] = ["Scalar", "128-bit", "256-bit", "512-bit", "Opmask"];
 const WIDTH_KEYS: [&str; 5] = ["scalar", "128", "256", "512", "mask"];
 const OPS: [&str; 7] = ["fp", "int", "logic", "zero", "shuffle", "mov", "cvt"];
+const DATA_OPS: [(OpClass, &str); 5] = [
+    (OpClass::Logic, "logic"),
+    (OpClass::ZeroIdiom, "zero"),
+    (OpClass::Shuffle, "shuf"),
+    (OpClass::Move, "mov"),
+    (OpClass::CmpCvt, "cvt"),
+];
 const MEM: [&str; 4] = ["reg", "load", "store", "spill"];
 const ENC: [&str; 3] = ["leg", "vex", "evex"];
 const ISA: [&str; 5] = ["v1", "v2", "v3", "v4", "ext"];
+const FMA_WIDTH_LABELS: [&str; 4] = ["s", "128b", "256b", "512b"];
 
 fn axis_name(axis: MatrixAxis) -> &'static str {
     match axis {
@@ -90,16 +92,184 @@ fn pct(n: u64, denom: u64) -> f64 {
         100.0 * n as f64 / denom as f64
     }
 }
-fn percentages(n: u64, filtered: u64, all: u64, active: bool) -> String {
-    if active {
-        format!(
-            "({:.2}% of filt | {:.3}% of all)",
-            pct(n, filtered),
-            pct(n, all)
-        )
-    } else {
-        format!("({:.3}%)", pct(n, all))
+
+fn format_commas_u128(n: u128) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
     }
+    out
+}
+
+fn format_commas(n: u64) -> String {
+    format_commas_u128(u128::from(n))
+}
+
+fn format_compact(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let v = n as f64;
+    if v < 999_500.0 {
+        let k = v / 1_000.0;
+        if k >= 99.95 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else if v < 999_500_000.0 {
+        let m = v / 1_000_000.0;
+        if m >= 99.95 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if v < 999_500_000_000.0 {
+        let g = v / 1_000_000_000.0;
+        if g >= 99.95 {
+            format!("{g:.0}G")
+        } else {
+            format!("{g:.1}G")
+        }
+    } else {
+        format!("{:.1}T", v / 1_000_000_000_000.0)
+    }
+}
+
+fn format_table_count(n: u64, max_chars: usize) -> String {
+    let exact = format_commas(n);
+    if exact.len() <= max_chars {
+        exact
+    } else {
+        format_compact(n)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn format_decode_ms(ms: f64) -> String {
+    if ms >= 100.0 {
+        format!("{ms:.0}ms")
+    } else if ms >= 10.0 {
+        format!("{ms:.1}ms")
+    } else {
+        format!("{ms:.2}ms")
+    }
+}
+
+fn format_pct2(n: u64, denom: u64) -> String {
+    format_pct2_u128(u128::from(n), denom)
+}
+
+fn format_pct2_u128(n: u128, denom: u64) -> String {
+    if n == 0 || denom == 0 {
+        return "0.00%".to_owned();
+    }
+    let denom_u128 = u128::from(denom);
+    let p = 100.0 * n as f64 / denom as f64;
+    if p < 0.005 {
+        "<0.01%".to_owned()
+    } else if n < denom_u128 && p >= 99.995 {
+        "99.99%".to_owned()
+    } else if p >= 99.995 {
+        "100.0%".to_owned()
+    } else {
+        format!("{p:.2}%")
+    }
+}
+
+fn format_pct1(n: u64, denom: u64) -> String {
+    if n == 0 || denom == 0 {
+        return "0.0%".to_owned();
+    }
+    let p = pct(n, denom);
+    if p < 0.05 {
+        "<0.1%".to_owned()
+    } else if n < denom && p >= 99.95 {
+        "99.9%".to_owned()
+    } else {
+        format!("{p:.1}%")
+    }
+}
+
+fn format_fp_pct(n: u64, denom: u64) -> String {
+    if n == 0 || denom == 0 {
+        return "0.00%".to_owned();
+    }
+    let p = pct(n, denom);
+    if p < 0.0005 {
+        "<0.001%".to_owned()
+    } else if p < 1.0 {
+        format!("{p:.3}%")
+    } else {
+        format!("{p:.2}%")
+    }
+}
+
+fn format_enc_row(leg: u64, vex: u64, evex: u64, total: u64) -> String {
+    if total == 0 {
+        return "   - /   - /    -".to_owned();
+    }
+    let cell = |n: u64| -> String {
+        if n == 0 {
+            "0%".to_owned()
+        } else if n == total {
+            "100%".to_owned()
+        } else {
+            let p = pct(n, total);
+            if p < 0.5 {
+                "<1%".to_owned()
+            } else if p >= 99.5 {
+                "99%".to_owned()
+            } else {
+                format!("{p:.0}%")
+            }
+        }
+    };
+    format!("{:>4} /{:>4} / {:>4}", cell(leg), cell(vex), cell(evex))
+}
+
+fn format_enc_total(leg: u64, vex: u64, evex: u64, total: u64) -> String {
+    if total == 0 {
+        return "   - /   - /    -".to_owned();
+    }
+    let cell = |n: u64| -> String {
+        if n == 0 {
+            "0.0".to_owned()
+        } else if n == total {
+            "100".to_owned()
+        } else {
+            let p = pct(n, total);
+            if p < 0.05 {
+                "<0.1".to_owned()
+            } else if p >= 99.95 {
+                "99.9".to_owned()
+            } else {
+                format!("{p:.1}")
+            }
+        }
+    };
+    let evex_pct = format!("{}%", cell(evex));
+    format!("{:>4} /{:>4} /{:>5}", cell(leg), cell(vex), evex_pct)
 }
 fn filter_description(config: &AuditConfig) -> String {
     let f = config.filter;
@@ -851,6 +1021,17 @@ struct CrateTotals {
     missing_pressure: bool,
 }
 
+fn by_crate_only_unknown(report: &AuditReport, selection: &FunctionFilter<'_>) -> bool {
+    let mut saw_any = false;
+    for function in selection.functions(report) {
+        saw_any = true;
+        if !function.crate_or_ns.is_empty() && function.crate_or_ns != "unknown" {
+            return false;
+        }
+    }
+    saw_any
+}
+
 fn render_by_crate(
     out: &mut Document<'_>,
     report: &AuditReport,
@@ -875,6 +1056,16 @@ fn render_by_crate(
         } else {
             row.missing_pressure = true;
         }
+    }
+    if by_crate.len() == 1 && by_crate.contains_key("unknown") {
+        let _ = out.write_char('\n');
+        out.wrapped_line(
+            Style::Muted,
+            layout.width,
+            4,
+            "  Crate rollup: skipped (100% unresolved symbols; pass --pdb or --dbghelp)",
+        );
+        return;
     }
     let mut rows: Vec<_> = by_crate.into_iter().collect();
     rows.sort_by_key(|(_, row)| Reverse((row.packed_fp, row.insns)));
@@ -952,6 +1143,767 @@ fn summary_metric(out: &mut Document<'_>, layout: Layout, label: &str, style: St
         let _ = out.write_char('\n');
     } else {
         out.wrapped_line(style, layout.width, 4, &format!("  {label}: {value}"));
+    }
+}
+
+fn summary_kv(out: &mut Document<'_>, layout: Layout, label: &str, style: Style, value: &str) {
+    let prefix = format!("  {label:<11}: ");
+    let prefix_width = text_width(&prefix);
+    if prefix_width + text_width(value) <= layout.width {
+        out.span(Style::Label, None, format_args!("{prefix}"));
+        out.span(style, None, format_args!("{value}"));
+        let _ = out.write_char('\n');
+    } else if layout.width >= 50 && prefix_width < layout.width {
+        out.span(Style::Label, None, format_args!("{prefix}"));
+        out.wrapped_span(style, None, layout.width, prefix_width, prefix_width, value);
+        let _ = out.write_char('\n');
+    } else {
+        let used = out.wrapped_span(
+            Style::Label,
+            None,
+            layout.width,
+            4,
+            0,
+            &format!("  {label}: "),
+        );
+        out.wrapped_span(style, None, layout.width, 4, used, value);
+        let _ = out.write_char('\n');
+    }
+}
+
+fn summary_continuation(out: &mut Document<'_>, layout: Layout, style: Style, value: &str) {
+    let indent = 15;
+    if indent + text_width(value) <= layout.width {
+        out.span(style, None, format_args!("{:indent$}{value}\n", ""));
+    } else if layout.width >= 50 {
+        let _ = write!(out, "{:indent$}", "");
+        out.wrapped_span(style, None, layout.width, indent, indent, value);
+        let _ = out.write_char('\n');
+    } else {
+        out.wrapped_line(style, layout.width, 4, &format!("    {value}"));
+    }
+}
+
+fn summary_kv_parts(
+    out: &mut Document<'_>,
+    layout: Layout,
+    label: &str,
+    parts: &[(Style, String)],
+) {
+    let total_val: usize = parts.iter().map(|(_, s)| text_width(s)).sum();
+    let prefix = format!("  {label:<11}: ");
+    let prefix_width = text_width(&prefix);
+    let (mut used, indent) = if prefix_width + total_val <= layout.width
+        || (layout.width >= 50 && prefix_width < layout.width)
+    {
+        out.span(Style::Label, None, format_args!("{prefix}"));
+        (prefix_width, prefix_width)
+    } else {
+        (
+            out.wrapped_span(
+                Style::Label,
+                None,
+                layout.width,
+                4,
+                0,
+                &format!("  {label}: "),
+            ),
+            4,
+        )
+    };
+    for (style, text) in parts {
+        let trimmed = text.trim_start();
+        if used > indent
+            && text_width(text) <= layout.width.saturating_sub(indent)
+            && used + text_width(text) > layout.width
+        {
+            let _ = write!(out, "\n{:indent$}", "");
+            used = indent;
+            used = out.wrapped_span(*style, None, layout.width, indent, used, trimmed);
+        } else {
+            used = out.wrapped_span(*style, None, layout.width, indent, used, text);
+        }
+    }
+    let _ = out.write_char('\n');
+}
+
+fn render_isa_summary(
+    out: &mut Document<'_>,
+    stats: &AnalysisStats,
+    scope_total: u64,
+    layout: Layout,
+) {
+    if scope_total == 0 {
+        summary_kv(out, layout, "ISA", Style::Muted, "unknown");
+        return;
+    }
+    let numbered = [IsaGen::V1, IsaGen::V2, IsaGen::V3, IsaGen::V4];
+    let dominant = numbered
+        .into_iter()
+        .filter(|&v| stats.isa.count(v) > 0)
+        .max_by(|&a, &b| {
+            stats
+                .isa
+                .count(a)
+                .cmp(&stats.isa.count(b))
+                .then_with(|| (b as u8).cmp(&(a as u8)))
+        });
+    let peak = stats.isa.effective_minimum_isa();
+    let ext_suffix = if stats.isa.has_extensions() {
+        " + ext"
+    } else {
+        ""
+    };
+    let dispatch_suffix = if stats.isa.likely_runtime_dispatch() {
+        " [runtime CPU dispatch]"
+    } else {
+        ""
+    };
+    let headline = match (dominant, peak) {
+        (Some(dom), Some(pk)) => {
+            let dom_pct = format_pct2(stats.isa.count(dom), scope_total);
+            let dom_name = ISA[dom as usize];
+            if dom == pk && !stats.isa.has_extensions() {
+                format!("baseline {dom_name} ({dom_pct}){dispatch_suffix}")
+            } else {
+                format!(
+                    "baseline {dom_name} ({dom_pct}) -> peak {}{ext_suffix}{dispatch_suffix}",
+                    ISA[pk as usize]
+                )
+            }
+        }
+        _ => "ext (100.0%)".to_owned(),
+    };
+    summary_kv(out, layout, "ISA", Style::Plain, &headline);
+
+    if layout.expanded {
+        let all_buckets: Vec<String> = IsaGen::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let count = stats.isa.count(v);
+                format!(
+                    "{} {} ({})",
+                    ISA[i],
+                    format_pct2(count, scope_total),
+                    format_commas(count)
+                )
+            })
+            .collect();
+        summary_continuation(out, layout, Style::Muted, &all_buckets.join(" | "));
+        return;
+    }
+
+    let nonzero: Vec<(usize, u64)> = IsaGen::ALL
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| {
+            let c = stats.isa.count(v);
+            (c > 0).then_some((i, c))
+        })
+        .collect();
+    if nonzero.len() <= 1 {
+        return;
+    }
+    let mut normal: Vec<(usize, u64, f64)> = Vec::new();
+    let mut tiny: Vec<(usize, u64)> = Vec::new();
+    for (i, c) in nonzero {
+        let p = pct(c, scope_total);
+        if p < 0.005 {
+            tiny.push((i, c));
+        } else {
+            normal.push((i, c, p));
+        }
+    }
+    normal.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut parts: Vec<String> = normal
+        .into_iter()
+        .map(|(i, c, p)| {
+            if p >= 1.0 {
+                format!("{} {}", ISA[i], format_pct2(c, scope_total))
+            } else {
+                format!(
+                    "{} {} ({})",
+                    ISA[i],
+                    format_pct2(c, scope_total),
+                    format_compact(c)
+                )
+            }
+        })
+        .collect();
+    if tiny.len() == 1 {
+        let (i, c) = tiny[0];
+        parts.push(format!("{} <0.01% ({})", ISA[i], format_compact(c)));
+    } else if tiny.len() > 1 {
+        let names: Vec<&str> = tiny.into_iter().map(|(i, _)| ISA[i]).collect();
+        parts.push(format!("{} <0.01%", names.join("/")));
+    }
+    summary_continuation(out, layout, Style::Muted, &parts.join(" | "));
+}
+
+fn render_expanded_width_details(
+    out: &mut Document<'_>,
+    stats: &AnalysisStats,
+    row: FilterSpec,
+    width: SimdWidth,
+    layout: Layout,
+) {
+    if width != SimdWidth::Mask {
+        let data_parts: Vec<String> = DATA_OPS
+            .iter()
+            .filter_map(|&(op, name)| {
+                let bucket = restrict(row, MatrixAxis::Op, op as usize)?;
+                let count = stats.simd.sum(&bucket);
+                Some(format!("{name}={}", format_commas(count)))
+            })
+            .collect();
+        if !data_parts.is_empty() {
+            out.wrapped_line(
+                Style::Muted,
+                layout.width,
+                6,
+                &format!("    data: {}", data_parts.join(", ")),
+            );
+        }
+    }
+    for (axis, tag) in [(MatrixAxis::Mem, "mem "), (MatrixAxis::Enc, "enc ")] {
+        let detail: Vec<String> = labels(axis)
+            .iter()
+            .enumerate()
+            .filter_map(|(j, name)| {
+                let bucket = restrict(row, axis, j)?;
+                let count = stats.simd.sum(&bucket);
+                Some(format!("{name}={}", format_commas(count)))
+            })
+            .collect();
+        if !detail.is_empty() {
+            out.wrapped_line(
+                Style::Muted,
+                layout.width,
+                6,
+                &format!("    {tag}: {}", detail.join(", ")),
+            );
+        }
+    }
+}
+
+fn render_simd_table(
+    out: &mut Document<'_>,
+    stats: &AnalysisStats,
+    f: FilterSpec,
+    all: u64,
+    layout: Layout,
+) {
+    let share_col = if f.is_active() { "%Filt" } else { "%SIMD" };
+    let simd_total = stats.simd.sum(&f);
+    struct SimdRow {
+        index: usize,
+        filter: FilterSpec,
+        count: u64,
+        fp: u64,
+        int: u64,
+        data: u64,
+        leg: u64,
+        vex: u64,
+        evex: u64,
+    }
+    let mut rows = Vec::with_capacity(5);
+    let mut tot_fp = 0u64;
+    let mut tot_int = 0u64;
+    let mut tot_data = 0u64;
+    let mut tot_leg = 0u64;
+    let mut tot_vex = 0u64;
+    let mut tot_evex = 0u64;
+    for (i, width) in SimdWidth::ALL.into_iter().enumerate() {
+        let Some(row_filter) = restrict(f, MatrixAxis::Width, i) else {
+            continue;
+        };
+        let count = stats.simd.sum(&row_filter);
+        let leg = axis_count(
+            &stats.simd,
+            row_filter,
+            MatrixAxis::Enc,
+            Encoding::Legacy as usize,
+        );
+        let vex = axis_count(
+            &stats.simd,
+            row_filter,
+            MatrixAxis::Enc,
+            Encoding::Vex as usize,
+        );
+        let evex = axis_count(
+            &stats.simd,
+            row_filter,
+            MatrixAxis::Enc,
+            Encoding::Evex as usize,
+        );
+        tot_leg += leg;
+        tot_vex += vex;
+        tot_evex += evex;
+        let (fp, int, data) = if width == SimdWidth::Mask {
+            (0, 0, 0)
+        } else {
+            let fp = axis_count(
+                &stats.simd,
+                row_filter,
+                MatrixAxis::Op,
+                OpClass::FpArith as usize,
+            );
+            let int = axis_count(
+                &stats.simd,
+                row_filter,
+                MatrixAxis::Op,
+                OpClass::IntArith as usize,
+            );
+            let data = DATA_OPS
+                .iter()
+                .map(|&(op, _)| axis_count(&stats.simd, row_filter, MatrixAxis::Op, op as usize))
+                .sum();
+            tot_fp += fp;
+            tot_int += int;
+            tot_data += data;
+            (fp, int, data)
+        };
+        if !layout.expanded && count == 0 && matches!(width, SimdWidth::W512 | SimdWidth::Mask) {
+            continue;
+        }
+        rows.push(SimdRow {
+            index: i,
+            filter: row_filter,
+            count,
+            fp,
+            int,
+            data,
+            leg,
+            vex,
+            evex,
+        });
+    }
+
+    let _ = out.write_char('\n');
+    if layout.width >= 79 {
+        out.span(
+            Style::Label,
+            None,
+            format_args!(
+                "  {:<11}{:>9} {:>6} {:>6} {:>7} {:>7} {:>7}  {:>17}\n",
+                "SIMD Widths", "Count", "%All", share_col, "FP", "Int", "Data", "Leg / VEX / EVEX"
+            ),
+        );
+        out.span(Style::Muted, None, format_args!("  {}\n", "-".repeat(77)));
+        for row in &rows {
+            let width = SimdWidth::ALL[row.index];
+            let label = WIDTH_LABELS[row.index];
+            let row_style = highlight_count(row.count, Style::Plain);
+            let count_str = format_table_count(row.count, 9);
+            let all_pct = format_pct2(row.count, all);
+            let share_pct = format_pct1(row.count, simd_total);
+            let enc_str = format_enc_row(row.leg, row.vex, row.evex, row.count);
+            out.span(row_style, None, format_args!("  {label:<11}"));
+            out.span(
+                highlight_count(row.count, Style::Emphasis),
+                None,
+                format_args!("{count_str:>9}"),
+            );
+            out.span(
+                row_style,
+                None,
+                format_args!(" {all_pct:>6} {share_pct:>6}"),
+            );
+            if width == SimdWidth::Mask {
+                out.span(
+                    Style::Muted,
+                    None,
+                    format_args!(" {:>7} {:>7} {:>7}", "-", "-", "-"),
+                );
+            } else {
+                for val in [row.fp, row.int, row.data] {
+                    let s = format_table_count(val, 7);
+                    out.span(
+                        highlight_count(val, Style::Plain),
+                        None,
+                        format_args!(" {s:>7}"),
+                    );
+                }
+            }
+            out.span(row_style, None, format_args!("  {enc_str:>17}\n"));
+            if layout.expanded {
+                render_expanded_width_details(out, stats, row.filter, width, layout);
+            }
+        }
+        out.span(Style::Muted, None, format_args!("  {}\n", "-".repeat(77)));
+        let tot_count_str = format_table_count(simd_total, 9);
+        let tot_all_pct = format_pct2(simd_total, all);
+        let tot_share_pct = format_pct1(simd_total, simd_total);
+        let tot_enc = format_enc_total(tot_leg, tot_vex, tot_evex, simd_total);
+        out.span(Style::Emphasis, None, format_args!("  {:<11}", "Total"));
+        out.span(Style::Emphasis, None, format_args!("{tot_count_str:>9}"));
+        out.span(
+            Style::Emphasis,
+            None,
+            format_args!(" {tot_all_pct:>6} {tot_share_pct:>6}"),
+        );
+        for val in [tot_fp, tot_int, tot_data] {
+            let s = format_table_count(val, 7);
+            out.span(
+                highlight_count(val, Style::Emphasis),
+                None,
+                format_args!(" {s:>7}"),
+            );
+        }
+        out.span(Style::Emphasis, None, format_args!("  {tot_enc:>17}\n"));
+    } else {
+        out.wrapped_line(Style::Heading, layout.width, 4, "  SIMD Widths:");
+        for row in &rows {
+            let width = SimdWidth::ALL[row.index];
+            let label = WIDTH_LABELS[row.index];
+            let all_pct = format_pct2(row.count, all);
+            let share_pct = format_pct1(row.count, simd_total);
+            let share_tag = if f.is_active() { "filt" } else { "SIMD" };
+            let enc = format_enc_row(row.leg, row.vex, row.evex, row.count);
+            let enc_compact = enc.split('/').map(str::trim).collect::<Vec<_>>().join("/");
+            let line = if width == SimdWidth::Mask {
+                format!(
+                    "  {label}: {} ({all_pct} all | {share_pct} {share_tag}) | {enc_compact}",
+                    format_commas(row.count)
+                )
+            } else {
+                format!(
+                    "  {label}: {} ({all_pct} all | {share_pct} {share_tag}) | FP={} Int={} Data={} | {enc_compact}",
+                    format_commas(row.count),
+                    format_commas(row.fp),
+                    format_commas(row.int),
+                    format_commas(row.data),
+                )
+            };
+            out.wrapped_line(
+                highlight_count(row.count, Style::Plain),
+                layout.width,
+                4,
+                &line,
+            );
+            if layout.expanded {
+                render_expanded_width_details(out, stats, row.filter, width, layout);
+            }
+        }
+        let tot_all_pct = format_pct2(simd_total, all);
+        let tot_enc = format_enc_total(tot_leg, tot_vex, tot_evex, simd_total);
+        let tot_enc_compact = tot_enc
+            .split('/')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("/");
+        out.wrapped_line(
+            Style::Emphasis,
+            layout.width,
+            4,
+            &format!(
+                "  Total: {} ({tot_all_pct} all) | FP={} Int={} Data={} | {tot_enc_compact}",
+                format_commas(simd_total),
+                format_commas(tot_fp),
+                format_commas(tot_int),
+                format_commas(tot_data),
+            ),
+        );
+    }
+}
+
+fn render_fp_fma_block(
+    out: &mut Document<'_>,
+    stats: &AnalysisStats,
+    scope_total: u64,
+    config: &AuditConfig,
+    layout: Layout,
+) {
+    let fp = &stats.fp_precision;
+    let (packed, scalar) = (fp.packed(), fp.scalar());
+    let fp_total = packed + scalar;
+    let ratio = fp.packed_scalar_ratio().map_or_else(
+        || {
+            if packed == 0 {
+                "0:0".to_owned()
+            } else {
+                "inf:1".to_owned()
+            }
+        },
+        |r| format!("{r:.2}:1"),
+    );
+    let lanes = fp.lane_weighted_ops().map_or_else(
+        || "lanes N/A (unknown packed precision)".to_owned(),
+        |n| format!("{} lanes", format_commas_u128(n)),
+    );
+    summary_kv(
+        out,
+        layout,
+        "FP Math",
+        highlight_count(fp_total, Style::Emphasis),
+        &format!(
+            "{} ({}) | Packed:Scalar {}:{} ({ratio}) | {lanes}",
+            format_commas(fp_total),
+            format_fp_pct(fp_total, scope_total),
+            format_commas(packed),
+            format_commas(scalar),
+        ),
+    );
+
+    let mut prec_buckets = [
+        ("f64", fp.precision_total(FpPrecision::F64)),
+        ("f32", fp.precision_total(FpPrecision::F32)),
+        ("f16", fp.precision_total(FpPrecision::F16)),
+        ("unknown", fp.unknown_count()),
+    ];
+    let prec_text = if layout.expanded {
+        prec_buckets
+            .iter()
+            .map(|&(name, count)| {
+                format!(
+                    "{name} {} ({})",
+                    format_pct1(count, fp_total),
+                    format_commas(count)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else if fp_total == 0 {
+        "none".to_owned()
+    } else {
+        prec_buckets.sort_by_key(|a| Reverse(a.1));
+        prec_buckets
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(name, count)| {
+                format!(
+                    "{name} {} ({})",
+                    format_pct1(count, fp_total),
+                    format_commas(count)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    summary_kv(
+        out,
+        layout,
+        "Precision",
+        highlight_count(fp_total, Style::Plain),
+        &prec_text,
+    );
+    if layout.expanded {
+        for width in [
+            SimdWidth::Scalar,
+            SimdWidth::W128,
+            SimdWidth::W256,
+            SimdWidth::W512,
+        ] {
+            out.wrapped_line(
+                Style::Muted,
+                layout.width,
+                6,
+                &format!(
+                    "    {}: f16={}, f32={}, f64={}, unknown={}",
+                    WIDTH_KEYS[width as usize],
+                    format_commas(fp.count(width, FpPrecision::F16)),
+                    format_commas(fp.count(width, FpPrecision::F32)),
+                    format_commas(fp.count(width, FpPrecision::F64)),
+                    format_commas(fp.unknown_at_width(width)),
+                ),
+            );
+        }
+    }
+
+    let fm = &stats.fma;
+    let fma_tot = fm.fma3_total();
+    let u = &stats.unfused;
+    let unfused_win = u.windowed_total();
+    let unfused_adj = u.adjacent_total();
+    let fma_label = format!("FMA (w={})", config.fma_window);
+    let denom = fma_tot + unfused_win;
+    let widths: Vec<String> = FMA_WIDTH_LABELS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &name)| {
+            let f_cnt = fm.fma3_by_width[i];
+            let u_cnt = u.windowed[i];
+            (layout.expanded || f_cnt > 0 || u_cnt > 0)
+                .then(|| format!("{name}: {}/{}", format_commas(f_cnt), format_commas(u_cnt)))
+        })
+        .collect();
+    let fma_style = if fma_tot > 0 {
+        Style::Positive
+    } else if unfused_win > 0 {
+        Style::Warning
+    } else {
+        Style::Muted
+    };
+    let (fma_head, fma_bracket) = if denom == 0 {
+        (
+            "0 fused / 0 unfused".to_owned(),
+            layout.expanded.then(|| format!("[{}]", widths.join(", "))),
+        )
+    } else {
+        let rate = 100.0 * fma_tot as f64 / denom as f64;
+        (
+            format!(
+                "{} fused / {} unfused ({rate:.1}% rate, {} adj)",
+                format_commas(fma_tot),
+                format_commas(unfused_win),
+                format_commas(unfused_adj),
+            ),
+            Some(format!("[{}]", widths.join(", "))),
+        )
+    };
+    if let Some(bracket) = fma_bracket {
+        let combined = format!("{fma_head} {bracket}");
+        let prefix_len = 2 + text_width(&fma_label).max(11) + 2;
+        if prefix_len + text_width(&combined) <= layout.width || layout.width < 50 {
+            summary_kv(out, layout, &fma_label, fma_style, &combined);
+        } else {
+            summary_kv(out, layout, &fma_label, fma_style, &fma_head);
+            summary_continuation(out, layout, Style::Muted, &bracket);
+        }
+    } else {
+        summary_kv(out, layout, &fma_label, fma_style, &fma_head);
+    }
+    if layout.expanded && !fm.by_mnemonic.is_empty() {
+        let mut mnemonics: Vec<(&String, &u64)> = fm.by_mnemonic.iter().collect();
+        mnemonics.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let top_mn = mnemonics
+            .into_iter()
+            .take(8)
+            .map(|(m, &c)| format!("{}={}", safe_inline(m), format_commas(c)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.wrapped_line(
+            Style::Muted,
+            layout.width,
+            6,
+            &format!("    mnemonics: {top_mn}"),
+        );
+    }
+}
+
+fn render_spills_hazards_block(
+    out: &mut Document<'_>,
+    report: &AuditReport,
+    stats: &AnalysisStats,
+    scope_total: u64,
+    config: &AuditConfig,
+    selection: &FunctionFilter<'_>,
+    layout: Layout,
+) {
+    let (spills_text, spills_style) = if config.needs_pressure_analysis() {
+        match spill_totals(selection.functions(report)) {
+            Some((direct, folded)) => {
+                let total = direct + folded;
+                (
+                    format!(
+                        "{} ({} of insns | {} direct, {} folded)",
+                        format_commas_u128(total),
+                        format_pct2_u128(total, scope_total),
+                        format_commas_u128(direct),
+                        format_commas_u128(folded),
+                    ),
+                    if total == 0 {
+                        Style::Muted
+                    } else {
+                        Style::Plain
+                    },
+                )
+            }
+            None => ("N/A".to_owned(), Style::Muted),
+        }
+    } else {
+        let spills = stats
+            .simd
+            .sum(&FilterSpec::default().with_mem(MemMode::StackSpill));
+        (
+            format!(
+                "{} ({} of insns | SIMD stack accesses)",
+                format_commas(spills),
+                format_pct2(spills, scope_total),
+            ),
+            highlight_count(spills, Style::Plain),
+        )
+    };
+    summary_kv(out, layout, "Spills", spills_style, &spills_text);
+
+    let h = &stats.hazards;
+    let any_hazard =
+        h.sse_avx_hazards > 0 || h.horiz_ops > 0 || h.div_sqrt > 0 || h.gather_scatter > 0;
+    if !layout.expanded && !any_hazard {
+        let detail = if h.vzeroall > 0 {
+            format!(
+                "none (vzeroupper={}, vzeroall={})",
+                format_commas(h.vzeroupper),
+                format_commas(h.vzeroall)
+            )
+        } else {
+            format!("none (vzeroupper={})", format_commas(h.vzeroupper))
+        };
+        summary_kv(out, layout, "Hazards", Style::Muted, &detail);
+    } else {
+        let mut parts: Vec<(Style, String)> = Vec::new();
+        let mut push_part = |style: Style, item: String| {
+            if !parts.is_empty() {
+                parts.push((Style::Plain, " | ".to_owned()));
+            }
+            parts.push((style, item));
+        };
+        if h.sse_avx_hazards > 0 {
+            push_part(
+                Style::Negative,
+                format!("SSE<->AVX={} (!)", format_commas(h.sse_avx_hazards)),
+            );
+        } else if layout.expanded {
+            push_part(Style::Muted, "SSE<->AVX=0".to_owned());
+        }
+        if layout.expanded || h.vzeroupper > 0 {
+            push_part(
+                highlight_count(h.vzeroupper, Style::Plain),
+                format!("vzeroupper={}", format_commas(h.vzeroupper)),
+            );
+        }
+        if h.vzeroall > 0 {
+            push_part(
+                Style::Plain,
+                format!("vzeroall={}", format_commas(h.vzeroall)),
+            );
+        }
+        if layout.expanded || h.horiz_ops > 0 {
+            push_part(
+                highlight_count(h.horiz_ops, Style::Plain),
+                format!("vhadd={}", format_commas(h.horiz_ops)),
+            );
+        }
+        if layout.expanded || h.div_sqrt > 0 {
+            push_part(
+                highlight_count(h.div_sqrt, Style::Plain),
+                format!("div/sqrt={}", format_commas(h.div_sqrt)),
+            );
+        }
+        if layout.expanded || h.gather_scatter > 0 {
+            push_part(
+                highlight_count(h.gather_scatter, Style::Plain),
+                format!("gather/scatter={}", format_commas(h.gather_scatter)),
+            );
+        }
+        summary_kv_parts(out, layout, "Hazards", &parts);
+    }
+
+    if layout.expanded || h.gpr_vec_cross > 0 || h.fp_int_cross > 0 {
+        let mut parts = Vec::new();
+        if layout.expanded || h.gpr_vec_cross > 0 {
+            parts.push(format!("gpr<->vec={}", format_commas(h.gpr_vec_cross)));
+        }
+        if layout.expanded || h.fp_int_cross > 0 {
+            parts.push(format!("fp<->int={}", format_commas(h.fp_int_cross)));
+        }
+        let cross_style = if h.gpr_vec_cross == 0 && h.fp_int_cross == 0 {
+            Style::Muted
+        } else {
+            Style::Plain
+        };
+        summary_kv(out, layout, "Crossings", cross_style, &parts.join(" | "));
     }
 }
 
@@ -1065,258 +2017,95 @@ pub(crate) fn report_document_with_mca_failures<'a>(
             safe_inline(&report.binary.to_string_lossy())
         ),
         &format!(
-            "({:.2}ms via iced-x86 | {fmt}{dbghelp_suffix}) ===",
-            report.decode_ms
+            "({} | iced-x86 | {fmt}{dbghelp_suffix}) ===",
+            format_decode_ms(report.decode_ms)
         ),
     );
-    summary_metric(
+    let binary_simd = report.stats.simd.sum(&FilterSpec::default());
+    summary_kv(
         &mut out,
         layout,
-        "Total instructions",
+        "Binary",
         Style::Emphasis,
         &format!(
-            "{all} ({} funcs, {:.1} KB .text)",
-            report.functions.len(),
-            report.text_bytes as f64 / 1024.0
+            "{} insns | {} funcs | {} .text | {} SIMD",
+            format_commas(all),
+            format_commas(report.functions.len() as u64),
+            format_bytes(report.text_bytes),
+            format_pct2(binary_simd, all),
         ),
     );
+    render_isa_summary(&mut out, stats, scope_total, layout);
     if active {
-        summary_metric(
+        let scope_simd = stats.simd.sum(&FilterSpec::default());
+        let share = if f.has_simd_filter() {
+            format!(
+                "{} SIMD | {} all",
+                format_pct1(filtered, scope_simd),
+                format_pct2(filtered, all)
+            )
+        } else {
+            format!("{} all", format_pct2(filtered, all))
+        };
+        summary_kv(
             &mut out,
             layout,
-            "Active filter",
+            "Filter",
             Style::Warning,
             &format!(
-                "{} -> matched {filtered} ({:.3}% of binary)",
+                "{} -> {} matched ({share})",
                 safe_inline(&filter_description(config)),
-                pct(filtered, all)
+                format_commas(filtered),
             ),
         );
     }
     if selected.is_some() {
-        summary_metric(
+        let func_word = if functions == 1 { "func" } else { "funcs" };
+        summary_kv(
             &mut out,
             layout,
-            "Selected functions",
+            "Selected",
             Style::Emphasis,
-            &format!("{functions} ({scope_total} instructions before SIMD/ISA filters)"),
+            &format!(
+                "{} {func_word} ({} insns before SIMD/ISA filters)",
+                format_commas(functions as u64),
+                format_commas(scope_total)
+            ),
         );
     }
-    out.wrapped_line(
-        Style::Heading,
-        layout.width,
-        4,
-        "  SIMD width breakdown (non-SIMD instructions excluded):",
-    );
-    for (i, label) in WIDTHS.iter().enumerate() {
-        let Some(row) = restrict(f, MatrixAxis::Width, i) else {
-            continue;
-        };
-        let count = stats.simd.sum(&row);
-        if active && count == 0 && matches!(SimdWidth::ALL[i], SimdWidth::W512 | SimdWidth::Mask) {
-            continue;
-        }
-        summary_metric(
-            &mut out,
-            layout,
-            label,
-            highlight_count(count, Style::Emphasis),
-            &format!("{count} {}", percentages(count, filtered, all, active)),
-        );
-        if layout.expanded {
-            for axis in [MatrixAxis::Op, MatrixAxis::Mem, MatrixAxis::Enc] {
-                if axis == MatrixAxis::Op && SimdWidth::ALL[i] == SimdWidth::Mask {
-                    continue;
-                }
-                let detail = labels(axis)
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, name)| {
-                        let bucket = restrict(row, axis, j)?;
-                        let count = stats.simd.sum(&bucket);
-                        (axis != MatrixAxis::Op || count != 0).then(|| format!("{name}={count}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if detail.is_empty() {
-                    continue;
-                }
-                out.wrapped_line(
-                    Style::Muted,
-                    layout.width,
-                    6,
-                    &format!("    {}: {detail}", axis_name(axis)),
-                );
-            }
-        }
-    }
 
-    // These independent counters have no joint four-axis storage. Report
-    // them on the entire selected function scope, never as filtered counts.
-    let scope = if selected.is_some() {
-        "selected functions"
-    } else {
-        "whole binary"
-    };
-    out.wrapped_line(
-        Style::Heading,
-        layout.width,
-        4,
-        &format!("  Diagnostics ({scope}; independent of SIMD/ISA filters):"),
-    );
-    let fp = &stats.fp_precision;
-    let (packed, scalar) = (fp.packed(), fp.scalar());
-    let ratio = fp.packed_scalar_ratio().map_or_else(
-        || {
-            if packed == 0 {
-                "0:0".to_owned()
-            } else {
-                "inf:1".to_owned()
-            }
-        },
-        |r| format!("{r:.2}:1"),
-    );
-    let lanes = fp.lane_weighted_ops().map_or_else(
-        || "unavailable (unknown packed precision)".to_owned(),
-        |n| n.to_string(),
-    );
-    summary_metric(
-        &mut out,
-        layout,
-        "True FP Compute",
-        Style::Emphasis,
-        &format!(
-            "Packed:Scalar = {packed}:{scalar} ({ratio}) | lane-weighted ops={lanes} (excl. zero/mov)"
-        ),
-    );
-    let precision = format!(
-        "f16={}, f32={}, f64={}, unknown={}",
-        fp.precision_total(FpPrecision::F16),
-        fp.precision_total(FpPrecision::F32),
-        fp.precision_total(FpPrecision::F64),
-        fp.unknown_count()
-    );
-    summary_metric(&mut out, layout, "FP precision", Style::Plain, &precision);
-    if layout.expanded {
-        for width in [
-            SimdWidth::Scalar,
-            SimdWidth::W128,
-            SimdWidth::W256,
-            SimdWidth::W512,
-        ] {
-            out.wrapped_line(
-                Style::Plain,
-                layout.width,
-                6,
-                &format!(
-                    "    {}: f16={}, f32={}, f64={}, unknown={}",
-                    WIDTH_KEYS[width as usize],
-                    fp.count(width, FpPrecision::F16),
-                    fp.count(width, FpPrecision::F32),
-                    fp.count(width, FpPrecision::F64),
-                    fp.unknown_at_width(width),
-                ),
-            );
-        }
-    }
+    render_simd_table(&mut out, stats, f, all, layout);
 
-    let generations: Vec<_> = IsaGen::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| format!("{}={:.2}%", ISA[i], pct(stats.isa.count(v), scope_total)))
-        .collect();
-    let histogram = format!(
-        "{}{}",
-        generations.join(", "),
-        if stats.isa.likely_runtime_dispatch() {
-            " [likely runtime CPU dispatch]"
+    let _ = out.write_char('\n');
+    // Independent counters have no joint four-axis storage. Only print the
+    // scope disclaimer when an instruction filter is actually active.
+    if f.is_active() {
+        let heading = if selected.is_some() {
+            "  Selected-function diagnostics (independent of active filters):"
         } else {
-            ""
-        }
-    );
-    summary_metric(
+            "  Whole-binary diagnostics (independent of active filters):"
+        };
+        out.wrapped_line(Style::Muted, layout.width, 4, heading);
+    }
+    render_fp_fma_block(&mut out, stats, scope_total, config, layout);
+
+    let _ = out.write_char('\n');
+    render_spills_hazards_block(
         &mut out,
+        report,
+        stats,
+        scope_total,
+        config,
+        &selection,
         layout,
-        "ISA Generations",
-        Style::Plain,
-        &histogram,
     );
-    let minimum = stats
-        .isa
-        .effective_minimum_isa()
-        .map_or("unknown", |v| ISA[v as usize]);
-    summary_metric(
-        &mut out,
-        layout,
-        "Effective minimum ISA (observed)",
-        Style::Plain,
-        &format!(
-            "{minimum}{}",
-            if stats.isa.has_extensions() {
-                " + ext"
-            } else {
-                ""
-            }
-        ),
-    );
-    let fm = &stats.fma;
-    let [scalar, w128, w256, w512] = fm.fma3_by_width;
-    let total = fm.fma3_total();
-    summary_metric(
-        &mut out,
-        layout,
-        "FMA3 TOTAL",
-        highlight_count(total, Style::Positive),
-        &format!(
-            "{total} ({:.3}%) [scalar={scalar}, 128b={w128}, 256b={w256}, 512b={w512}]",
-            pct(total, scope_total)
-        ),
-    );
-    let u = &stats.unfused;
-    let total = u.windowed_total();
-    summary_metric(
-        &mut out,
-        layout,
-        &format!("Unfused (win={})", config.fma_window),
-        highlight_count(total, Style::Warning),
-        &format!(
-            "windowed={total} (adj={}) [s={}, 128b={}, 256b={}, 512b={}]",
-            u.adjacent_total(),
-            u.windowed[0],
-            u.windowed[1],
-            u.windowed[2],
-            u.windowed[3]
-        ),
-    );
-    let h = &stats.hazards;
-    let spills = if config.needs_pressure_analysis() {
-        match spill_totals(selection.functions(report)) {
-            Some((direct, folded)) => format!("spills={direct} direct + {folded} folded"),
-            None => "spills=N/A".into(),
-        }
-    } else {
-        let spills = stats
-            .simd
-            .sum(&FilterSpec::default().with_mem(MemMode::StackSpill));
-        format!("spills={spills} (SIMD stack accesses)")
-    };
-    summary_metric(
-        &mut out,
-        layout,
-        "Spills & Hazards",
-        highlight_count(h.sse_avx_hazards, Style::Warning),
-        &format!("{spills} | SSE<->AVX={}", h.sse_avx_hazards),
-    );
-    out.wrapped_line(
-        Style::Muted, layout.width, 4,
-        &format!("    vzeroupper={} | vhadd={} | div/sqrt={} | gather/scatter={} | gpr<->vec={} | fp<->int={}",
-            h.vzeroupper, h.horiz_ops, h.div_sqrt, h.gather_scatter, h.gpr_vec_cross, h.fp_int_cross),
-    );
+
     if let Some(axes) = config.matrix {
         render_matrix(&mut out, &stats.simd, f, axes, active, layout)?;
     }
     let top = config.effective_top();
-    if (top.is_some() || config.by_crate) && f.is_active() {
+    let crate_table_visible = config.by_crate && !by_crate_only_unknown(report, &selection);
+    if (top.is_some() || crate_table_visible) && f.is_active() {
         let _ = out.write_char('\n');
         out.wrapped_line(
             Style::Muted, layout.width, 4,
@@ -1952,7 +2741,7 @@ mod tests {
         )
         .unwrap()
         .into_text(false);
-        assert!(expanded.contains("Diagnostics (whole binary; independent of SIMD/ISA filters)"));
+        assert!(expanded.contains("Whole-binary diagnostics (independent of active filters):"));
         assert!(expanded.contains("512: f16=0, f32=0, f64=0, unknown=1"));
     }
 
@@ -2055,7 +2844,7 @@ mod tests {
                         .sum::<usize>();
                     assert!(cells <= width, "{cells} > {width}: {line}");
                 }
-                let heading = plain.split_once("Total instructions").unwrap().0;
+                let heading = plain.split_once("Binary").unwrap().0;
                 let path: String = heading.chars().filter(|&ch| ch == 'p').collect();
                 assert_eq!(path, "p".repeat(64));
                 assert!(heading.contains(".exe"));
@@ -2210,21 +2999,28 @@ mod tests {
         let out = report_document(&r, &c, Layout::from_widths(Some(100), None, None, true))
             .unwrap()
             .into_text(false);
-        assert!(out.contains("matched 3 (30.000% of binary)"));
-        assert!(out.contains("2 (66.67% of filt | 20.000% of all)\n    op: fp=2\n"));
-        assert!(!out.contains(", int=0"));
-        assert!(!out.contains("512-bit (zmm)"));
-        assert!(!out.contains("Opmask (k0-k7)"));
-        assert!(out.contains("Packed:Scalar = 2:1 (2.00:1) | lane-weighted ops=7"));
-        assert_eq!(
-            percentages(0, 0, 0, true),
-            "(0.00% of filt | 0.000% of all)"
+        assert!(
+            out.contains("-> 3 matched (75.0% SIMD | 30.00% all)"),
+            "{out}"
         );
+        assert!(out.contains("%Filt"), "{out}");
+        assert!(out.contains("128-bit"), "{out}");
+        assert!(out.contains("20.00%"), "{out}");
+        assert!(out.contains("66.7%"), "{out}");
+        assert!(
+            out.contains("Packed:Scalar 2:1 (2.00:1) | 7 lanes"),
+            "{out}"
+        );
+        assert_eq!(format_pct1(0, 0), "0.0%");
+        assert_eq!(format_pct2(0, 0), "0.00%");
+        let default_out = render_report(&r, &c).unwrap();
+        assert!(!default_out.contains("512-bit"), "{default_out}");
+        assert!(!default_out.contains("Opmask"), "{default_out}");
         let c = AuditConfig {
             filter: FilterSpec::default().with_op(OpClass::ZeroIdiom).no_zero(),
             ..c
         };
-        assert!(render_report(&r, &c).unwrap().contains("matched 0"));
+        assert!(render_report(&r, &c).unwrap().contains("-> 0 matched"));
     }
     #[test]
     fn all_ordered_matrices_preserve_joint_filtered_row_totals() {
@@ -2369,7 +3165,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_width_details_keep_only_relevant_operation_buckets() {
+    fn expanded_width_details_expand_data_and_keep_opmask_op_free() {
         let mut report = fixture();
         report.stats.record_instruction(
             IsaGen::V4,
@@ -2388,15 +3184,22 @@ mod tests {
         )
         .unwrap()
         .into_text(false);
-        assert!(expanded.contains("op: fp=2, zero=1"));
+        assert!(
+            expanded.contains("data: logic=0, zero=1, shuf=0, mov=0, cvt=0"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("mem : reg=2, load=1, store=0, spill=0"),
+            "{expanded}"
+        );
         let mask = expanded
-            .split_once("Opmask (k0-k7)")
+            .split_once("Opmask")
             .unwrap()
             .1
-            .split_once("Diagnostics")
+            .split_once("Total")
             .unwrap()
             .0;
-        assert!(!mask.contains("op:"), "{mask}");
+        assert!(!mask.contains("data:"), "{mask}");
         assert!(mask.contains("evex=1"), "{mask}");
     }
     #[test]
@@ -2415,12 +3218,12 @@ mod tests {
             crate_prefix: Some("Game".into()),
             ..AuditConfig::default()
         };
-        assert!(render_report(&r, &c).unwrap().contains("matched 10"));
+        assert!(render_report(&r, &c).unwrap().contains("-> 10 matched"));
         let c = AuditConfig {
             crate_prefix: Some("Other".into()),
             ..c
         };
-        assert!(render_report(&r, &c).unwrap().contains("matched 0"));
+        assert!(render_report(&r, &c).unwrap().contains("-> 0 matched"));
     }
 
     fn function(
@@ -2820,7 +3623,7 @@ mod tests {
         assert_eq!(cells("beta"), ["9/16(8)", "1(0)", "0/10"]);
         assert_eq!(cells("gamma"), ["3/16(1)", "9(5)", "0/10"]);
         assert_eq!(cells("alpha"), ["N/A", "N/A", "N/A"]);
-        assert!(out.contains("spills=N/A"));
+        assert!(out.contains("Spills     : N/A"), "{out}");
 
         // Verify vertical pipe alignment between --top header and every data row.
         let top_lines: Vec<_> = out
@@ -2951,9 +3754,12 @@ mod tests {
             )
             .unwrap()
             .into_text(false);
-            assert!(out.contains("matched 20 (44.444% of binary)"));
-            assert!(out.contains("Selected functions : 1 (20 instructions"));
-            assert!(out.contains("spills=2 direct + 3 folded"));
+            assert!(out.contains("-> 20 matched (44.44% all)"), "{out}");
+            assert!(out.contains("Selected   : 1 func (20 insns"), "{out}");
+            assert!(
+                out.contains("Spills     : 5 (25.00% of insns | 2 direct, 3 folded)"),
+                "{out}"
+            );
             assert!(out.contains("Top 1 Functions"));
             let names = ranked_names(&out);
             assert_eq!(names.len(), 1);
@@ -2978,7 +3784,7 @@ mod tests {
             ..config
         };
         let out = render_report(&report, &config).unwrap();
-        assert!(out.contains("matched 0"));
+        assert!(out.contains("-> 0 matched"), "{out}");
         assert!(out.contains("Top 0 Functions"));
         assert!(ranked_names(&out).is_empty());
 
@@ -3021,5 +3827,271 @@ mod tests {
             out_explicit.contains("+ dbghelp=C:\\tools\\proxy.dll) ==="),
             "{out_explicit}"
         );
+    }
+
+    #[test]
+    fn compact_80col_dashboard_elides_zeros_computes_ratios_and_highlights_hazards() {
+        let mut report = AuditReport {
+            binary: r"C:\llvm\bin\clang.exe".into(),
+            format: BinaryFormat::Pe64,
+            text_bytes: 76_859_801, // 73.3 MB
+            decode_ms: 414.2,
+            ..Default::default()
+        };
+        // Populate representative counts via tensor & histograms without huge loops.
+        let mut s: AnalysisStats = serde_json::from_value(serde_json::json!({
+            "simd": {
+                "tensor": super::super::model::SimdTensor::default(),
+                "by_isa": [null, null, null, null, null]
+            },
+            "isa": { "counts": [18_058_300, 120, 7_200, 1_700, 43] },
+            "fp_precision": {
+                "by_width": [
+                    [0, 480, 2_063],
+                    [0, 16, 129],
+                    [0, 0, 8],
+                    [0, 0, 0]
+                ],
+                "unknown": [0, 0, 0, 0]
+            },
+            "fma": {
+                "scalar": 270,
+                "w128": 0,
+                "w256": 0,
+                "w512": 0,
+                "by_mnemonic": { "vfmadd213sd": 200, "vfmadd132sd": 70 },
+                "fma3_by_width": [270, 0, 0, 0]
+            },
+            "unfused": {
+                "adjacent": [103, 0, 0, 0],
+                "windowed": [342, 0, 0, 0]
+            },
+            "hazards": {
+                "sse_avx_hazards": 1,
+                "vzeroupper": 59,
+                "vzeroall": 0,
+                "div_sqrt": 289,
+                "gather_scatter": 0,
+                "horiz_ops": 0,
+                "gpr_vec_cross": 6_012,
+                "fp_int_cross": 90
+            }
+        }))
+        .unwrap();
+        // Set exact SIMD tensor values across widths, ops, and encodings.
+        let mut tensor = super::super::model::SimdTensor::default();
+        // Scalar: 2,543 FP (2,260 leg, 283 vex) + 5,428 Data (5,392 leg, 36 vex) = 7,971
+        tensor.0[SimdWidth::Scalar as usize][OpClass::FpArith as usize][0]
+            [Encoding::Legacy as usize] = 2_260;
+        tensor.0[SimdWidth::Scalar as usize][OpClass::FpArith as usize][0]
+            [Encoding::Vex as usize] = 283;
+        tensor.0[SimdWidth::Scalar as usize][OpClass::Move as usize][0]
+            [Encoding::Legacy as usize] = 5_392;
+        tensor.0[SimdWidth::Scalar as usize][OpClass::Move as usize][0][Encoding::Vex as usize] =
+            36;
+        // 128-bit: 145 FP + 21,400 Int + 516,422 Data = 537,967 (99% leg, <1% vex, <1% evex)
+        tensor.0[SimdWidth::W128 as usize][OpClass::FpArith as usize][0]
+            [Encoding::Legacy as usize] = 145;
+        tensor.0[SimdWidth::W128 as usize][OpClass::IntArith as usize][0]
+            [Encoding::Legacy as usize] = 21_000;
+        tensor.0[SimdWidth::W128 as usize][OpClass::IntArith as usize][0][Encoding::Vex as usize] =
+            400;
+        tensor.0[SimdWidth::W128 as usize][OpClass::Move as usize][0][Encoding::Legacy as usize] =
+            515_122;
+        tensor.0[SimdWidth::W128 as usize][OpClass::ZeroIdiom as usize][0]
+            [Encoding::Vex as usize] = 800;
+        tensor.0[SimdWidth::W128 as usize][OpClass::Logic as usize][0][Encoding::Evex as usize] =
+            500;
+        // 256-bit: 8 FP + 610 Int + 2,577 Data = 3,195 (94% vex, 6% evex)
+        tensor.0[SimdWidth::W256 as usize][OpClass::FpArith as usize][0][Encoding::Vex as usize] =
+            8;
+        tensor.0[SimdWidth::W256 as usize][OpClass::IntArith as usize][0][Encoding::Vex as usize] =
+            610;
+        tensor.0[SimdWidth::W256 as usize][OpClass::Move as usize][0][Encoding::Vex as usize] =
+            2_385;
+        tensor.0[SimdWidth::W256 as usize][OpClass::Move as usize][0][Encoding::Evex as usize] =
+            192;
+        // 512-bit: 0 FP + 120 Int + 895 Data = 1,015 (100% evex)
+        tensor.0[SimdWidth::W512 as usize][OpClass::IntArith as usize][0]
+            [Encoding::Evex as usize] = 120;
+        tensor.0[SimdWidth::W512 as usize][OpClass::Move as usize][0][Encoding::Evex as usize] =
+            895;
+        // Opmask: 5 (100% vex)
+        tensor.0[SimdWidth::Mask as usize][OpClass::Logic as usize][0][Encoding::Vex as usize] = 5;
+        s.simd = serde_json::from_value(serde_json::json!({
+            "tensor": tensor,
+            "by_isa": [null, null, null, null, null]
+        }))
+        .unwrap();
+        report.stats = s;
+        // Single synthetic unknown function carrying pressure totals for spill test + --by-crate skip.
+        report.functions = vec![FunctionReport {
+            crate_or_ns: "unknown".into(),
+            pressure: Some(RegisterPressure {
+                direct_spills: 1_660_834,
+                folded_spills: 132_290,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let config = AuditConfig {
+            pressure: true,
+            by_crate: true,
+            ..Default::default()
+        };
+        let doc = report_document(
+            &report,
+            &config,
+            Layout::from_widths(Some(80), None, None, false),
+        )
+        .unwrap();
+        assert!(
+            doc.spans()
+                .any(|span| span.style == Style::Negative && span.text == "SSE<->AVX=1 (!)")
+        );
+        let plain = doc.into_text(false);
+        for line in plain.lines() {
+            assert!(
+                text_width(line) <= 80,
+                "line exceeds 80 cols ({}): {line}",
+                text_width(line)
+            );
+        }
+        for expected in [
+            "=== cargo-fma audit: C:\\llvm\\bin\\clang.exe (414ms | iced-x86 | PE64) ===",
+            "  Binary     : 18,067,363 insns | 1 funcs | 73.3 MB .text | 3.05% SIMD",
+            "  ISA        : baseline v1 (99.95%) -> peak v4 + ext [runtime CPU dispatch]",
+            "               v1 99.95% | v3 0.04% (7.2k) | v4 0.01% (1.7k) | v2/ext <0.01%",
+            "  SIMD Widths    Count   %All  %SIMD      FP     Int    Data   Leg / VEX / EVEX",
+            "  Scalar         7,971  0.04%   1.4%   2,543       0   5,428   96% /  4% /   0%",
+            "  128-bit      537,967  2.98%  97.8%     145  21,400 516,422   99% / <1% /  <1%",
+            "  256-bit        3,195  0.02%   0.6%       8     610   2,577    0% / 94% /   6%",
+            "  512-bit        1,015  0.01%   0.2%       0     120     895    0% /  0% / 100%",
+            "  Opmask             5 <0.01%  <0.1%       -       -       -    0% /100% /   0%",
+            "  Total        550,153  3.05% 100.0%   2,696  22,130 525,322  98.9 / 0.8 / 0.3%",
+            "  FP Math    : 2,696 (0.015%) | Packed:Scalar 153:2,543 (0.06:1) | 2,897 lanes",
+            "  Precision  : f64 81.6% (2,200) | f32 18.4% (496)",
+            "  FMA (w=8)  : 270 fused / 342 unfused (44.1% rate, 103 adj) [s: 270/342]",
+            "  Spills     : 1,793,124 (9.92% of insns | 1,660,834 direct, 132,290 folded)",
+            "  Hazards    : SSE<->AVX=1 (!) | vzeroupper=59 | div/sqrt=289",
+            "  Crossings  : gpr<->vec=6,012 | fp<->int=90",
+            "  Crate rollup: skipped (100% unresolved symbols; pass --pdb or --dbghelp)",
+        ] {
+            assert!(
+                plain.contains(expected),
+                "missing `{expected}` in:\n{plain}"
+            );
+        }
+        // Whole-binary disclaimer must NOT appear when no filter is active.
+        assert!(!plain.contains("Whole-binary diagnostics"), "{plain}");
+        assert!(!plain.contains("vhadd=0"), "{plain}");
+        assert!(!plain.contains("gather/scatter=0"), "{plain}");
+        assert!(!plain.contains("f16=0"), "{plain}");
+
+        // Under --expanded: zero buckets and top FMA3 mnemonics appear explicitly.
+        let expanded = report_document(
+            &report,
+            &config,
+            Layout::from_widths(Some(100), None, None, true),
+        )
+        .unwrap()
+        .into_text(false);
+        for expected in [
+            "vhadd=0",
+            "gather/scatter=0",
+            "f16 0.0% (0)",
+            "unknown 0.0% (0)",
+            "128b: 0/0",
+            "mnemonics: vfmadd213sd=200, vfmadd132sd=70",
+        ] {
+            assert!(
+                expanded.contains(expected),
+                "missing `{expected}` in:\n{expanded}"
+            );
+        }
+
+        // With active filter: %Filt replaces %SIMD and Whole-binary diagnostics appears.
+        let filtered_cfg = AuditConfig {
+            filter: FilterSpec::default().arith().no_zero(),
+            ..Default::default()
+        };
+        let filtered = report_document(
+            &report,
+            &filtered_cfg,
+            Layout::from_widths(Some(80), None, None, false),
+        )
+        .unwrap()
+        .into_text(false);
+        assert!(filtered.contains("%Filt"), "{filtered}");
+        assert!(
+            filtered.contains("-> 24,826 matched (4.5% SIMD | 0.14% all)"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("Whole-binary diagnostics (independent of active filters):"),
+            "{filtered}"
+        );
+        assert!(!filtered.contains("Opmask"), "{filtered}");
+        for line in filtered.lines() {
+            assert!(
+                text_width(line) <= 80,
+                "filtered line exceeds 80 cols: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_hazards_zero_crossings_and_huge_table_counts_stay_within_80_columns() {
+        let mut report = AuditReport {
+            binary: "huge.exe".into(),
+            format: BinaryFormat::Pe64,
+            ..Default::default()
+        };
+        let mut tensor = super::super::model::SimdTensor::default();
+        tensor.0[SimdWidth::W128 as usize][OpClass::Move as usize][0][Encoding::Legacy as usize] =
+            12_400_000;
+        report.stats = serde_json::from_value(serde_json::json!({
+            "simd": {
+                "tensor": tensor,
+                "by_isa": [null, null, null, null, null]
+            },
+            "isa": { "counts": [50_000_000, 0, 0, 0, 0] },
+            "fp_precision": { "by_width": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]], "unknown": [0, 0, 0, 0] },
+            "fma": { "scalar": 0, "w128": 0, "w256": 0, "w512": 0, "by_mnemonic": {}, "fma3_by_width": [0, 0, 0, 0] },
+            "unfused": { "adjacent": [0, 0, 0, 0], "windowed": [0, 0, 0, 0] },
+            "hazards": {
+                "sse_avx_hazards": 0,
+                "vzeroupper": 7,
+                "vzeroall": 0,
+                "div_sqrt": 0,
+                "gather_scatter": 0,
+                "horiz_ops": 0,
+                "gpr_vec_cross": 0,
+                "fp_int_cross": 0
+            }
+        }))
+        .unwrap();
+        let plain = report_document(
+            &report,
+            &AuditConfig::default(),
+            Layout::from_widths(Some(80), None, None, false),
+        )
+        .unwrap()
+        .into_text(false);
+        for line in plain.lines() {
+            assert!(text_width(line) <= 80, "line exceeds 80 cols: {line}");
+        }
+        assert!(plain.contains("12.4M"), "{plain}");
+        assert!(
+            plain.contains("FMA (w=8)  : 0 fused / 0 unfused\n"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("Hazards    : none (vzeroupper=7)\n"),
+            "{plain}"
+        );
+        assert!(!plain.contains("Crossings"), "{plain}");
+        assert!(!plain.contains("512-bit"), "{plain}");
+        assert!(!plain.contains("Opmask"), "{plain}");
     }
 }
