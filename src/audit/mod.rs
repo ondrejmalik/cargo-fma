@@ -3527,7 +3527,7 @@ mod tests {
             parse("x --top 2 --pressure --by-crate --sym Transform --crate Game").unwrap();
         let report = analyze_report(&listing.0, &config).unwrap();
         let out = render::render_report(&report, &config).unwrap();
-        assert!(out.contains("Selected functions : 1"), "{out}");
+        assert!(out.contains("Selected   : 1 func"), "{out}");
         assert!(out.contains("Game.Transform:Update"), "{out}");
         assert!(out.contains("1(1)"), "{out}");
         assert!(!out.contains("Other.Type"), "{out}");

@@ -951,8 +951,14 @@ mod tests {
         assert_eq!(mixed.stats.fma.total(), 7);
         assert_eq!(mixed.stats.fma.fma3_by_width, [1, 1, 1, 2]);
         let text = crate::audit::render::render_report(&mixed, &AuditConfig::default()).unwrap();
-        assert!(text.contains("FMA3 TOTAL         : 5 "));
-        assert!(text.contains("[scalar=1, 128b=1, 256b=1, 512b=2]"));
+        assert!(
+            text.contains("FMA (w=8)  : 5 fused / 0 unfused (100.0% rate, 0 adj)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[s: 1/0, 128b: 1/0, 256b: 1/0, 512b: 2/0]"),
+            "{text}"
+        );
         let json = crate::audit::render::render_json(&mixed, &AuditConfig::default()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json["fma3_total"], 5);

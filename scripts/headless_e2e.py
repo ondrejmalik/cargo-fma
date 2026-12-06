@@ -104,7 +104,7 @@ def verify_smoke_project(binary: Path) -> None:
             )
         if not bin_abs.is_file():
             raise SystemExit(f"headless_e2e: expected built binary at {bin_abs}")
-        if "via iced-x86 | " not in r_fast.stdout or "Top 2 Functions:" not in r_fast.stdout:
+        if "| iced-x86 | " not in r_fast.stdout or "Top 2 Functions:" not in r_fast.stdout:
             raise SystemExit(f"headless_e2e: fast audit missing iced-x86 header:\n{r_fast.stdout}")
 
         run_fast = subprocess.run([str(bin_abs)], cwd=proj, capture_output=True, text=True, timeout=30)
@@ -122,7 +122,7 @@ def verify_smoke_project(binary: Path) -> None:
             cwd=proj, env=contract_env, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=180,
         )
-        if (r_contract.returncode != 0 or "via iced-x86 | " not in r_contract.stdout
+        if (r_contract.returncode != 0 or "| iced-x86 | " not in r_contract.stdout
                 or "Top 3 Functions:" not in r_contract.stdout):
             raise SystemExit(f"headless_e2e: contract audit failed:\n{r_contract.stdout}\n{r_contract.stderr}")
         run_contract = subprocess.run([str(proj / contract_bin)], cwd=proj, capture_output=True, text=True, timeout=30)
@@ -157,12 +157,12 @@ def verify_smoke_project(binary: Path) -> None:
             raise SystemExit(f"headless_e2e: nuclear smoke binary output unexpected: {run_nuc.stdout!r}")
 
         audit_out = r_nuc.stdout
-        if not re.search(r"FMA3 TOTAL\s*:\s*[1-9][0-9]*\s", audit_out):
+        if not re.search(r"FMA \(w=8\)\s*:\s*[1-9][0-9,]* fused", audit_out):
             raise SystemExit(f"headless_e2e: nuclear audit reported 0 FMA3 instructions:\n{audit_out}")
         for required_label in (
-            "via iced-x86 | ", "Scalar FP (ss/sd)", "128-bit (xmm)", "256-bit (ymm)",
-            "True FP Compute", "ISA Generations", "Unfused (win=8)", "Spills & Hazards",
-            "Top 1 Functions:",
+            "| iced-x86 | ", "Binary     :", "ISA        :", "SIMD Widths",
+            "Scalar", "128-bit", "256-bit", "FP Math    :", "Precision  :",
+            "FMA (w=8)  :", "Spills     :", "Hazards    :", "Top 1 Functions:",
         ):
             if required_label not in audit_out:
                 raise SystemExit(f"headless_e2e: nuclear audit missing `{required_label}`:\n{audit_out}")
@@ -186,14 +186,14 @@ def verify_smoke_project(binary: Path) -> None:
         )
         if has_mca:
             if r_mca.returncode != 0 or any(label not in r_mca.stdout for label in (
-                "via iced-x86 | ", "Top 1 Functions:", "IPC | RThru | Bottleneck",
+                "| iced-x86 | ", "Top 1 Functions:", "IPC | RThru | Bottleneck",
             )):
                 raise SystemExit(f"headless_e2e: MCA audit failed:\n{r_mca.stdout}\n{r_mca.stderr}")
             print("headless_e2e: real post-build MCA forwarding passed")
         else:
             if (r_mca.returncode != 1
                     or "llvm-mca not found in the Rust sysroot or PATH" not in r_mca.stderr
-                    or "via iced-x86 | " in r_mca.stdout):
+                    or "| iced-x86 | " in r_mca.stdout):
                 raise SystemExit(f"headless_e2e: missing MCA tool did not fail explicitly:\n{r_mca.stdout}\n{r_mca.stderr}")
             print("headless_e2e: llvm-mca absent; verified explicit failure of post-build MCA forwarding")
 
@@ -208,7 +208,7 @@ def verify_smoke_project(binary: Path) -> None:
             errors="replace",
             timeout=60,
         )
-        if r_aud.returncode != 0 or not re.search(r"FMA3 TOTAL\s*:\s*[1-9][0-9]*\s", r_aud.stdout):
+        if r_aud.returncode != 0 or not re.search(r"FMA \(w=8\)\s*:\s*[1-9][0-9,]* fused", r_aud.stdout):
             raise SystemExit(f"headless_e2e: standalone audit failed:\n{r_aud.stdout}\n{r_aud.stderr}")
 
         r_filter = subprocess.run(
@@ -219,16 +219,18 @@ def verify_smoke_project(binary: Path) -> None:
         )
         if r_filter.returncode != 0:
             raise SystemExit(f"headless_e2e: filtered audit failed:\n{r_filter.stdout}\n{r_filter.stderr}")
-        for label in ("via iced-x86 | ", "Active filter", "% of filt", "% of all",
-                      "2D Cross-Tab Matrix (width,op)", "Unfused (win=4)"):
+        for label in ("| iced-x86 | ", "Filter     :", "%Filt", "%All",
+                      "Whole-binary diagnostics (independent of active filters):",
+                      "2D Cross-Tab Matrix (width,op)", "FMA (w=4)  :"):
             if label not in r_filter.stdout:
                 raise SystemExit(f"headless_e2e: filtered audit missing {label}:\n{r_filter.stdout}")
-        matched = re.search(r"-> matched (\d+)", r_filter.stdout)
+        matched = re.search(r"-> ([0-9,]+) matched", r_filter.stdout)
         matrix = r_filter.stdout.split("2D Cross-Tab Matrix", 1)[1]
         rows = [line.split("|") for line in matrix.splitlines() if "|" in line and "TOTAL" not in line]
-        if not matched or int(matched[1]) <= 0 or not rows:
+        matched_count = int(matched[1].replace(",", "")) if matched else 0
+        if not matched or matched_count <= 0 or not rows:
             raise SystemExit(f"headless_e2e: empty filtered arithmetic matrix:\n{r_filter.stdout}")
-        if any(sum(map(int, row[1].split())) != int(row[2]) for row in rows) or sum(int(row[2]) for row in rows) != int(matched[1]):
+        if any(sum(map(int, row[1].split())) != int(row[2]) for row in rows) or sum(int(row[2]) for row in rows) != matched_count:
             raise SystemExit(f"headless_e2e: inconsistent filtered matrix totals:\n{r_filter.stdout}")
 
         def audit_json(*args: str, expected_rc: int = 0) -> tuple[dict, str]:
@@ -313,8 +315,8 @@ def verify_jit_audit(binary: Path) -> None:
              "--crate", "Game", "--fp", "--matrix", "width,enc"],
             env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
-        for label in ("via iced-x86 | RyuJIT", "Selected functions : 1", "matched 2",
-                      "Packed:Scalar = 1:1 (1.00:1) | lane-weighted ops=5", "2D Cross-Tab Matrix (width,enc)"):
+        for label in ("| iced-x86 | RyuJIT", "Selected   : 1 func", "-> 2 matched",
+                      "Packed:Scalar 1:1 (1.00:1) | 5 lanes", "2D Cross-Tab Matrix (width,enc)"):
             if result.returncode != 0 or label not in result.stdout:
                 raise SystemExit(f"headless_e2e: JIT audit missing {label}:\n{result.stdout}\n{result.stderr}")
 
@@ -1564,7 +1566,7 @@ def pipe_policy(exe, root, fixture):
     implicit = run([*flags, "--print-asm-cmds"], root, clean_env(COLUMNS="42")).stdout
     assert narrow.count("\n") > wide.count("\n"), (narrow, wide)
     def without_timing(text):
-        return re.sub(r"\d+\.\d+ms", "TIMING", text)
+        return re.sub(r"\d+(?:\.\d+)?ms", "TIMING", text)
     assert without_timing(narrow) == without_timing(implicit), (narrow, implicit)
     for selector in ("0x0", "0x10"):
         assert f"--inspect {selector}" in narrow and f"--inspect {selector}" in wide
