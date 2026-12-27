@@ -9,7 +9,7 @@ use std::path::Path;
 
 const HELP: &str = "Usage: cargo fma optimize <binary> --analyze [--cpu znver2] [--top N] [--json]
 Scan x86-64 PE, ELF and COFF for adjacent XMM register copies and PADDD.
-Propose AVX VPADDD only with locally known zero upper lanes. No rewriting or execution.
+Propose AVX VPADDD only with locally zero or unobserved upper lanes. No rewriting or execution.
 --top limits ranked functions (default 10). Totals cover all decoded spans.
 ";
 
@@ -26,8 +26,16 @@ struct Totals {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpperEvidence {
+    ZeroBefore,
+    ClearedBeforeRead,
+}
+
+#[derive(Serialize)]
 struct Candidate {
     rva: u64,
+    upper_evidence: UpperEvidence,
     original: String,
     replacement: String,
     original_bytes: Vec<u8>,
@@ -70,18 +78,48 @@ fn register_copy(i: &Instruction) -> bool {
         && i.op0_register() != i.op1_register()
 }
 
+fn cleared_mask(i: &Instruction) -> Option<u16> {
+    match i.code() {
+        Code::VEX_Vzeroupper | Code::VEX_Vzeroall => Some(u16::MAX),
+        Code::VEX_Vmovdqa_xmm_xmmm128
+        | Code::VEX_Vmovdqu_xmm_xmmm128
+        | Code::VEX_Vpaddd_xmm_xmm_xmmm128 => Some(1 << i.op0_register().number()),
+        _ => None,
+    }
+}
+
 fn upper_zero_after(i: &Instruction, known: u16) -> u16 {
     if i.is_invalid() || i.flow_control() != FlowControl::Next || i.is_save_restore_instruction() {
         return 0;
     }
-    match i.code() {
-        Code::VEX_Vzeroupper | Code::VEX_Vzeroall => u16::MAX,
-        Code::VEX_Vmovdqa_xmm_xmmm128
-        | Code::VEX_Vmovdqu_xmm_xmmm128
-        | Code::VEX_Vpaddd_xmm_xmm_xmmm128 => known | (1 << i.op0_register().number()),
-        _ if i.encoding() == EncodingKind::Legacy => known,
-        _ => 0,
+    if i.encoding() == EncodingKind::Legacy {
+        return known;
     }
+    cleared_mask(i).map_or(0, |mask| known | mask)
+}
+
+fn upper_dead_after(span: &FunctionSpan) -> Vec<u16> {
+    let effects: Vec<_> = decode(span)
+        .into_iter()
+        .map(|i| {
+            if (0..i.op_count()).any(|n| i.op_kind(n) != OpKind::Register) {
+                return None;
+            }
+            if register_copy(&i)
+                || matches!(i.code(), Code::Paddd_xmm_xmmm128 | Code::Psubd_xmm_xmmm128)
+            {
+                return Some(0);
+            }
+            cleared_mask(&i)
+        })
+        .collect();
+    let mut dead = 0;
+    let mut after = vec![0; effects.len()];
+    for (index, effect) in effects.into_iter().enumerate().rev() {
+        after[index] = dead;
+        dead = effect.map_or(0, |mask| dead | mask);
+    }
+    after
 }
 
 fn candidate(
@@ -89,6 +127,7 @@ fn candidate(
     base: u64,
     mov: &Instruction,
     add: &Instruction,
+    upper_evidence: UpperEvidence,
 ) -> Result<Candidate, String> {
     let dst = mov.op0_register();
     let src = mov.op1_register();
@@ -106,6 +145,7 @@ fn candidate(
     let start = (mov.ip() - span.start_va) as usize;
     Ok(Candidate {
         rva: mov.ip() - base,
+        upper_evidence,
         original: format!("{mov} ; {add}"),
         replacement: replacement.to_string(),
         original_bytes: span.bytes[start..start + mov.len() + add.len()].to_vec(),
@@ -145,7 +185,8 @@ fn analyze(image: &LoadedImage, top: usize) -> Result<Report, String> {
         let mut known = 0u16;
         let mut previous: Option<(Instruction, bool)> = None;
         let mut candidates = Vec::new();
-        for i in decode(span) {
+        let mut dead = None;
+        for (index, i) in decode(span).into_iter().enumerate() {
             let mut entry = false;
             let mut interior = false;
             while let Some(&ip) = entries.next_if(|&&ip| ip < i.next_ip()) {
@@ -168,14 +209,26 @@ fn analyze(image: &LoadedImage, top: usize) -> Result<Report, String> {
                     totals.pairs += 1;
                     if mid_copy || entry {
                         totals.interior_entry += 1;
-                    } else if known & (1 << i.op0_register().number()) == 0 {
-                        totals.unknown_upper += 1;
                     } else {
-                        let c = candidate(span, image.image_base, &mov, &i)?;
-                        totals.candidates += 1;
-                        totals.potential_bytes_saved +=
-                            c.original_bytes.len() - c.replacement_bytes.len();
-                        candidates.push(c);
+                        let mask = 1 << i.op0_register().number();
+                        let evidence = if known & mask != 0 {
+                            Some(UpperEvidence::ZeroBefore)
+                        } else if dead.get_or_insert_with(|| upper_dead_after(span))[index] & mask
+                            != 0
+                        {
+                            Some(UpperEvidence::ClearedBeforeRead)
+                        } else {
+                            None
+                        };
+                        if let Some(evidence) = evidence {
+                            let c = candidate(span, image.image_base, &mov, &i, evidence)?;
+                            totals.candidates += 1;
+                            totals.potential_bytes_saved +=
+                                c.original_bytes.len() - c.replacement_bytes.len();
+                            candidates.push(c);
+                        } else {
+                            totals.unknown_upper += 1;
+                        }
                     }
                 }
             }
@@ -356,6 +409,45 @@ mod tests {
         }
         let report = scan(&[CLEAR, COPY, ADD, &[0xeb, 0xf6]]);
         assert_eq!(report.totals.unknown_upper, 1);
+    }
+
+    #[test]
+    fn later_clear_must_reach_the_right_register_before_any_barrier() {
+        let report = scan(&[COPY, ADD, COPY, ADD, CLEAR]);
+        assert_eq!(report.totals.candidates, 2);
+        assert!(
+            report.functions[0]
+                .candidates
+                .iter()
+                .all(|c| matches!(c.upper_evidence, UpperEvidence::ClearedBeforeRead))
+        );
+        assert_eq!(
+            scan(&[COPY, ADD, &[0xc5, 0xf9, 0x6f, 0xc1]])
+                .totals
+                .candidates,
+            1
+        );
+        assert_eq!(
+            scan(&[COPY, ADD, &[0xc5, 0xf9, 0x6f, 0xd1]])
+                .totals
+                .candidates,
+            0
+        );
+        for barrier in [
+            &[0xc5, 0xfd, 0x7f, 0x00][..],
+            &[0xc5, 0xfd, 0xfe, 0xc8],
+            &[0xc5, 0xf9, 0x6f, 0x01],
+            &[0x66, 0x0f, 0xfe, 0x02],
+            &[0x0f, 0x58, 0xc1],
+            &[0x75, 0x03],
+            &[0xe8, 0, 0, 0, 0],
+            &[0xc3],
+            &[0x0f, 0x0b],
+        ] {
+            let report = scan(&[COPY, ADD, barrier, CLEAR]);
+            assert_eq!(report.totals.unknown_upper, 1, "{barrier:x?}");
+            assert!(report.functions.is_empty());
+        }
     }
 
     #[test]

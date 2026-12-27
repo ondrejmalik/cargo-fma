@@ -16,8 +16,23 @@ For a full XMM register copy followed immediately by `paddd dst, rhs`, folding t
 
 The initial screen requires a local upper-zero fact from a recognized instruction. It resets assumptions at transfers, known entries and uncertain state changes. A direct target inside the pair disqualifies it. Counts are conditional on decoded code boundaries, AVX availability, and absence of hidden entries. Neither indirect targets nor all relocation and exception metadata are resolved. Byte savings assume compaction. These candidates are for analysis only.
 
-## 2. Next performance check
+## 2. Validate the post-link transform
 
-Compare emitted bytes with an independently assembled four-lane, eight-point integer Hadamard transform. Check the output against a scalar reference before timing. Use the repository B A A B runner on a clean commit. Keep the one-transform latency experiment separate from batched throughput.
+On Linux x86-64 with AVX, GCC, GNU binutils, taskset and the matching rustup llvm-tools component, run these from a clean checkout with origin/main available.
+
+```sh
+python3 scripts/bench_vex.py --check
+python3 scripts/bench_vex.py --check --late-clear
+python3 scripts/bench_vex.py
+python3 scripts/bench_vex.py --late-clear
+```
+
+The harness assembles an eight-point integer Hadamard transform on four lanes and builds local fixtures in `target/vex-bench/`. Only the generated ELF programs are run. The PE is a static container for System V machine code and is unsuitable for execution on Windows. The harness requires twelve folds matching the original bytes at their respective offsets, corrects the single loop displacement and checks the entire result against independent assembly before writing a separate output. Padding follows the return. There is no general binary writer.
+
+Each ELF variant must match 327,680 scalar values. The timed workload calls 64 transforms per batch for 80,000 batches. Each run writes raw B A A B samples to `hadamard_batch.json` or `hadamard_late.json` in the fixture directory. The script requires the upper bound of the paired 95% timing interval to be negative. This tests throughput on the machine running the script. It does not predict whole-program performance.
+
+## 3. Check upper lanes
+
+The default fixture clears upper lanes first. The late-clear fixture starts with unknown upper state and places the clear immediately before the stores. For the latter, a backward pass tracks which registers will have their upper lanes overwritten before any possible use. The pass crosses only supported register copies and packed integer operations, stopping at memory, transfers, unknown instructions or possible floating-point exceptions. JSON distinguishes `zero_before` from `cleared_before_read`.
 
 The initial Linux scan of libaom.so.3, libavcodec.so.61, libjpeg.so.62 and libopus.so.0 found 298, 137, 15 and 0 pairs. None passed the forward upper-zero screen. Investigate backward upper-lane use before relaxing any constraints. Unknown upper state must remain a rejection unless the difference is proven unobservable.
