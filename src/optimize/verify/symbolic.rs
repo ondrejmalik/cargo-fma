@@ -469,6 +469,22 @@ fn flag_name(idx: usize) -> &'static str {
     }
 }
 
+fn gpr_index(reg: Register) -> Option<usize> {
+    if !(reg.is_gpr64() || reg.is_gpr32() || reg.is_gpr16() || reg.is_gpr8()) {
+        return None;
+    }
+    let idx = reg.number();
+    (idx < 16).then_some(idx)
+}
+
+fn simd_index(reg: Register) -> Option<usize> {
+    if !(reg.is_xmm() || reg.is_ymm()) {
+        return None;
+    }
+    let idx = reg.number();
+    (idx < 16).then_some(idx)
+}
+
 impl SymState {
     fn new(orig_upper_known_zero: u16) -> Self {
         let gprs = std::array::from_fn(|i| Expr::InitGpr(i as u8));
@@ -509,15 +525,15 @@ impl SymState {
         t
     }
 
-    fn read_gpr(&self, reg: Register) -> (Expr, u8) {
-        let idx = reg.number();
+    fn read_gpr(&self, reg: Register) -> Option<(Expr, u8)> {
+        let idx = gpr_index(reg)?;
         let full = self.gprs[idx].clone();
         if reg.is_gpr64() {
-            (full, 64)
+            Some((full, 64))
         } else if reg.is_gpr32() {
-            (Expr::simplify_zext32(full), 32)
+            Some((Expr::simplify_zext32(full), 32))
         } else if reg.is_gpr16() {
-            (
+            Some((
                 Expr::Alu {
                     op: AluOp::And,
                     width: 16,
@@ -525,7 +541,7 @@ impl SymState {
                     rhs: Box::new(Expr::Const64(0xffff)),
                 },
                 16,
-            )
+            ))
         } else if matches!(
             reg,
             Register::AH | Register::BH | Register::CH | Register::DH
@@ -536,7 +552,7 @@ impl SymState {
                 lhs: Box::new(full),
                 rhs: Box::new(Expr::Const64(8)),
             };
-            (
+            Some((
                 Expr::Alu {
                     op: AluOp::And,
                     width: 8,
@@ -544,9 +560,9 @@ impl SymState {
                     rhs: Box::new(Expr::Const64(0xff)),
                 },
                 8,
-            )
+            ))
         } else {
-            (
+            Some((
                 Expr::Alu {
                     op: AluOp::And,
                     width: 8,
@@ -554,12 +570,14 @@ impl SymState {
                     rhs: Box::new(Expr::Const64(0xff)),
                 },
                 8,
-            )
+            ))
         }
     }
 
-    fn write_gpr(&mut self, reg: Register, val: Expr) {
-        let idx = reg.number();
+    fn write_gpr(&mut self, reg: Register, val: Expr) -> bool {
+        let Some(idx) = gpr_index(reg) else {
+            return false;
+        };
         if reg.is_gpr64() {
             self.gprs[idx] = val;
         } else if reg.is_gpr32() {
@@ -593,19 +611,20 @@ impl SymState {
                 width: 8,
             };
         }
+        true
     }
 
-    fn mem_addr_expr(&self, insn: &Instruction) -> Expr {
+    fn mem_addr_expr(&self, insn: &Instruction) -> Option<Expr> {
         let mut acc: Option<Expr> = None;
         if insn.memory_base() != Register::None {
             if insn.is_ip_rel_memory_operand() {
-                return Expr::Const64(insn.ip_rel_memory_address());
+                return Some(Expr::Const64(insn.ip_rel_memory_address()));
             }
-            let (base, bw) = self.read_gpr(insn.memory_base());
+            let (base, bw) = self.read_gpr(insn.memory_base())?;
             acc = Some(apply_width(base, bw));
         }
         if insn.memory_index() != Register::None {
-            let (idx_val, iw) = self.read_gpr(insn.memory_index());
+            let (idx_val, iw) = self.read_gpr(insn.memory_index())?;
             let scale = u64::from(insn.memory_index_scale());
             let scaled = Expr::simplify_mul(idx_val, Expr::Const64(scale), iw);
             acc = Some(match acc {
@@ -614,15 +633,15 @@ impl SymState {
             });
         }
         let disp = insn.memory_displacement64();
-        match acc {
+        Some(match acc {
             Some(a) => Expr::simplify_add(a, Expr::Const64(disp), 64),
             None => Expr::Const64(disp),
-        }
+        })
     }
 
     fn read_operand_gpr(&mut self, insn: &Instruction, op_idx: u32) -> Option<(Expr, u8)> {
         match insn.op_kind(op_idx) {
-            OpKind::Register => Some(self.read_gpr(insn.op_register(op_idx))),
+            OpKind::Register => self.read_gpr(insn.op_register(op_idx)),
             OpKind::Immediate8
             | OpKind::Immediate8to16
             | OpKind::Immediate8to32
@@ -632,7 +651,7 @@ impl SymState {
             | OpKind::Immediate32to64
             | OpKind::Immediate64 => Some((Expr::Const64(insn.immediate(op_idx)), 64)),
             OpKind::Memory => {
-                let addr = self.mem_addr_expr(insn);
+                let addr = self.mem_addr_expr(insn)?;
                 let size = insn.memory_size().size() as u8;
                 let seg = insn.segment_prefix() as u8;
                 let val = self.read_mem_symbolic(&addr, size, seg);
@@ -694,23 +713,51 @@ impl SymState {
         rdata_zero_verified: bool,
     ) {
         let _ = rdata_zero_verified;
-        if may_trap {
-            self.may_trap_fp = true;
+        if insn.op0_kind() != OpKind::Register {
+            self.unsupported = Some(format!("unsupported simd dst operand: {:?}", insn.code()));
+            return;
         }
         let dst_reg = insn.op0_register();
-        let dst = dst_reg.number();
+        let Some(dst) = simd_index(dst_reg) else {
+            self.unsupported = Some(format!("unsupported simd dst register: {:?}", insn.code()));
+            return;
+        };
         let is_ymm = dst_reg.is_ymm();
 
         let (lhs_lanes, rhs_lanes) = if is_vex {
-            let src1 = insn.op1_register().number();
+            if insn.op_count() < 3 || insn.op1_kind() != OpKind::Register {
+                self.unsupported =
+                    Some(format!("unsupported simd vex operands: {:?}", insn.code()));
+                return;
+            }
+            let Some(src1) = simd_index(insn.op1_register()) else {
+                self.unsupported =
+                    Some(format!("unsupported simd src1 register: {:?}", insn.code()));
+                return;
+            };
             let lhs = self.simd[src1].clone();
-            let rhs = self.read_simd_src_lanes(insn, 2, is_ymm);
+            let Some(rhs) = self.read_simd_src_lanes(insn, 2, is_ymm) else {
+                self.unsupported =
+                    Some(format!("unsupported simd src2 operand: {:?}", insn.code()));
+                return;
+            };
             (lhs, rhs)
         } else {
+            if insn.op_count() < 2 {
+                self.unsupported = Some(format!("unsupported simd operands: {:?}", insn.code()));
+                return;
+            }
             let lhs = self.simd[dst].clone();
-            let rhs = self.read_simd_src_lanes(insn, 1, false);
+            let Some(rhs) = self.read_simd_src_lanes(insn, 1, false) else {
+                self.unsupported =
+                    Some(format!("unsupported simd src1 operand: {:?}", insn.code()));
+                return;
+            };
             (lhs, rhs)
         };
+        if may_trap {
+            self.may_trap_fp = true;
+        }
 
         let lane_limit = if is_scalar {
             if matches!(
@@ -820,11 +867,19 @@ impl SymState {
         self.simd[dst] = new_lanes;
     }
 
-    fn read_simd_src_lanes(&mut self, insn: &Instruction, op_idx: u32, is_ymm: bool) -> [Expr; 8] {
+    fn read_simd_src_lanes(
+        &mut self,
+        insn: &Instruction,
+        op_idx: u32,
+        is_ymm: bool,
+    ) -> Option<[Expr; 8]> {
         match insn.op_kind(op_idx) {
-            OpKind::Register => self.simd[insn.op_register(op_idx).number()].clone(),
+            OpKind::Register => {
+                let idx = simd_index(insn.op_register(op_idx))?;
+                Some(self.simd[idx].clone())
+            }
             OpKind::Memory => {
-                let addr = self.mem_addr_expr(insn);
+                let addr = self.mem_addr_expr(insn)?;
                 let size = insn.memory_size().size() as u8;
                 let seg = insn.segment_prefix() as u8;
                 let aligned = matches!(
@@ -845,7 +900,7 @@ impl SymState {
                     value: None,
                 });
                 let lanes = if is_ymm { 8 } else { 4 };
-                std::array::from_fn(|l| {
+                Some(std::array::from_fn(|l| {
                     if l < lanes {
                         let lane_addr =
                             Expr::simplify_add(addr.clone(), Expr::Const64((l * 4) as u64), 64);
@@ -853,31 +908,61 @@ impl SymState {
                     } else {
                         Expr::Const64(0)
                     }
-                })
+                }))
             }
-            _ => {
-                let tag = self.fresh_undef();
-                std::array::from_fn(|_| Expr::Unknown { tag })
-            }
+            _ => None,
         }
     }
 
     fn step_haddps(&mut self, insn: &Instruction, is_vex: bool) {
-        self.may_trap_fp = true;
+        if insn.op0_kind() != OpKind::Register {
+            self.unsupported = Some(format!("unsupported haddps operands: {:?}", insn.code()));
+            return;
+        }
         let dst_reg = insn.op0_register();
-        let dst = dst_reg.number();
+        let Some(dst) = simd_index(dst_reg) else {
+            self.unsupported = Some(format!(
+                "unsupported haddps dst register: {:?}",
+                insn.code()
+            ));
+            return;
+        };
         let is_ymm = dst_reg.is_ymm();
         let (a, b) = if is_vex {
-            (
-                self.simd[insn.op1_register().number()].clone(),
-                self.read_simd_src_lanes(insn, 2, is_ymm),
-            )
+            if insn.op_count() < 3 || insn.op1_kind() != OpKind::Register {
+                self.unsupported = Some(format!("unsupported vhaddps operands: {:?}", insn.code()));
+                return;
+            }
+            let Some(src1) = simd_index(insn.op1_register()) else {
+                self.unsupported = Some(format!(
+                    "unsupported vhaddps src1 register: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            let Some(rhs) = self.read_simd_src_lanes(insn, 2, is_ymm) else {
+                self.unsupported = Some(format!(
+                    "unsupported vhaddps src2 operand: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            (self.simd[src1].clone(), rhs)
         } else {
-            (
-                self.simd[dst].clone(),
-                self.read_simd_src_lanes(insn, 1, false),
-            )
+            if insn.op_count() < 2 {
+                self.unsupported = Some(format!("unsupported haddps operands: {:?}", insn.code()));
+                return;
+            }
+            let Some(rhs) = self.read_simd_src_lanes(insn, 1, false) else {
+                self.unsupported = Some(format!(
+                    "unsupported haddps src1 operand: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            (self.simd[dst].clone(), rhs)
         };
+        self.may_trap_fp = true;
         let mut out = self.simd[dst].clone();
         if is_vex && !is_ymm {
             for lane in &mut out[4..8] {
@@ -899,21 +984,52 @@ impl SymState {
     }
 
     fn step_shufps(&mut self, insn: &Instruction, is_vex: bool) {
+        if insn.op0_kind() != OpKind::Register {
+            self.unsupported = Some(format!("unsupported shufps operands: {:?}", insn.code()));
+            return;
+        }
         let dst_reg = insn.op0_register();
-        let dst = dst_reg.number();
+        let Some(dst) = simd_index(dst_reg) else {
+            self.unsupported = Some(format!(
+                "unsupported shufps dst register: {:?}",
+                insn.code()
+            ));
+            return;
+        };
         let is_ymm = dst_reg.is_ymm();
         let (a, b, imm) = if is_vex {
-            (
-                self.simd[insn.op1_register().number()].clone(),
-                self.read_simd_src_lanes(insn, 2, is_ymm),
-                insn.immediate8(),
-            )
+            if insn.op_count() < 4 || insn.op1_kind() != OpKind::Register {
+                self.unsupported = Some(format!("unsupported vshufps operands: {:?}", insn.code()));
+                return;
+            }
+            let Some(src1) = simd_index(insn.op1_register()) else {
+                self.unsupported = Some(format!(
+                    "unsupported vshufps src1 register: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            let Some(rhs) = self.read_simd_src_lanes(insn, 2, is_ymm) else {
+                self.unsupported = Some(format!(
+                    "unsupported vshufps src2 operand: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            (self.simd[src1].clone(), rhs, insn.immediate8())
         } else {
-            (
-                self.simd[dst].clone(),
-                self.read_simd_src_lanes(insn, 1, false),
-                insn.immediate8(),
-            )
+            if insn.op_count() < 3 {
+                self.unsupported = Some(format!("unsupported shufps operands: {:?}", insn.code()));
+                return;
+            }
+            let Some(rhs) = self.read_simd_src_lanes(insn, 1, false) else {
+                self.unsupported = Some(format!(
+                    "unsupported shufps src1 operand: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            (self.simd[dst].clone(), rhs, insn.immediate8())
         };
         let mut out = self.simd[dst].clone();
         if is_vex && !is_ymm {
@@ -940,9 +1056,21 @@ impl SymState {
             return;
         }
         let dst_reg = insn.op0_register();
-        let dst = dst_reg.number();
+        let Some(dst) = simd_index(dst_reg) else {
+            self.unsupported = Some(format!(
+                "unsupported vmovshdup dst register: {:?}",
+                insn.code()
+            ));
+            return;
+        };
         let is_ymm = dst_reg.is_ymm();
-        let src = self.read_simd_src_lanes(insn, 1, is_ymm);
+        let Some(src) = self.read_simd_src_lanes(insn, 1, is_ymm) else {
+            self.unsupported = Some(format!(
+                "unsupported vmovshdup src operand: {:?}",
+                insn.code()
+            ));
+            return;
+        };
         let mut out = self.simd[dst].clone();
         if !is_ymm {
             for lane in &mut out[4..8] {
@@ -977,13 +1105,20 @@ impl SymState {
             self.unsupported = Some(format!("unexpected ymm vmovhlps: {:?}", insn.code()));
             return;
         }
-        let dst = dst_reg.number();
+        let (Some(dst), Some(src1_idx), Some(src2_idx)) = (
+            simd_index(dst_reg),
+            simd_index(insn.op1_register()),
+            simd_index(insn.op2_register()),
+        ) else {
+            self.unsupported = Some(format!("unsupported vmovhlps register: {:?}", insn.code()));
+            return;
+        };
         // Intel SDM: VMOVHLPS xmm1, xmm2, xmm3
         //   DEST[63:0]       := SRC2[127:64]  (op2 lanes 2, 3)
         //   DEST[127:64]     := SRC1[127:64]  (op1 lanes 2, 3)
         //   DEST[MAXVL-1:128] := 0
-        let src1 = self.simd[insn.op1_register().number()].clone();
-        let src2 = self.simd[insn.op2_register().number()].clone();
+        let src1 = self.simd[src1_idx].clone();
+        let src2 = self.simd[src2_idx].clone();
         self.simd[dst] = [
             src2[2].clone(),
             src2[3].clone(),
@@ -1004,7 +1139,13 @@ impl SymState {
             ));
             return;
         }
-        let dst = insn.op0_register().number();
+        let Some(dst) = simd_index(insn.op0_register()) else {
+            self.unsupported = Some(format!(
+                "unsupported scalar vmov dst register: {:?}",
+                insn.code()
+            ));
+            return;
+        };
         let mut out: [Expr; 8] = std::array::from_fn(|_| Expr::Const64(0));
         if insn.op_count() == 3
             && insn.op1_kind() == OpKind::Register
@@ -1012,8 +1153,18 @@ impl SymState {
         {
             // Intel SDM: VMOVSS/VMOVSD xmm1, xmm2, xmm3 merges low 32/64 bits from src2
             // with upper low-128 bits from src1, and zeros [255:128].
-            let src1 = self.simd[insn.op1_register().number()].clone();
-            let src2 = self.simd[insn.op2_register().number()].clone();
+            let (Some(src1_idx), Some(src2_idx)) = (
+                simd_index(insn.op1_register()),
+                simd_index(insn.op2_register()),
+            ) else {
+                self.unsupported = Some(format!(
+                    "unsupported scalar vmov src register: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
+            let src1 = self.simd[src1_idx].clone();
+            let src2 = self.simd[src2_idx].clone();
             let scalar_lanes = if is_f64 { 2 } else { 1 };
             for l in 0..scalar_lanes {
                 out[l] = src2[l].clone();
@@ -1030,7 +1181,13 @@ impl SymState {
                 self.simd[dst] = out;
                 return;
             }
-            let addr = self.mem_addr_expr(insn);
+            let Some(addr) = self.mem_addr_expr(insn) else {
+                self.unsupported = Some(format!(
+                    "unsupported scalar vmov mem operand: {:?}",
+                    insn.code()
+                ));
+                return;
+            };
             let seg = insn.segment_prefix() as u8;
             let size = if is_f64 { 8 } else { 4 };
             self.mem_effects.push(MemEffect {
@@ -1070,15 +1227,19 @@ impl SymState {
             self.unsupported = Some(format!("unsupported fma operands: {:?}", insn.code()));
             return;
         }
-        self.may_trap_fp = true;
         let dst_reg = insn.op0_register();
-        let dst = dst_reg.number();
+        let (Some(dst), Some(src1_idx)) = (simd_index(dst_reg), simd_index(insn.op1_register()))
+        else {
+            self.unsupported = Some(format!("unsupported fma register: {:?}", insn.code()));
+            return;
+        };
         let is_ymm = dst_reg.is_ymm();
-        let ops: [[Expr; 8]; 3] = [
-            self.simd[insn.op0_register().number()].clone(),
-            self.simd[insn.op1_register().number()].clone(),
-            self.read_simd_src_lanes(insn, 2, is_ymm),
-        ];
+        let Some(src2) = self.read_simd_src_lanes(insn, 2, is_ymm) else {
+            self.unsupported = Some(format!("unsupported fma src2 operand: {:?}", insn.code()));
+            return;
+        };
+        self.may_trap_fp = true;
+        let ops: [[Expr; 8]; 3] = [self.simd[dst].clone(), self.simd[src1_idx].clone(), src2];
         let a = &ops[order.0 as usize];
         let b = &ops[order.1 as usize];
         let c = &ops[order.2 as usize];
@@ -1137,6 +1298,10 @@ impl SymState {
         if self.unsupported.is_some() {
             return;
         }
+        if !matches!(insn.encoding(), EncodingKind::Legacy | EncodingKind::VEX) {
+            self.unsupported = Some(format!("unsupported encoding: {:?}", insn.encoding()));
+            return;
+        }
         let m = insn.mnemonic();
         let is_vex = insn.encoding() == EncodingKind::VEX;
 
@@ -1166,13 +1331,17 @@ impl SymState {
         match m {
             Mnemonic::Mov if insn.op_count() == 2 => {
                 if insn.op0_kind() == OpKind::Register {
-                    if let Some((src, _)) = self.read_operand_gpr(insn, 1) {
-                        self.write_gpr(insn.op0_register(), src);
-                        return;
+                    if gpr_index(insn.op0_register()).is_some() {
+                        if let Some((src, _)) = self.read_operand_gpr(insn, 1) {
+                            if self.write_gpr(insn.op0_register(), src) {
+                                return;
+                            }
+                        }
                     }
                 } else if insn.op0_kind() == OpKind::Memory {
-                    if let Some((src, _)) = self.read_operand_gpr(insn, 1) {
-                        let addr = self.mem_addr_expr(insn);
+                    if let (Some(addr), Some((src, _))) =
+                        (self.mem_addr_expr(insn), self.read_operand_gpr(insn, 1))
+                    {
                         let size = insn.memory_size().size() as u8;
                         let seg = insn.segment_prefix() as u8;
                         self.mem_effects.push(MemEffect {
@@ -1190,155 +1359,168 @@ impl SymState {
             Mnemonic::Lea
                 if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Memory =>
             {
-                let addr = self.mem_addr_expr(insn);
-                self.write_gpr(insn.op0_register(), addr);
-                return;
+                if gpr_index(insn.op0_register()).is_some() {
+                    if let Some(addr) = self.mem_addr_expr(insn) {
+                        if self.write_gpr(insn.op0_register(), addr) {
+                            return;
+                        }
+                    }
+                }
             }
             Mnemonic::Add if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = Expr::simplify_add(lhs.clone(), rhs.clone(), w);
-                    self.write_gpr(insn.op0_register(), res.clone());
-                    self.flags[0] = FlagExpr::CarryAdd(lhs.clone(), rhs.clone(), w);
-                    self.flags[2] = FlagExpr::AuxAdd(lhs.clone(), rhs.clone());
-                    self.flags[5] = FlagExpr::OverflowAdd(lhs, rhs, w);
-                    self.set_szp_flags(&res, w);
-                    return;
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = Expr::simplify_add(lhs.clone(), rhs.clone(), w);
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        self.flags[0] = FlagExpr::CarryAdd(lhs.clone(), rhs.clone(), w);
+                        self.flags[2] = FlagExpr::AuxAdd(lhs.clone(), rhs.clone());
+                        self.flags[5] = FlagExpr::OverflowAdd(lhs, rhs, w);
+                        self.set_szp_flags(&res, w);
+                        return;
+                    }
                 }
             }
             Mnemonic::Sub if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = if lhs == rhs {
-                        Expr::Const64(0)
-                    } else {
-                        Expr::Alu {
-                            op: AluOp::Sub,
-                            width: w,
-                            lhs: Box::new(lhs.clone()),
-                            rhs: Box::new(rhs.clone()),
-                        }
-                    };
-                    self.write_gpr(insn.op0_register(), res.clone());
-                    self.flags[0] = FlagExpr::CarrySub(lhs.clone(), rhs.clone(), w);
-                    self.flags[2] = FlagExpr::AuxSub(lhs.clone(), rhs.clone());
-                    self.flags[5] = FlagExpr::OverflowSub(lhs, rhs, w);
-                    self.set_szp_flags(&res, w);
-                    return;
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = if lhs == rhs {
+                            Expr::Const64(0)
+                        } else {
+                            Expr::Alu {
+                                op: AluOp::Sub,
+                                width: w,
+                                lhs: Box::new(lhs.clone()),
+                                rhs: Box::new(rhs.clone()),
+                            }
+                        };
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        self.flags[0] = FlagExpr::CarrySub(lhs.clone(), rhs.clone(), w);
+                        self.flags[2] = FlagExpr::AuxSub(lhs.clone(), rhs.clone());
+                        self.flags[5] = FlagExpr::OverflowSub(lhs, rhs, w);
+                        self.set_szp_flags(&res, w);
+                        return;
+                    }
                 }
             }
             Mnemonic::Inc if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                let one = Expr::Const64(1);
-                let res = Expr::simplify_add(lhs.clone(), one.clone(), w);
-                self.write_gpr(insn.op0_register(), res.clone());
-                // Intel SDM: INC preserves CF; updates OF, SF, ZF, AF, PF.
-                self.flags[2] = FlagExpr::AuxAdd(lhs.clone(), one.clone());
-                self.flags[5] = FlagExpr::OverflowAdd(lhs, one, w);
-                self.set_szp_flags(&res, w);
-                return;
-            }
-            Mnemonic::Dec if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                let one = Expr::Const64(1);
-                let res = Expr::Alu {
-                    op: AluOp::Sub,
-                    width: w,
-                    lhs: Box::new(lhs.clone()),
-                    rhs: Box::new(one.clone()),
-                };
-                self.write_gpr(insn.op0_register(), res.clone());
-                // Intel SDM: DEC preserves CF; updates OF, SF, ZF, AF, PF.
-                self.flags[2] = FlagExpr::AuxSub(lhs.clone(), one.clone());
-                self.flags[5] = FlagExpr::OverflowSub(lhs, one, w);
-                self.set_szp_flags(&res, w);
-                return;
-            }
-            Mnemonic::And if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = if lhs == rhs {
-                        apply_width(lhs, w)
-                    } else if lhs.is_zero() || rhs.is_zero() {
-                        Expr::Const64(0)
-                    } else {
-                        Expr::Alu {
-                            op: AluOp::And,
-                            width: w,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                        }
-                    };
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    let one = Expr::Const64(1);
+                    let res = Expr::simplify_add(lhs.clone(), one.clone(), w);
                     self.write_gpr(insn.op0_register(), res.clone());
-                    self.set_logic_flags(&res, w);
-                    return;
-                }
-            }
-            Mnemonic::Or if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = if lhs == rhs {
-                        apply_width(lhs, w)
-                    } else if lhs.is_zero() {
-                        apply_width(rhs, w)
-                    } else if rhs.is_zero() {
-                        apply_width(lhs, w)
-                    } else {
-                        Expr::Alu {
-                            op: AluOp::Or,
-                            width: w,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                        }
-                    };
-                    self.write_gpr(insn.op0_register(), res.clone());
-                    self.set_logic_flags(&res, w);
-                    return;
-                }
-            }
-            Mnemonic::Xor if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = Expr::simplify_xor(lhs, rhs, w);
-                    self.write_gpr(insn.op0_register(), res.clone());
-                    self.set_logic_flags(&res, w);
-                    return;
-                }
-            }
-            Mnemonic::Shl if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
-                let (lhs, w) = self.read_gpr(insn.op0_register());
-                if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
-                    let res = Expr::simplify_shl(lhs, rhs, w);
-                    self.write_gpr(insn.op0_register(), res.clone());
-                    let u0 = self.fresh_undef();
-                    let u1 = self.fresh_undef();
-                    let u2 = self.fresh_undef();
-                    self.flags[0] = FlagExpr::Undef(u0);
-                    self.flags[2] = FlagExpr::Undef(u1);
-                    self.flags[5] = FlagExpr::Undef(u2);
+                    // Intel SDM: INC preserves CF; updates OF, SF, ZF, AF, PF.
+                    self.flags[2] = FlagExpr::AuxAdd(lhs.clone(), one.clone());
+                    self.flags[5] = FlagExpr::OverflowAdd(lhs, one, w);
                     self.set_szp_flags(&res, w);
                     return;
                 }
             }
-            Mnemonic::Imul if insn.op_count() == 3 && insn.op0_kind() == OpKind::Register => {
-                if let (Some((lhs, _)), Some((rhs, _))) = (
-                    self.read_operand_gpr(insn, 1),
-                    self.read_operand_gpr(insn, 2),
-                ) {
-                    let (_, w) = self.read_gpr(insn.op0_register());
-                    let res = Expr::simplify_mul(lhs.clone(), rhs.clone(), w);
-                    self.write_gpr(insn.op0_register(), res);
-                    self.flags[0] = FlagExpr::MulCarry(lhs.clone(), rhs.clone(), w);
-                    self.flags[5] = FlagExpr::MulOverflow(lhs, rhs, w);
-                    let u1 = self.fresh_undef();
-                    let u3 = self.fresh_undef();
-                    let u4 = self.fresh_undef();
-                    let u2 = self.fresh_undef();
-                    self.flags[1] = FlagExpr::Undef(u1);
-                    self.flags[2] = FlagExpr::Undef(u2);
-                    self.flags[3] = FlagExpr::Undef(u3);
-                    self.flags[4] = FlagExpr::Undef(u4);
+            Mnemonic::Dec if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    let one = Expr::Const64(1);
+                    let res = Expr::Alu {
+                        op: AluOp::Sub,
+                        width: w,
+                        lhs: Box::new(lhs.clone()),
+                        rhs: Box::new(one.clone()),
+                    };
+                    self.write_gpr(insn.op0_register(), res.clone());
+                    // Intel SDM: DEC preserves CF; updates OF, SF, ZF, AF, PF.
+                    self.flags[2] = FlagExpr::AuxSub(lhs.clone(), one.clone());
+                    self.flags[5] = FlagExpr::OverflowSub(lhs, one, w);
+                    self.set_szp_flags(&res, w);
                     return;
+                }
+            }
+            Mnemonic::And if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = if lhs == rhs {
+                            apply_width(lhs, w)
+                        } else if lhs.is_zero() || rhs.is_zero() {
+                            Expr::Const64(0)
+                        } else {
+                            Expr::Alu {
+                                op: AluOp::And,
+                                width: w,
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(rhs),
+                            }
+                        };
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        self.set_logic_flags(&res, w);
+                        return;
+                    }
+                }
+            }
+            Mnemonic::Or if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = if lhs == rhs {
+                            apply_width(lhs, w)
+                        } else if lhs.is_zero() {
+                            apply_width(rhs, w)
+                        } else if rhs.is_zero() {
+                            apply_width(lhs, w)
+                        } else {
+                            Expr::Alu {
+                                op: AluOp::Or,
+                                width: w,
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(rhs),
+                            }
+                        };
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        self.set_logic_flags(&res, w);
+                        return;
+                    }
+                }
+            }
+            Mnemonic::Xor if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = Expr::simplify_xor(lhs, rhs, w);
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        self.set_logic_flags(&res, w);
+                        return;
+                    }
+                }
+            }
+            Mnemonic::Shl if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
+                if let Some((lhs, w)) = self.read_gpr(insn.op0_register()) {
+                    if let Some((rhs, _)) = self.read_operand_gpr(insn, 1) {
+                        let res = Expr::simplify_shl(lhs, rhs, w);
+                        self.write_gpr(insn.op0_register(), res.clone());
+                        let u0 = self.fresh_undef();
+                        let u1 = self.fresh_undef();
+                        let u2 = self.fresh_undef();
+                        self.flags[0] = FlagExpr::Undef(u0);
+                        self.flags[2] = FlagExpr::Undef(u1);
+                        self.flags[5] = FlagExpr::Undef(u2);
+                        self.set_szp_flags(&res, w);
+                        return;
+                    }
+                }
+            }
+            Mnemonic::Imul if insn.op_count() == 3 && insn.op0_kind() == OpKind::Register => {
+                if let Some((_, w)) = self.read_gpr(insn.op0_register()) {
+                    if let (Some((lhs, _)), Some((rhs, _))) = (
+                        self.read_operand_gpr(insn, 1),
+                        self.read_operand_gpr(insn, 2),
+                    ) {
+                        let res = Expr::simplify_mul(lhs.clone(), rhs.clone(), w);
+                        self.write_gpr(insn.op0_register(), res);
+                        self.flags[0] = FlagExpr::MulCarry(lhs.clone(), rhs.clone(), w);
+                        self.flags[5] = FlagExpr::MulOverflow(lhs, rhs, w);
+                        let u1 = self.fresh_undef();
+                        let u3 = self.fresh_undef();
+                        let u4 = self.fresh_undef();
+                        let u2 = self.fresh_undef();
+                        self.flags[1] = FlagExpr::Undef(u1);
+                        self.flags[2] = FlagExpr::Undef(u2);
+                        self.flags[3] = FlagExpr::Undef(u3);
+                        self.flags[4] = FlagExpr::Undef(u4);
+                        return;
+                    }
                 }
             }
             Mnemonic::Cmp if insn.op_count() == 2 => {
@@ -1407,7 +1589,13 @@ impl SymState {
             {
                 if insn.op0_kind() == OpKind::Register {
                     let dst_reg = insn.op0_register();
-                    let dst = dst_reg.number();
+                    let Some(dst) = simd_index(dst_reg) else {
+                        self.unsupported = Some(format!(
+                            "unsupported simd mov dst register: {:?}",
+                            insn.code()
+                        ));
+                        return;
+                    };
                     let is_ymm = dst_reg.is_ymm();
                     let src_lanes = if insn.op1_kind() == OpKind::Memory
                         && insn.is_ip_rel_memory_operand()
@@ -1415,7 +1603,14 @@ impl SymState {
                     {
                         std::array::from_fn(|_| Expr::Const64(0))
                     } else {
-                        self.read_simd_src_lanes(insn, 1, is_ymm)
+                        let Some(lanes) = self.read_simd_src_lanes(insn, 1, is_ymm) else {
+                            self.unsupported = Some(format!(
+                                "unsupported simd mov src operand: {:?}",
+                                insn.code()
+                            ));
+                            return;
+                        };
+                        lanes
                     };
                     let mut out = self.simd[dst].clone();
                     let limit = if is_ymm { 8 } else { 4 };
@@ -2075,26 +2270,29 @@ fn update_szp(flags: &mut u32, res: u64, width: u8) {
     }
 }
 
-fn read_concrete_gpr(s: &ConcreteState, reg: Register) -> (u64, u8) {
-    let v = s.gprs[reg.number()];
+fn read_concrete_gpr(s: &ConcreteState, reg: Register) -> Option<(u64, u8)> {
+    let v = s.gprs[gpr_index(reg)?];
     if reg.is_gpr64() {
-        (v, 64)
+        Some((v, 64))
     } else if reg.is_gpr32() {
-        (u64::from(v as u32), 32)
+        Some((u64::from(v as u32), 32))
     } else if reg.is_gpr16() {
-        (v & 0xffff, 16)
+        Some((v & 0xffff, 16))
     } else if matches!(
         reg,
         Register::AH | Register::BH | Register::CH | Register::DH
     ) {
-        ((v >> 8) & 0xff, 8)
+        Some(((v >> 8) & 0xff, 8))
     } else {
-        (v & 0xff, 8)
+        Some((v & 0xff, 8))
     }
 }
 
-fn write_concrete_gpr(s: &mut ConcreteState, reg: Register, val: u64) {
-    let i = reg.number();
+fn write_concrete_gpr(s: &mut ConcreteState, reg: Register, val: u64) -> bool {
+    let Some(i) = gpr_index(reg) else {
+        s.supported = false;
+        return false;
+    };
     if reg.is_gpr64() {
         s.gprs[i] = val;
     } else if reg.is_gpr32() {
@@ -2109,11 +2307,12 @@ fn write_concrete_gpr(s: &mut ConcreteState, reg: Register, val: u64) {
     } else {
         s.gprs[i] = (s.gprs[i] & !0xff) | (val & 0xff);
     }
+    true
 }
 
 fn concrete_operand(s: &ConcreteState, insn: &Instruction, idx: u32) -> Option<(u64, u8)> {
     match insn.op_kind(idx) {
-        OpKind::Register => Some(read_concrete_gpr(s, insn.op_register(idx))),
+        OpKind::Register => read_concrete_gpr(s, insn.op_register(idx)),
         OpKind::Immediate8
         | OpKind::Immediate8to16
         | OpKind::Immediate8to32
@@ -2128,6 +2327,10 @@ fn concrete_operand(s: &ConcreteState, insn: &Instruction, idx: u32) -> Option<(
 
 fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
     if !s.supported {
+        return;
+    }
+    if !matches!(insn.encoding(), EncodingKind::Legacy | EncodingKind::VEX) {
+        s.supported = false;
         return;
     }
     let m = insn.mnemonic();
@@ -2153,18 +2356,27 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
         {
             let mut addr = 0u64;
             if insn.memory_base() != Register::None && !insn.is_ip_rel_memory_operand() {
-                addr = addr.wrapping_add(read_concrete_gpr(s, insn.memory_base()).0);
+                let Some((base, _)) = read_concrete_gpr(s, insn.memory_base()) else {
+                    s.supported = false;
+                    return;
+                };
+                addr = addr.wrapping_add(base);
             }
             if insn.memory_index() != Register::None {
-                let idx = read_concrete_gpr(s, insn.memory_index()).0;
+                let Some((idx, _)) = read_concrete_gpr(s, insn.memory_index()) else {
+                    s.supported = false;
+                    return;
+                };
                 addr = addr.wrapping_add(idx.wrapping_mul(u64::from(insn.memory_index_scale())));
             }
             addr = addr.wrapping_add(insn.memory_displacement64());
             write_concrete_gpr(s, insn.op0_register(), addr);
         }
         Mnemonic::Add if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2186,8 +2398,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Sub if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2209,7 +2423,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Inc if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
+            let Some((a, w)) = read_concrete_gpr(s, insn.op0_register()) else {
+                s.supported = false;
+                return;
+            };
             let mask = width_mask(w);
             let res = a.wrapping_add(1) & mask;
             let sign = 1u64 << (w - 1);
@@ -2225,7 +2442,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Dec if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
+            let Some((a, w)) = read_concrete_gpr(s, insn.op0_register()) else {
+                s.supported = false;
+                return;
+            };
             let mask = width_mask(w);
             let res = a.wrapping_sub(1) & mask;
             let sign = 1u64 << (w - 1);
@@ -2241,8 +2461,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::And if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2252,8 +2474,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Or if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2263,8 +2487,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Xor if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2274,8 +2500,10 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Shl if insn.op0_kind() == OpKind::Register => {
-            let (a, w) = read_concrete_gpr(s, insn.op0_register());
-            let Some((b, _)) = concrete_operand(s, insn, 1) else {
+            let (Some((a, w)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+            ) else {
                 s.supported = false;
                 return;
             };
@@ -2287,13 +2515,14 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             write_concrete_gpr(s, insn.op0_register(), res);
         }
         Mnemonic::Imul if insn.op_count() == 3 && insn.op0_kind() == OpKind::Register => {
-            let (Some((a, _)), Some((b, _))) =
-                (concrete_operand(s, insn, 1), concrete_operand(s, insn, 2))
-            else {
+            let (Some((_, w)), Some((a, _)), Some((b, _))) = (
+                read_concrete_gpr(s, insn.op0_register()),
+                concrete_operand(s, insn, 1),
+                concrete_operand(s, insn, 2),
+            ) else {
                 s.supported = false;
                 return;
             };
-            let (_, w) = read_concrete_gpr(s, insn.op0_register());
             let res = a.wrapping_mul(b) & width_mask(w);
             let full = (a as i64 as i128).wrapping_mul(b as i64 as i128);
             let fits = if w == 64 {
@@ -2356,41 +2585,62 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
         {
             let d_reg = insn.op0_register();
             let s_reg = insn.op1_register();
+            let (Some(d), Some(src_idx)) = (simd_index(d_reg), simd_index(s_reg)) else {
+                s.supported = false;
+                return;
+            };
             let is_ymm = d_reg.is_ymm();
-            let src = s.simd[s_reg.number()];
+            let src = s.simd[src_idx];
             let limit = if is_ymm { 8 } else { 4 };
             for l in 0..limit {
-                s.simd[d_reg.number()][l] = src[l];
+                s.simd[d][l] = src[l];
             }
             if is_vex && !is_ymm {
                 for l in 4..8 {
-                    s.simd[d_reg.number()][l] = 0;
+                    s.simd[d][l] = 0;
                 }
             }
         }
-        Mnemonic::Addps | Mnemonic::Vaddps | Mnemonic::Paddd | Mnemonic::Vpaddd => {
+        Mnemonic::Addps | Mnemonic::Vaddps | Mnemonic::Paddd | Mnemonic::Vpaddd
+            if insn.op0_kind() == OpKind::Register =>
+        {
             let d_reg = insn.op0_register();
+            let Some(d) = simd_index(d_reg) else {
+                s.supported = false;
+                return;
+            };
             let is_ymm = d_reg.is_ymm();
             let (a, b) = if is_vex {
-                if insn.op2_kind() != OpKind::Register {
+                if insn.op_count() < 3
+                    || insn.op1_kind() != OpKind::Register
+                    || insn.op2_kind() != OpKind::Register
+                {
                     s.supported = false;
                     return;
                 }
-                (
-                    s.simd[insn.op1_register().number()],
-                    s.simd[insn.op2_register().number()],
-                )
+                let (Some(s1), Some(s2)) = (
+                    simd_index(insn.op1_register()),
+                    simd_index(insn.op2_register()),
+                ) else {
+                    s.supported = false;
+                    return;
+                };
+                (s.simd[s1], s.simd[s2])
             } else {
-                if insn.op1_kind() != OpKind::Register {
+                if insn.op_count() < 2 || insn.op1_kind() != OpKind::Register {
                     s.supported = false;
                     return;
                 }
-                (s.simd[d_reg.number()], s.simd[insn.op1_register().number()])
+                let Some(s1) = simd_index(insn.op1_register()) else {
+                    s.supported = false;
+                    return;
+                };
+                (s.simd[d], s.simd[s1])
             };
             let limit = if is_ymm { 8 } else { 4 };
             let is_fp = matches!(m, Mnemonic::Addps | Mnemonic::Vaddps);
             for l in 0..limit {
-                s.simd[d_reg.number()][l] = if is_fp {
+                s.simd[d][l] = if is_fp {
                     (f32::from_bits(a[l]) + f32::from_bits(b[l])).to_bits()
                 } else {
                     a[l].wrapping_add(b[l])
@@ -2398,36 +2648,53 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             }
             if is_vex && !is_ymm {
                 for l in 4..8 {
-                    s.simd[d_reg.number()][l] = 0;
+                    s.simd[d][l] = 0;
                 }
             }
         }
-        Mnemonic::Xorps | Mnemonic::Vxorps | Mnemonic::Pxor | Mnemonic::Vpxor => {
+        Mnemonic::Xorps | Mnemonic::Vxorps | Mnemonic::Pxor | Mnemonic::Vpxor
+            if insn.op0_kind() == OpKind::Register =>
+        {
             let d_reg = insn.op0_register();
+            let Some(d) = simd_index(d_reg) else {
+                s.supported = false;
+                return;
+            };
             let is_ymm = d_reg.is_ymm();
             let (a, b) = if is_vex {
-                if insn.op2_kind() != OpKind::Register {
+                if insn.op_count() < 3
+                    || insn.op1_kind() != OpKind::Register
+                    || insn.op2_kind() != OpKind::Register
+                {
                     s.supported = false;
                     return;
                 }
-                (
-                    s.simd[insn.op1_register().number()],
-                    s.simd[insn.op2_register().number()],
-                )
+                let (Some(s1), Some(s2)) = (
+                    simd_index(insn.op1_register()),
+                    simd_index(insn.op2_register()),
+                ) else {
+                    s.supported = false;
+                    return;
+                };
+                (s.simd[s1], s.simd[s2])
             } else {
-                if insn.op1_kind() != OpKind::Register {
+                if insn.op_count() < 2 || insn.op1_kind() != OpKind::Register {
                     s.supported = false;
                     return;
                 }
-                (s.simd[d_reg.number()], s.simd[insn.op1_register().number()])
+                let Some(s1) = simd_index(insn.op1_register()) else {
+                    s.supported = false;
+                    return;
+                };
+                (s.simd[d], s.simd[s1])
             };
             let limit = if is_ymm { 8 } else { 4 };
             for l in 0..limit {
-                s.simd[d_reg.number()][l] = a[l] ^ b[l];
+                s.simd[d][l] = a[l] ^ b[l];
             }
             if is_vex && !is_ymm {
                 for l in 4..8 {
-                    s.simd[d_reg.number()][l] = 0;
+                    s.simd[d][l] = 0;
                 }
             }
         }
@@ -2441,9 +2708,13 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
                 && insn.op1_kind() == OpKind::Register =>
         {
             let d_reg = insn.op0_register();
-            let d = d_reg.number();
+            let (Some(d), Some(src_idx)) = (simd_index(d_reg), simd_index(insn.op1_register()))
+            else {
+                s.supported = false;
+                return;
+            };
             let is_ymm = d_reg.is_ymm();
-            let src = s.simd[insn.op1_register().number()];
+            let src = s.simd[src_idx];
             s.simd[d][0] = src[1];
             s.simd[d][1] = src[1];
             s.simd[d][2] = src[3];
@@ -2466,9 +2737,16 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
                 && insn.op1_kind() == OpKind::Register
                 && insn.op2_kind() == OpKind::Register =>
         {
-            let d = insn.op0_register().number();
-            let s1 = s.simd[insn.op1_register().number()];
-            let s2 = s.simd[insn.op2_register().number()];
+            let (Some(d), Some(s1_idx), Some(s2_idx)) = (
+                simd_index(insn.op0_register()),
+                simd_index(insn.op1_register()),
+                simd_index(insn.op2_register()),
+            ) else {
+                s.supported = false;
+                return;
+            };
+            let s1 = s.simd[s1_idx];
+            let s2 = s.simd[s2_idx];
             s.simd[d] = [s2[2], s2[3], s1[2], s1[3], 0, 0, 0, 0];
         }
         Mnemonic::Vmovss
@@ -2478,9 +2756,16 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
                 && insn.op1_kind() == OpKind::Register
                 && insn.op2_kind() == OpKind::Register =>
         {
-            let d = insn.op0_register().number();
-            let s1 = s.simd[insn.op1_register().number()];
-            let s2 = s.simd[insn.op2_register().number()];
+            let (Some(d), Some(s1_idx), Some(s2_idx)) = (
+                simd_index(insn.op0_register()),
+                simd_index(insn.op1_register()),
+                simd_index(insn.op2_register()),
+            ) else {
+                s.supported = false;
+                return;
+            };
+            let s1 = s.simd[s1_idx];
+            let s2 = s.simd[s2_idx];
             s.simd[d] = [s2[0], s1[1], s1[2], s1[3], 0, 0, 0, 0];
         }
         Mnemonic::Vmovsd
@@ -2490,9 +2775,16 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
                 && insn.op1_kind() == OpKind::Register
                 && insn.op2_kind() == OpKind::Register =>
         {
-            let d = insn.op0_register().number();
-            let s1 = s.simd[insn.op1_register().number()];
-            let s2 = s.simd[insn.op2_register().number()];
+            let (Some(d), Some(s1_idx), Some(s2_idx)) = (
+                simd_index(insn.op0_register()),
+                simd_index(insn.op1_register()),
+                simd_index(insn.op2_register()),
+            ) else {
+                s.supported = false;
+                return;
+            };
+            let s1 = s.simd[s1_idx];
+            let s2 = s.simd[s2_idx];
             s.simd[d] = [s2[0], s2[1], s1[2], s1[3], 0, 0, 0, 0];
         }
         _ => s.supported = false,
@@ -5278,5 +5570,177 @@ mod tests {
             .status,
             VerificationStatus::Counterexample
         );
+    }
+
+    #[test]
+    fn out_of_range_and_non_model_registers_return_unsupported_without_panic() {
+        // Direct helper guards for AVX-512, opmask, MMX, and x87 registers.
+        for reg in [
+            Register::XMM16,
+            Register::XMM17,
+            Register::XMM19,
+            Register::XMM31,
+            Register::YMM16,
+            Register::YMM19,
+            Register::YMM31,
+            Register::ZMM0,
+            Register::ZMM17,
+            Register::ZMM31,
+            Register::K0,
+            Register::K1,
+            Register::MM0,
+            Register::ST0,
+            Register::None,
+        ] {
+            assert_eq!(gpr_index(reg), None, "gpr_index must reject {reg:?}");
+            assert_eq!(simd_index(reg), None, "simd_index must reject {reg:?}");
+        }
+
+        // End-to-end verify_candidate on encoded EVEX XMM16..XMM31, YMM19, ZMM17 instructions.
+        let mut evex_insns = Vec::new();
+        for reg in [
+            Register::XMM16,
+            Register::XMM17,
+            Register::XMM18,
+            Register::XMM19,
+            Register::XMM20,
+            Register::XMM21,
+            Register::XMM22,
+            Register::XMM23,
+            Register::XMM24,
+            Register::XMM25,
+            Register::XMM26,
+            Register::XMM27,
+            Register::XMM28,
+            Register::XMM29,
+            Register::XMM30,
+            Register::XMM31,
+        ] {
+            evex_insns.push(
+                Instruction::with2(Code::EVEX_Vmovaps_xmm_k1z_xmmm128, reg, Register::XMM0)
+                    .unwrap(),
+            );
+        }
+        evex_insns.push(
+            Instruction::with2(
+                Code::EVEX_Vmovaps_ymm_k1z_ymmm256,
+                Register::YMM19,
+                Register::YMM0,
+            )
+            .unwrap(),
+        );
+        evex_insns.push(
+            Instruction::with2(
+                Code::EVEX_Vmovaps_zmm_k1z_zmmm512,
+                Register::ZMM17,
+                Register::ZMM0,
+            )
+            .unwrap(),
+        );
+        evex_insns
+            .push(Instruction::with2(Code::VEX_Kmovw_kr_r32, Register::K1, Register::EAX).unwrap());
+        evex_insns
+            .push(Instruction::with2(Code::Movq_mm_rm64, Register::MM0, Register::RAX).unwrap());
+
+        for insn in &encode_all(&evex_insns) {
+            let ev = verify_candidate(
+                std::slice::from_ref(insn),
+                std::slice::from_ref(insn),
+                OptMode::Strict,
+                "oob_reg_guard",
+                1,
+                &[LANE_LOW_128; 16],
+                0,
+                0,
+                false,
+            );
+            assert_eq!(
+                ev.status,
+                VerificationStatus::Unsupported,
+                "expected Unsupported for {:?}, got {:?}",
+                insn.code(),
+                ev.status
+            );
+        }
+
+        // Defense-in-depth: even synthetic Legacy-encoded Mov/Add/Movaps with out-of-range
+        // registers must never panic inside SymState or ConcreteState.
+        let mut s = SymState::new(0);
+        let mut cs = ConcreteState {
+            gprs: [0; 16],
+            simd: [[0; 8]; 16],
+            flags: 0,
+            supported: true,
+        };
+        for reg in [
+            Register::XMM16,
+            Register::XMM19,
+            Register::XMM31,
+            Register::YMM19,
+            Register::ZMM17,
+            Register::K1,
+            Register::MM0,
+        ] {
+            assert_eq!(s.read_gpr(reg), None);
+            assert!(!s.write_gpr(reg, Expr::Const64(1)));
+            assert_eq!(read_concrete_gpr(&cs, reg), None);
+            assert!(!write_concrete_gpr(&mut cs, reg, 1));
+        }
+
+        // Verify direct `step` / `step_concrete` calls on XMM19/ZMM17/K1/MM0 never panic
+        // and mark state unsupported.
+        let mut fake_mov_dst = Instruction::default();
+        fake_mov_dst.set_code(Code::Mov_rm64_r64);
+        fake_mov_dst.set_op0_kind(OpKind::Register);
+        fake_mov_dst.set_op0_register(Register::ZMM17);
+        fake_mov_dst.set_op1_kind(OpKind::Register);
+        fake_mov_dst.set_op1_register(Register::RAX);
+        let mut s_dst = SymState::new(0);
+        s_dst.step(&fake_mov_dst, false);
+        assert!(s_dst.unsupported.is_some());
+        let mut cs_dst = ConcreteState {
+            gprs: [0; 16],
+            simd: [[0; 8]; 16],
+            flags: 0,
+            supported: true,
+        };
+        step_concrete(&mut cs_dst, &fake_mov_dst);
+        assert!(!cs_dst.supported);
+
+        let mut fake_mov_src = Instruction::default();
+        fake_mov_src.set_code(Code::Mov_r64_rm64);
+        fake_mov_src.set_op0_kind(OpKind::Register);
+        fake_mov_src.set_op0_register(Register::RAX);
+        fake_mov_src.set_op1_kind(OpKind::Register);
+        fake_mov_src.set_op1_register(Register::YMM19);
+        let mut s_src = SymState::new(0);
+        s_src.step(&fake_mov_src, false);
+        assert!(s_src.unsupported.is_some());
+        let mut cs_src = ConcreteState {
+            gprs: [0; 16],
+            simd: [[0; 8]; 16],
+            flags: 0,
+            supported: true,
+        };
+        step_concrete(&mut cs_src, &fake_mov_src);
+        assert!(!cs_src.supported);
+
+        let mut fake_vmov = Instruction::default();
+        fake_vmov.set_code(Code::VEX_Vmovaps_ymm_ymmm256);
+        fake_vmov.set_op0_kind(OpKind::Register);
+        fake_vmov.set_op0_register(Register::YMM19);
+        fake_vmov.set_op1_kind(OpKind::Register);
+        fake_vmov.set_op1_register(Register::YMM17);
+        let mut s_vmov = SymState::new(0);
+        s_vmov.step(&fake_vmov, false);
+        assert!(s_vmov.unsupported.is_some());
+        let mut cs_vmov = ConcreteState {
+            gprs: [0; 16],
+            simd: [[0; 8]; 16],
+            flags: 0,
+            supported: true,
+        };
+        step_concrete(&mut cs_vmov, &fake_vmov);
+        assert!(!cs_vmov.supported);
     }
 }
