@@ -336,4 +336,146 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn eliminates_vzeroupper_after_vzeroupper_across_nops_and_vex128() {
+        let seq = [
+            Instruction::with(Code::VEX_Vzeroupper),
+            Instruction::with(Code::Nopd),
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vxorps_xmm_xmm_xmmm128,
+                Register::XMM3,
+                Register::XMM3,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::VEX_Vzeroupper),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq, BTreeSet::new());
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, excl) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].rule_id, "vzeroupper_elim_known_zero");
+        assert_eq!(cands[0].bytes_saved, 3);
+        assert_eq!(
+            excl.get(ExclusionReason::UpperLanesLive.as_str()).copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn eliminates_vzeroupper_after_all_16_vex128_writes_and_rejects_15() {
+        let xmms = [
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+            Register::XMM3,
+            Register::XMM4,
+            Register::XMM5,
+            Register::XMM6,
+            Register::XMM7,
+            Register::XMM8,
+            Register::XMM9,
+            Register::XMM10,
+            Register::XMM11,
+            Register::XMM12,
+            Register::XMM13,
+            Register::XMM14,
+            Register::XMM15,
+        ];
+        let mut seq: Vec<Instruction> = xmms
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| match i % 3 {
+                0 => Instruction::with2(Code::VEX_Vmovaps_xmm_xmmm128, r, r).unwrap(),
+                1 => Instruction::with3(Code::VEX_Vaddps_xmm_xmm_xmmm128, r, r, r).unwrap(),
+                _ => Instruction::with3(Code::VEX_Vxorps_xmm_xmm_xmmm128, r, r, r).unwrap(),
+            })
+            .collect();
+        seq.push(Instruction::with(Code::VEX_Vzeroupper));
+        seq.push(Instruction::with(Code::Retnq));
+
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq, BTreeSet::new());
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, excl) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].rule_id, "vzeroupper_elim_known_zero");
+        assert!(excl.is_empty());
+
+        // Drop the 16th write so XMM15's upper lane remains Unknown.
+        let mut seq15 = seq;
+        seq15.remove(15);
+        let (image2, span2, cfg2, liveness2, bi2, bd2, wt2) =
+            build_fixture(&seq15, BTreeSet::new());
+        let ctx2 = PassContext {
+            image: &image2,
+            targets: &wt2,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands2, excl2) = run(&ctx2, &span2, &cfg2, &liveness2, &bi2, &bd2);
+        assert!(cands2.is_empty());
+        assert_eq!(
+            excl2.get(ExclusionReason::UpperLanesLive.as_str()).copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn rejects_vzeroupper_after_vzeroupper_separated_by_call() {
+        let seq = [
+            Instruction::with(Code::VEX_Vzeroupper),
+            Instruction::with_branch(Code::Call_rel32_64, 0x2000).unwrap(),
+            Instruction::with(Code::VEX_Vzeroupper),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq, BTreeSet::new());
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, excl) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert!(cands.is_empty());
+        assert_eq!(
+            excl.get(ExclusionReason::UpperLanesLive.as_str()).copied(),
+            Some(2)
+        );
+    }
 }

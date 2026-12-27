@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use iced_x86::{Code, FlowControl, Instruction, MemoryOperand, OpKind, Register};
+use iced_x86::{Code, FlowControl, Instruction, MemoryOperand, Mnemonic, OpKind, Register};
 
 use crate::audit::model::FunctionSpan;
 use crate::optimize::analysis::{
@@ -357,6 +357,69 @@ fn mem_gpr_indices(insn: &Instruction) -> (Option<u8>, Option<u8>) {
     (base, index)
 }
 
+/// Maximum number of intervening instructions allowed when sinking a pure-load
+/// `vmul*` past other pure memory reads to fuse with its matching `vadd/vsub*`.
+const MAX_MEM_LOAD_SINK_GAP: usize = 3;
+
+fn is_non_mem_trap(insn: &MachineInsn) -> bool {
+    matches!(
+        insn.instr.mnemonic(),
+        Mnemonic::Div
+            | Mnemonic::Idiv
+            | Mnemonic::Int
+            | Mnemonic::Int1
+            | Mnemonic::Int3
+            | Mnemonic::Into
+            | Mnemonic::Ud0
+            | Mnemonic::Ud1
+            | Mnemonic::Ud2
+            | Mnemonic::Syscall
+            | Mnemonic::Sysenter
+            | Mnemonic::Bound
+    )
+}
+
+/// True if `mid` is pure enough to hoist before a sunk `vmul*` (allowing pure
+/// memory reads, but forbidding barriers, non-linear flow, stores, and
+/// non-memory trapping instructions).
+fn is_pure_for_sink(mid: &MachineInsn) -> bool {
+    !mid.is_barrier
+        && mid.flow_control == FlowControl::Next
+        && !mid.has_mem_write()
+        && !is_non_mem_trap(mid)
+}
+
+fn can_sink_across(
+    mid: &MachineInsn,
+    t_idx: u8,
+    a_idx: u8,
+    b_idx_opt: Option<u8>,
+    c_idx_opt: Option<u8>,
+    mul_has_mem: bool,
+    mul_mem_gprs: (Option<u8>, Option<u8>),
+) -> bool {
+    if !is_pure_for_sink(mid) {
+        return false;
+    }
+    if insn_touches_vec_idx(mid, t_idx) || insn_writes_vec_idx(mid, a_idx) {
+        return false;
+    }
+    if b_idx_opt.is_some_and(|b_idx| insn_writes_vec_idx(mid, b_idx)) {
+        return false;
+    }
+    if mul_has_mem {
+        if mid.has_mem_read() && c_idx_opt.is_some_and(|c_idx| insn_writes_vec_idx(mid, c_idx)) {
+            return false;
+        }
+        if mul_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(mid, g))
+            || mul_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(mid, g))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn can_fuse_non_adjacent(
     insns: &[MachineInsn],
     mul_idx: usize,
@@ -364,33 +427,258 @@ fn can_fuse_non_adjacent(
     t_idx: u8,
     a_idx: u8,
     b_idx_opt: Option<u8>,
+    c_idx_opt: Option<u8>,
     mul_has_mem: bool,
     mul_mem_gprs: (Option<u8>, Option<u8>),
 ) -> bool {
+    let mut saw_mem_read = false;
     for mid in &insns[(mul_idx + 1)..add_idx] {
-        if mid.is_barrier || mid.flow_control != FlowControl::Next {
-            return false;
+        if mid.has_mem_read() {
+            saw_mem_read = true;
         }
-        if insn_touches_vec_idx(mid, t_idx) || insn_writes_vec_idx(mid, a_idx) {
+        if !can_sink_across(
+            mid,
+            t_idx,
+            a_idx,
+            b_idx_opt,
+            c_idx_opt,
+            mul_has_mem,
+            mul_mem_gprs,
+        ) {
             return false;
-        }
-        if let Some(b_idx) = b_idx_opt
-            && insn_writes_vec_idx(mid, b_idx)
-        {
-            return false;
-        }
-        if mul_has_mem {
-            if mid.has_mem_write() || mid.may_trap {
-                return false;
-            }
-            if mul_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(mid, g))
-                || mul_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(mid, g))
-            {
-                return false;
-            }
         }
     }
+    if mul_has_mem && saw_mem_read && (add_idx - mul_idx - 1) > MAX_MEM_LOAD_SINK_GAP {
+        return false;
+    }
     true
+}
+
+/// Match an interleaved 4-instruction dual-FMA window:
+///   `mul1 (t1 = a1 * b1)`
+///   `mul2 (t2 = a2 * b2)`
+///   `add1 (d1 = t1 +/- c1 | c1 +/- t1)`
+///   `add2 (d2 = t2 +/- c2 | c2 +/- t2)`
+/// and rewrite in-order to `fma1; fma2` (preserving load order `m1` then `m2`,
+/// allowing `add1` to produce `c2` for `add2`).
+fn try_dual_interleaved_fma(
+    ctx: &PassContext<'_>,
+    fn_rva: u64,
+    cfg: &FunctionCfg,
+    liveness: &FunctionLiveness,
+    flat_insns: &[MachineInsn],
+    block_id: usize,
+    block_start: usize,
+    insns: &[MachineInsn],
+    claimed: &mut [bool],
+    mul_idx: usize,
+) -> Option<Candidate> {
+    if ctx.mode != OptMode::Contract || mul_idx + 3 >= insns.len() {
+        return None;
+    }
+    if claimed[mul_idx..=mul_idx + 3].iter().any(|&c| c) {
+        return None;
+    }
+    let m1 = &insns[mul_idx];
+    let m2 = &insns[mul_idx + 1];
+    let a1 = &insns[mul_idx + 2];
+    let a2 = &insns[mul_idx + 3];
+    if [m1, m2, a1, a2]
+        .iter()
+        .any(|i| i.is_barrier || i.flow_control != FlowControl::Next)
+    {
+        return None;
+    }
+
+    let form1 = classify_vmul(m1.instr.code())?;
+    let form2 = classify_vmul(m2.instr.code())?;
+    let (add_form1, kind1) = classify_vaddsub(a1.instr.code())?;
+    let (add_form2, kind2) = classify_vaddsub(a2.instr.code())?;
+    if add_form1 != form1 || add_form2 != form2 {
+        return None;
+    }
+
+    if m1.instr.op0_kind() != OpKind::Register
+        || m1.instr.op1_kind() != OpKind::Register
+        || m2.instr.op0_kind() != OpKind::Register
+        || m2.instr.op1_kind() != OpKind::Register
+        || a1.instr.op0_kind() != OpKind::Register
+        || a1.instr.op1_kind() != OpKind::Register
+        || a2.instr.op0_kind() != OpKind::Register
+        || a2.instr.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+
+    let (t1_idx, _) = vec_info(m1.instr.op0_register())?;
+    let (src1a_idx, _) = vec_info(m1.instr.op1_register())?;
+    let (t2_idx, _) = vec_info(m2.instr.op0_register())?;
+    let (src2a_idx, _) = vec_info(m2.instr.op1_register())?;
+    let (d1_idx, _) = vec_info(a1.instr.op0_register())?;
+    let (d2_idx, _) = vec_info(a2.instr.op0_register())?;
+
+    let lhs1_is_t = a1.instr.op1_register() == m1.instr.op0_register();
+    let rhs1_is_t = a1.instr.op2_kind() == OpKind::Register
+        && a1.instr.op2_register() == m1.instr.op0_register();
+    if lhs1_is_t == rhs1_is_t {
+        return None;
+    }
+    let lhs2_is_t = a2.instr.op1_register() == m2.instr.op0_register();
+    let rhs2_is_t = a2.instr.op2_kind() == OpKind::Register
+        && a2.instr.op2_register() == m2.instr.op0_register();
+    if lhs2_is_t == rhs2_is_t {
+        return None;
+    }
+
+    let m1_has_mem = m1.instr.op2_kind() == OpKind::Memory;
+    let m1_mem_gprs = if m1_has_mem {
+        mem_gpr_indices(&m1.instr)
+    } else {
+        (None, None)
+    };
+    let src1b_opt = if m1.instr.op2_kind() == OpKind::Register {
+        vec_info(m1.instr.op2_register()).map(|(i, _)| i)
+    } else {
+        None
+    };
+
+    let m2_has_mem = m2.instr.op2_kind() == OpKind::Memory;
+    let m2_mem_gprs = if m2_has_mem {
+        mem_gpr_indices(&m2.instr)
+    } else {
+        (None, None)
+    };
+    let src2b_opt = if m2.instr.op2_kind() == OpKind::Register {
+        vec_info(m2.instr.op2_register()).map(|(i, _)| i)
+    } else {
+        None
+    };
+
+    // Reordering safety for (m1, m2, a1, a2) -> (fma1, fma2):
+    // 1. m2 must not touch t1 or overwrite m1's inputs (a1, b1, or mem base/index).
+    if insn_touches_vec_idx(m2, t1_idx)
+        || insn_writes_vec_idx(m2, src1a_idx)
+        || src1b_opt.is_some_and(|bi| insn_writes_vec_idx(m2, bi))
+        || (m1_has_mem
+            && (m1_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(m2, g))
+                || m1_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(m2, g))))
+    {
+        return None;
+    }
+    // 2. a1 must not touch t2 or overwrite m2's inputs (a2, b2, or mem base/index).
+    //    Writing c2 (e.g. d1 == c2) is safe because fma1 executes before fma2.
+    if insn_touches_vec_idx(a1, t2_idx)
+        || insn_writes_vec_idx(a1, src2a_idx)
+        || src2b_opt.is_some_and(|bi| insn_writes_vec_idx(a1, bi))
+        || (m2_has_mem
+            && (m2_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(a1, g))
+                || m2_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(a1, g))))
+    {
+        return None;
+    }
+
+    let global_mul_idx = block_start + mul_idx;
+    let global_end_idx = block_start + mul_idx + 3;
+    if global_end_idx >= flat_insns.len() {
+        return None;
+    }
+    let live_after = liveness.live_after_insn(cfg, flat_insns, block_id, global_end_idx);
+    if t1_idx != d1_idx
+        && t1_idx != d2_idx
+        && live_after.is_simd_lane_live(t1_idx, form1.written_lane_mask())
+    {
+        return None;
+    }
+    if t2_idx != d2_idx && live_after.is_simd_lane_live(t2_idx, form2.written_lane_mask()) {
+        return None;
+    }
+
+    let start_va = m1.address;
+    let end_va = a2.address.saturating_add(a2.bytes.len() as u64);
+    if ctx.targets.has_interior(start_va, end_va) {
+        return None;
+    }
+
+    let op1 = match (kind1, lhs1_is_t) {
+        (AddSubKind::Add, _) => FmaOp::Fmadd,
+        (AddSubKind::Sub, true) => FmaOp::Fmsub,
+        (AddSubKind::Sub, false) => FmaOp::Fnmadd,
+    };
+    let op2 = match (kind2, lhs2_is_t) {
+        (AddSubKind::Add, _) => FmaOp::Fmadd,
+        (AddSubKind::Sub, true) => FmaOp::Fmsub,
+        (AddSubKind::Sub, false) => FmaOp::Fnmadd,
+    };
+
+    let (fma1, rule_id) = build_fma_seq(form1, op1, &m1.instr, &a1.instr, lhs1_is_t).ok()?;
+    let (fma2, _) = build_fma_seq(form2, op2, &m2.instr, &a2.instr, lhs2_is_t).ok()?;
+    let mut repl = Vec::with_capacity(fma1.len() + fma2.len());
+    repl.extend(fma1);
+    repl.extend(fma2);
+
+    let orig: Vec<Instruction> = insns[mul_idx..=mul_idx + 3]
+        .iter()
+        .map(|m| m.instr)
+        .collect();
+    let orig_bytes: Vec<u8> = insns[mul_idx..=mul_idx + 3]
+        .iter()
+        .flat_map(|m| m.bytes.iter().copied())
+        .collect();
+    let new_bytes = encode_instructions(&repl, start_va).ok()?;
+    if new_bytes.len() > orig_bytes.len() {
+        return None;
+    }
+
+    let upper_zero_mask =
+        liveness.upper_known_zero_before_insn(cfg, flat_insns, block_id, global_mul_idx);
+    let live_gprs = live_gpr_mask(&live_after.gprs);
+    let proof = verify_candidate(
+        &orig,
+        &repl,
+        ctx.mode,
+        rule_id,
+        live_gprs,
+        &live_after.simd,
+        live_after.flags,
+        upper_zero_mask,
+        false,
+    );
+    if proof.status != VerificationStatus::Proven {
+        return None;
+    }
+
+    let cost_delta = compare_sequences(&orig, &repl);
+    if !zen2_profitable(&cost_delta) {
+        return None;
+    }
+
+    for flag in &mut claimed[mul_idx..=mul_idx + 3] {
+        *flag = true;
+    }
+    let bytes_saved = orig_bytes.len() as i32 - new_bytes.len() as i32;
+    let orig_asm = format_disassembly(&orig_bytes, start_va);
+    let new_asm = format_disassembly(&new_bytes, start_va);
+    let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
+
+    Some(Candidate {
+        id,
+        function_rva: fn_rva,
+        start_rva: start_va.saturating_sub(ctx.image.image_base),
+        end_rva: end_va.saturating_sub(ctx.image.image_base),
+        pass: PassId::FmaContract,
+        rule_id: rule_id.to_owned(),
+        description:
+            "Contract interleaved vmul+vmul+vadd/vsub+vadd/vsub into two single-rounding FMA3 instructions"
+                .to_owned(),
+        orig_bytes,
+        new_bytes,
+        orig_asm,
+        new_asm,
+        bytes_saved,
+        cost_delta: Some(cost_delta),
+        proof: Some(proof),
+        excluded: None,
+    })
 }
 
 fn relocate_middle(
@@ -442,6 +730,21 @@ pub fn run(
             if claimed[mul_idx] {
                 continue;
             }
+            if let Some(dual) = try_dual_interleaved_fma(
+                ctx,
+                fn_rva,
+                cfg,
+                liveness,
+                &flat_insns,
+                block_id,
+                block_start,
+                insns,
+                &mut claimed,
+                mul_idx,
+            ) {
+                candidates.push(dual);
+                continue;
+            }
             let mul_insn = &insns[mul_idx].instr;
             let Some(mul_form) = classify_vmul(mul_insn.code()) else {
                 continue;
@@ -468,6 +771,7 @@ pub fn run(
             };
 
             let mut matched: Option<(usize, AddSubKind, bool)> = None;
+            let mut saw_mem_read = false;
             for add_idx in (mul_idx + 1)..insns.len() {
                 if claimed[add_idx] {
                     break;
@@ -486,6 +790,13 @@ pub fn run(
                         if lhs_is_t && rhs_is_t {
                             break;
                         }
+                        let c_idx_opt = if lhs_is_t {
+                            (cand.instr.op2_kind() == OpKind::Register)
+                                .then(|| vec_info(cand.instr.op2_register()).map(|(i, _)| i))
+                                .flatten()
+                        } else {
+                            vec_info(cand.instr.op1_register()).map(|(i, _)| i)
+                        };
                         if add_idx == mul_idx + 1
                             || can_fuse_non_adjacent(
                                 insns,
@@ -494,6 +805,7 @@ pub fn run(
                                 t_idx,
                                 a_idx,
                                 b_idx_opt,
+                                c_idx_opt,
                                 mul_has_mem,
                                 mul_mem_gprs,
                             )
@@ -503,16 +815,19 @@ pub fn run(
                         break;
                     }
                 }
-                if cand.is_barrier
-                    || cand.flow_control != FlowControl::Next
-                    || insn_touches_vec_idx(cand, t_idx)
-                    || insn_writes_vec_idx(cand, a_idx)
-                    || b_idx_opt.is_some_and(|bi| insn_writes_vec_idx(cand, bi))
-                    || (mul_has_mem
-                        && (cand.has_mem_write()
-                            || cand.may_trap
-                            || mul_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(cand, g))
-                            || mul_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(cand, g))))
+                if cand.has_mem_read() {
+                    saw_mem_read = true;
+                }
+                if (mul_has_mem && saw_mem_read && (add_idx - mul_idx) > MAX_MEM_LOAD_SINK_GAP)
+                    || !can_sink_across(
+                        cand,
+                        t_idx,
+                        a_idx,
+                        b_idx_opt,
+                        None,
+                        mul_has_mem,
+                        mul_mem_gprs,
+                    )
                 {
                     break;
                 }
@@ -951,6 +1266,266 @@ mod tests {
         assert_eq!(
             cands[0].proof.as_ref().unwrap().status,
             VerificationStatus::Proven
+        );
+    }
+
+    #[test]
+    fn contract_mode_fuses_interleaved_pure_load_vmul_pair() {
+        // Exact bytes from avx2_unfused_fma.exe fn=0x1850 (0x14000196c..0x140001988):
+        //   vmulps ymm14, ymm7, [rdx + r11*4 + 0xa0]
+        //   vmulps ymm11, ymm11, [r9 + r11*4 + 0xa0]
+        //   vaddps ymm1, ymm14, ymm1
+        //   vaddps ymm11, ymm11, ymm1
+        //   ret
+        let raw_bytes: &[u8] = &[
+            0xc4, 0x21, 0x44, 0x59, 0xb4, 0x9a, 0xa0, 0x00, 0x00,
+            0x00, // vmulps ymm14, ymm7, [rdx+r11*4+0xa0]
+            0xc4, 0x01, 0x24, 0x59, 0x9c, 0x99, 0xa0, 0x00, 0x00,
+            0x00, // vmulps ymm11, ymm11, [r9+r11*4+0xa0]
+            0xc5, 0x8c, 0x58, 0xc9, // vaddps ymm1, ymm14, ymm1
+            0xc5, 0x24, 0x58, 0xd9, // vaddps ymm11, ymm11, ymm1
+            0xc3, // ret
+        ];
+        let mut dec0 = Decoder::with_ip(64, raw_bytes, 0x1000, DecoderOptions::NONE);
+        let mut seq = Vec::new();
+        while dec0.can_decode() {
+            seq.push(dec0.decode());
+        }
+        // Kill Win64 non-volatile ymm14 before ret, matching real fn=0x1850 where
+        // ymm14 is immediately overwritten by the next vmulps.
+        let ret = seq.pop().unwrap();
+        seq.push(
+            Instruction::with3(
+                Code::VEX_Vxorps_ymm_ymm_ymmm256,
+                Register::YMM14,
+                Register::YMM14,
+                Register::YMM14,
+            )
+            .unwrap(),
+        );
+        seq.push(ret);
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, _) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].pass, PassId::FmaContract);
+        assert_eq!(cands[0].rule_id, "fma_contract_vfmadd231ps");
+        assert!(cands[0].bytes_saved >= 4, "saved={}", cands[0].bytes_saved);
+        assert_eq!(
+            cands[0].proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+        let mut dec = Decoder::with_ip(64, &cands[0].new_bytes, 0x1000, DecoderOptions::NONE);
+        let mut decoded = Vec::new();
+        while dec.can_decode() {
+            decoded.push(dec.decode());
+        }
+        assert!(
+            decoded
+                .iter()
+                .any(|i| i.code() == Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256),
+            "expected vfmadd231ps in {:?}",
+            decoded
+        );
+    }
+
+    #[test]
+    fn contract_mode_sinks_pure_load_vmul_across_two_pure_reads_preserving_order() {
+        let m1 = MemoryOperand::with_base_displ(Register::RDX, 0x20);
+        let m2 = MemoryOperand::with_base_displ(Register::R8, 0x10);
+        let m3 = MemoryOperand::with_base_displ(Register::R9, 0x10);
+        let seq = [
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                m1,
+            )
+            .unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM4, m2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM5, m3).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM1,
+                Register::YMM2,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, _) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(
+            cands[0].proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+        let mut dec = Decoder::with_ip(64, &cands[0].new_bytes, 0x1000, DecoderOptions::NONE);
+        let mut decoded = Vec::new();
+        while dec.can_decode() {
+            decoded.push(dec.decode());
+        }
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0].code(), Code::VEX_Vmovaps_ymm_ymmm256);
+        assert_eq!(decoded[0].op0_register(), Register::YMM4);
+        assert_eq!(decoded[1].code(), Code::VEX_Vmovaps_ymm_ymmm256);
+        assert_eq!(decoded[1].op0_register(), Register::YMM5);
+        assert_eq!(decoded[2].code(), Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256);
+    }
+
+    #[test]
+    fn contract_mode_rejects_sink_across_store_or_base_write() {
+        let m1 = MemoryOperand::with_base_displ(Register::RDX, 0x20);
+        let store = MemoryOperand::with_base_displ(Register::R8, 0x10);
+        let seq_store = [
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                m1,
+            )
+            .unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymmm256_ymm, store, Register::YMM4).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM1,
+                Register::YMM2,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq_store);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        assert!(run(&ctx, &span, &cfg, &liveness, &bi, &bd).0.is_empty());
+
+        let seq_base_mod = [
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                m1,
+            )
+            .unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RDX, 4i32).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM1,
+                Register::YMM2,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image2, span2, cfg2, liveness2, bi2, bd2, wt2) = build_fixture(&seq_base_mod);
+        let ctx2 = PassContext {
+            image: &image2,
+            targets: &wt2,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        assert!(
+            run(&ctx2, &span2, &cfg2, &liveness2, &bi2, &bd2)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn contract_mode_rejects_sink_across_c_write_or_over_gap_limit() {
+        let m1 = MemoryOperand::with_base_displ(Register::RDX, 0x20);
+        let m2 = MemoryOperand::with_base_displ(Register::R8, 0x10);
+        let seq_write_c = [
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                m1,
+            )
+            .unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM1, m2).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM1,
+                Register::YMM2,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq_write_c);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        assert!(run(&ctx, &span, &cfg, &liveness, &bi, &bd).0.is_empty());
+
+        let seq_too_wide = [
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                m1,
+            )
+            .unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM4, m2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM5, m2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM6, m2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymm_ymmm256, Register::YMM7, m2).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM1,
+                Register::YMM2,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image2, span2, cfg2, liveness2, bi2, bd2, wt2) = build_fixture(&seq_too_wide);
+        let ctx2 = PassContext {
+            image: &image2,
+            targets: &wt2,
+            mode: OptMode::Contract,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        assert!(
+            run(&ctx2, &span2, &cfg2, &liveness2, &bi2, &bd2)
+                .0
+                .is_empty()
         );
     }
 }

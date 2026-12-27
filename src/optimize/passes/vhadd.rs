@@ -1,6 +1,22 @@
 //! Rewrite microcoded horizontal FP additions (`vhaddps`/`haddps`) into
 //! fast-path shuffle + add sequences when lane liveness, byte-size budget,
 //! symbolic equivalence proof, and AMD Zen 2 cost model all pass.
+//!
+//! Exact in-place byte-length limits (never bypassing `verify_candidate`):
+//! - Single reg-reg `vhaddps` is 4B (2-byte VEX) or 5B (3-byte VEX).
+//!   - Lane-0 `vmovshdup + vaddss` / `vmovshdup + vaddps` = 8B (> 4B/5B).
+//!   - Lane-0 `vshufps + vaddss` = 9B (> 4B/5B).
+//!   - Full `vshufps + vshufps + vaddps` = 14B (> 4B/5B).
+//! - Double `vhaddps dst, src, src; vhaddps dst, dst, dst` (e.g. `avx2_dot_vhadd.exe`
+//!   `140001bdc..140001be0: vhaddps ymm5, ymm2, ymm2; vhaddps ymm5, ymm5, ymm5`) is 8B.
+//!   Computing `(a0+a1)+(a2+a3)` with non-horizontal adds requires 2 shuffles + 2 adds:
+//!   - XMM: `vmovshdup` (4B) + `vaddps` (4B) + `vmovhlps` (4B) + `vaddss` (4B) = 16B (> 8B).
+//!   - YMM: `vmovshdup` (4B) + `vaddps` (4B) + `vshufps` (5B) + `vaddps` (4B) = 17B (> 8B).
+//!   No 2-instruction sequence (<= 8B) can sum 4 independent floats without `vhaddps`.
+//! - 3-instruction `vhaddps` group (`140001bd0..140001bd8`: `vhaddps ymm4, ymm4, ymm5;
+//!   vhaddps ymm5, ymm2, ymm3; vhaddps ymm4, ymm5, ymm4`) is 12B. It computes 4 independent
+//!   4-wide horizontal sums (12 FP adds across 4 YMM registers); even a single-lane
+//!   reduction needs 17B (> 12B), and full 4-sum requires >= 32B.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -263,14 +279,12 @@ pub fn run(
                 continue;
             }
 
-            // Pattern 1: Double `vhaddps dst, dst, dst; vhaddps dst, dst, dst` dot-product reduction.
+            // Pattern 1: Double `vhaddps dst, src, src; vhaddps dst, dst, dst` dot-product reduction.
             if idx + 1 < insns.len()
-                && !is_ymm1
-                && dst1_idx == src1a_idx
-                && dst1_idx == src1b_idx
+                && src1a_idx == src1b_idx
                 && let Some((dst2, src2a, src2b, is_ymm2)) =
                     parse_haddps_operands(&insns[idx + 1].instr)
-                && !is_ymm2
+                && is_ymm2 == is_ymm1
                 && dst2 == dst1
                 && src2a == dst1
                 && src2b == dst1
@@ -285,7 +299,8 @@ pub fn run(
                     );
                     let live_after =
                         liveness.live_after_insn(cfg, &flat_insns, block_id, global_end);
-                    let upper_safe = !live_after.is_upper_lanes_live(dst1_idx)
+                    let upper_safe = is_ymm1
+                        || !live_after.is_upper_lanes_live(dst1_idx)
                         || (upper_zero_mask & (1u16 << dst1_idx)) != 0;
                     if !upper_safe {
                         record_exclusion(&mut exclusions, ExclusionReason::UpperLanesLive);
@@ -293,7 +308,7 @@ pub fn run(
                         continue;
                     }
 
-                    let temps = find_dead_temps(&live_after, &[dst1_idx], 1, false);
+                    let temps = find_dead_temps(&live_after, &[dst1_idx, src1a_idx], 1, is_ymm1);
                     let Some(tmp) = temps.first().copied() else {
                         record_exclusion(&mut exclusions, ExclusionReason::NoZen2Gain);
                         idx += 2;
@@ -313,33 +328,70 @@ pub fn run(
                         .collect();
 
                     let only_lane0_live = (live_after.simd[dst1_idx as usize] & !LANE_0_32) == 0;
-                    if only_lane0_live {
-                        // Fast-path exact FP tree: ((a0+a1) + (a2+a3)) using vshufps + vaddps + vshufps + vaddss.
+                    if is_ymm1 {
+                        // 256-bit YMM reduction (vmovhlps/vaddss are XMM-only):
+                        // vmovshdup (4B) + vaddps (4B) + vshufps 0xEE (5B) + vaddps (4B) = 17B > 8B.
                         let built = (|| -> Result<Vec<Instruction>, String> {
                             Ok(vec![
-                                Instruction::with4(
-                                    Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
-                                    tmp,
-                                    dst1,
-                                    dst1,
-                                    0xF5,
-                                )
-                                .map_err(|e| e.to_string())?,
+                                Instruction::with2(Code::VEX_Vmovshdup_ymm_ymmm256, tmp, src1a)
+                                    .map_err(|e| e.to_string())?,
                                 Instruction::with3(
-                                    Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                                    Code::VEX_Vaddps_ymm_ymm_ymmm256,
                                     dst1,
-                                    dst1,
+                                    src1a,
                                     tmp,
                                 )
                                 .map_err(|e| e.to_string())?,
                                 Instruction::with4(
-                                    Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+                                    Code::VEX_Vshufps_ymm_ymm_ymmm256_imm8,
                                     tmp,
                                     dst1,
                                     dst1,
                                     0xEE,
                                 )
                                 .map_err(|e| e.to_string())?,
+                                Instruction::with3(
+                                    Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                                    dst1,
+                                    dst1,
+                                    tmp,
+                                )
+                                .map_err(|e| e.to_string())?,
+                            ])
+                        })();
+                        if let Ok(repl) = built
+                            && let Some(cand) = try_emit_candidate(
+                                ctx,
+                                fn_rva,
+                                start_va,
+                                end_va,
+                                &orig,
+                                &orig_bytes,
+                                &repl,
+                                "vhaddps_ymm_reduce_to_shdup_add",
+                                "Replace double YMM vhaddps reduction with vmovshdup+vaddps+vshufps+vaddps",
+                                &live_after,
+                                upper_zero_mask,
+                                &mut exclusions,
+                            )
+                        {
+                            candidates.push(cand);
+                        }
+                    } else if only_lane0_live {
+                        // Fast-path exact FP tree: ((a0+a1) + (a2+a3)) using vmovshdup + vaddps + vmovhlps + vaddss (16B).
+                        let built = (|| -> Result<Vec<Instruction>, String> {
+                            Ok(vec![
+                                Instruction::with2(Code::VEX_Vmovshdup_xmm_xmmm128, tmp, src1a)
+                                    .map_err(|e| e.to_string())?,
+                                Instruction::with3(
+                                    Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                                    dst1,
+                                    src1a,
+                                    tmp,
+                                )
+                                .map_err(|e| e.to_string())?,
+                                Instruction::with3(Code::VEX_Vmovhlps_xmm_xmm_xmm, tmp, dst1, dst1)
+                                    .map_err(|e| e.to_string())?,
                                 Instruction::with3(
                                     Code::VEX_Vaddss_xmm_xmm_xmmm32,
                                     dst1,
@@ -358,8 +410,8 @@ pub fn run(
                                 &orig,
                                 &orig_bytes,
                                 &repl,
-                                "vhaddps_reduce_to_shuf_add",
-                                "Replace double vhaddps reduction with fast-path vshufps+vaddps+vaddss",
+                                "vhaddps_reduce_to_shdup_add",
+                                "Replace double vhaddps reduction with vmovshdup+vaddps+vmovhlps+vaddss",
                                 &live_after,
                                 upper_zero_mask,
                                 &mut exclusions,
@@ -368,15 +420,15 @@ pub fn run(
                             candidates.push(cand);
                         }
                     } else {
-                        // Prefer vmovshdup+vaddps+vmovhlps+vaddss path (checked via verify_candidate).
+                        // Multi-lane XMM reduction: vmovshdup+vaddps+vmovhlps+vaddss (16B, checked via verify_candidate).
                         let built = (|| -> Result<Vec<Instruction>, String> {
                             Ok(vec![
-                                Instruction::with2(Code::VEX_Vmovshdup_xmm_xmmm128, tmp, dst1)
+                                Instruction::with2(Code::VEX_Vmovshdup_xmm_xmmm128, tmp, src1a)
                                     .map_err(|e| e.to_string())?,
                                 Instruction::with3(
                                     Code::VEX_Vaddps_xmm_xmm_xmmm128,
                                     dst1,
-                                    dst1,
+                                    src1a,
                                     tmp,
                                 )
                                 .map_err(|e| e.to_string())?,
@@ -435,21 +487,18 @@ pub fn run(
             let orig_bytes = insns[idx].bytes.clone();
 
             let only_lane0 = (dst_live_mask & !LANE_0_32) == 0;
-            let only_lanes_0_or_2 = (dst_live_mask & !LANE_0_32) == 0 && src1a_idx == src1b_idx;
 
             if only_lane0 && src1a_idx == src1b_idx && !is_ymm1 {
                 let temps = find_dead_temps(&live_after, &[dst1_idx, src1a_idx], 1, false);
                 if let Some(tmp) = temps.first().copied() {
+                    // Prefer 8B `vmovshdup + vaddss` over 9B `vshufps + vaddss`.
+                    // Note: `vhaddps dst, src, src` computes `[a0+a1, a2+a3, a0+a1, a2+a3]`,
+                    // whereas `vmovshdup + vaddps` computes `[a0+a1, a1+a1, a2+a3, a3+a3]`,
+                    // so only lane 0 matches (even with dead odd lanes, lane 2 differs!).
                     let built = (|| -> Result<Vec<Instruction>, String> {
                         Ok(vec![
-                            Instruction::with4(
-                                Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
-                                tmp,
-                                src1a,
-                                src1a,
-                                0x01,
-                            )
-                            .map_err(|e| e.to_string())?,
+                            Instruction::with2(Code::VEX_Vmovshdup_xmm_xmmm128, tmp, src1a)
+                                .map_err(|e| e.to_string())?,
                             Instruction::with3(Code::VEX_Vaddss_xmm_xmm_xmmm32, dst1, src1a, tmp)
                                 .map_err(|e| e.to_string())?,
                         ])
@@ -463,40 +512,8 @@ pub fn run(
                             &orig,
                             &orig_bytes,
                             &repl,
-                            "vhaddps_single_lane0_to_shuf_addss",
-                            "Replace lane-0 vhaddps with vshufps+vaddss",
-                            &live_after,
-                            upper_zero_mask,
-                            &mut exclusions,
-                        )
-                    {
-                        candidates.push(cand);
-                    }
-                } else {
-                    record_exclusion(&mut exclusions, ExclusionReason::NoZen2Gain);
-                }
-            } else if only_lanes_0_or_2 && !is_ymm1 {
-                let temps = find_dead_temps(&live_after, &[dst1_idx, src1a_idx], 1, false);
-                if let Some(tmp) = temps.first().copied() {
-                    let built = (|| -> Result<Vec<Instruction>, String> {
-                        Ok(vec![
-                            Instruction::with2(Code::VEX_Vmovshdup_xmm_xmmm128, tmp, src1a)
-                                .map_err(|e| e.to_string())?,
-                            Instruction::with3(Code::VEX_Vaddps_xmm_xmm_xmmm128, dst1, src1a, tmp)
-                                .map_err(|e| e.to_string())?,
-                        ])
-                    })();
-                    if let Ok(repl) = built
-                        && let Some(cand) = try_emit_candidate(
-                            ctx,
-                            fn_rva,
-                            start_va,
-                            end_va,
-                            &orig,
-                            &orig_bytes,
-                            &repl,
-                            "vhaddps_single_to_shdup_add",
-                            "Replace vhaddps xmmD, xmmA, xmmA with vmovshdup+vaddps",
+                            "vhaddps_single_lane0_to_shdup_addss",
+                            "Replace lane-0 vhaddps with vmovshdup+vaddss",
                             &live_after,
                             upper_zero_mask,
                             &mut exclusions,
@@ -691,6 +708,171 @@ mod tests {
         assert_eq!(
             excl.get(ExclusionReason::SizeGrowth.as_str()).copied(),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn double_vhaddps_ymm_distinct_src_records_size_growth() {
+        // Exact pattern from avx2_dot_vhadd.exe 140001bdc..140001be0 (8B -> 17B minimum).
+        let seq = [
+            Instruction::with3(
+                Code::VEX_Vhaddps_ymm_ymm_ymmm256,
+                Register::YMM5,
+                Register::YMM2,
+                Register::YMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vhaddps_ymm_ymm_ymmm256,
+                Register::YMM5,
+                Register::YMM5,
+                Register::YMM5,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, excl) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert!(cands.is_empty());
+        assert_eq!(
+            excl.get(ExclusionReason::SizeGrowth.as_str()).copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn three_insn_vhaddps_group_cannot_fit_in_12_bytes() {
+        // Exact pattern from avx2_dot_vhadd.exe 140001bd0..140001bd8 (12B).
+        let seq = [
+            Instruction::with3(
+                Code::VEX_Vhaddps_ymm_ymm_ymmm256,
+                Register::YMM4,
+                Register::YMM4,
+                Register::YMM5,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vhaddps_ymm_ymm_ymmm256,
+                Register::YMM5,
+                Register::YMM2,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vhaddps_ymm_ymm_ymmm256,
+                Register::YMM4,
+                Register::YMM5,
+                Register::YMM4,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ];
+        let (image, span, cfg, liveness, bi, bd, wt) = build_fixture(&seq);
+        let next_id = AtomicU64::new(1);
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Strict,
+            cpu: "znver2",
+            budget_ms: None,
+            next_id: &next_id,
+        };
+        let (cands, excl) = run(&ctx, &span, &cfg, &liveness, &bi, &bd);
+        assert!(cands.is_empty());
+        assert_eq!(excl.values().sum::<u64>(), 3);
+        assert!(excl.contains_key(ExclusionReason::SizeGrowth.as_str()));
+    }
+
+    #[test]
+    fn verify_candidate_lane_exactness_for_vmovshdup_vaddps() {
+        // `vmovshdup + vaddps` is 8B and only matches `vhaddps dst, a, a` in lane 0
+        // (lane 1: a1+a1 vs a2+a3; lane 2: a2+a3 vs a0+a1; lane 3: a3+a3 vs a2+a3).
+        let orig = [Instruction::with3(
+            Code::VEX_Vhaddps_xmm_xmm_xmmm128,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM1,
+        )
+        .unwrap()];
+        let repl = [
+            Instruction::with2(
+                Code::VEX_Vmovshdup_xmm_xmmm128,
+                Register::XMM3,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ];
+        let repl_bytes = encode_instructions(&repl, 0x1000).unwrap();
+        assert_eq!(repl_bytes.len(), 8);
+
+        let mut live_lane0 = [0u8; NUM_SIMD];
+        live_lane0[0] = LANE_0_32;
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "vhaddps_lane0_shdup_addps",
+                0,
+                &live_lane0,
+                0,
+                0,
+                false,
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        let mut live_lane1 = [0u8; NUM_SIMD];
+        live_lane1[0] = 0x02;
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "vhaddps_lane1_shdup_addps",
+                0,
+                &live_lane1,
+                0,
+                0,
+                false,
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        let mut live_lane2 = [0u8; NUM_SIMD];
+        live_lane2[0] = 0x04;
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "vhaddps_lane2_shdup_addps",
+                0,
+                &live_lane2,
+                0,
+                0,
+                false,
+            )
+            .status,
+            VerificationStatus::Counterexample
         );
     }
 }
