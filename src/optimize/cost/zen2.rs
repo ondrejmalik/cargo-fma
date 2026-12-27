@@ -698,13 +698,7 @@ fn classify_insn(
             | Mnemonic::Vmovsd => InsnCost {
                 mops: 1.0,
                 uops: 1.0,
-                latency: if has_load {
-                    load_lat
-                } else if has_store {
-                    1.0
-                } else {
-                    1.0
-                },
+                latency: if has_load { load_lat } else { 1.0 },
                 agu_load,
                 agu_store,
                 fpu_other: if has_load || has_store { 0.0 } else { 1.0 },

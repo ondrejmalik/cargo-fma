@@ -44,6 +44,14 @@ struct SearchNode {
     rules: Vec<&'static str>,
 }
 
+struct BestCandidate {
+    node: SearchNode,
+    repl_insns: Vec<Instruction>,
+    new_bytes: Vec<u8>,
+    delta: Zen2CostDelta,
+    proof: crate::optimize::model::ProofEvidence,
+}
+
 pub fn run(
     ctx: &PassContext<'_>,
     span: &FunctionSpan,
@@ -181,13 +189,7 @@ pub fn run(
                 let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
                 seen.insert(orig_bytes.clone());
 
-                let mut best: Option<(
-                    SearchNode,
-                    Vec<Instruction>,
-                    Vec<u8>,
-                    Zen2CostDelta,
-                    crate::optimize::model::ProofEvidence,
-                )> = None;
+                let mut best: Option<BestCandidate> = None;
                 let orig_cost = estimate_sequence(&orig_insns);
 
                 for depth in 0..MAX_DEPTH {
@@ -242,10 +244,10 @@ pub fn run(
                                 if proof.status == VerificationStatus::Proven {
                                     let is_better = match &best {
                                         None => true,
-                                        Some((prev_node, _, _, prev_delta, _)) => cand_score
-                                            .cmp(&score_cost(&orig_cost, &prev_delta.after))
+                                        Some(prev) => cand_score
+                                            .cmp(&score_cost(&orig_cost, &prev.delta.after))
                                             .then_with(|| {
-                                                next_node.rules.len().cmp(&prev_node.rules.len())
+                                                next_node.rules.len().cmp(&prev.node.rules.len())
                                             })
                                             .is_gt(),
                                     };
@@ -254,13 +256,13 @@ pub fn run(
                                             before: orig_cost.clone(),
                                             after: after_cost,
                                         };
-                                        best = Some((
-                                            next_node.clone(),
-                                            reloc,
+                                        best = Some(BestCandidate {
+                                            node: next_node.clone(),
+                                            repl_insns: reloc,
                                             new_bytes,
                                             delta,
                                             proof,
-                                        ));
+                                        });
                                     }
                                 } else if proof.status == VerificationStatus::Counterexample {
                                     bump(&mut exclusions, ExclusionReason::InsufficientProof);
@@ -287,7 +289,14 @@ pub fn run(
                     beam = next_layer.into_iter().map(|(n, _)| n).collect();
                 }
 
-                if let Some((node, repl_insns, new_bytes, delta, proof)) = best {
+                if let Some(BestCandidate {
+                    node,
+                    repl_insns,
+                    new_bytes,
+                    delta,
+                    proof,
+                }) = best
+                {
                     let rule_id = format!("superopt({})", node.rules.join("+"));
                     let bytes_saved = orig_bytes.len() as i32 - new_bytes.len() as i32;
                     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
@@ -419,7 +428,7 @@ fn window_has_any_rule_trigger(
             Mnemonic::Shl
                 if i + 1 < n
                     && window[i + 1].instr.mnemonic() == Mnemonic::Add
-                    && matches!(imm_value(cur, 1), Some(1 | 2 | 3)) =>
+                    && matches!(imm_value(cur, 1), Some(1..=3)) =>
             {
                 return true;
             }

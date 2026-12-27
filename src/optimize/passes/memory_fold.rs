@@ -584,8 +584,8 @@ fn compute_upper_zero_before_vec(
 
 fn regstate_live_gprs(state: &RegState) -> u16 {
     let mut mask = 0u16;
-    for r in 0..NUM_GPRS {
-        if state.gprs[r] != 0 {
+    for (r, &live) in state.gprs.iter().enumerate().take(NUM_GPRS) {
+        if live != 0 {
             mask |= 1u16 << r;
         }
     }
