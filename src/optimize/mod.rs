@@ -322,6 +322,15 @@ fn analyze_image(
     let started = Instant::now();
     let per_fn_budget = opts.budget_ms.map(|ms| ms.max(1));
 
+    let has_profile = profile_data.is_some();
+    let high_budget = opts.budget_ms.is_some_and(|ms| ms >= 2_000);
+    let cold_giant_passes: Vec<PassId> = opts
+        .passes
+        .iter()
+        .copied()
+        .filter(|&p| p != PassId::Superopt)
+        .collect();
+
     let results: Vec<_> = work
         .par_iter()
         .map(|&(idx, samples)| {
@@ -330,6 +339,8 @@ fn analyze_image(
                 .map(|total| total.saturating_sub(started.elapsed().as_millis() as u64));
             let active_passes: &[PassId] = if remaining_ms == Some(0) {
                 &[]
+            } else if has_profile && samples == 0 && !high_budget && span.bytes.len() > 20_000 {
+                &cold_giant_passes
             } else {
                 &opts.passes
             };

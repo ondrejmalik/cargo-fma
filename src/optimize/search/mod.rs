@@ -22,7 +22,7 @@ use crate::optimize::analysis::{
     BlockDag, EFLAGS_AF, EFLAGS_ARITH_MASK, EFLAGS_CF, EFLAGS_OF, EFLAGS_PF, EFLAGS_SF, EFLAGS_ZF,
     FunctionCfg, FunctionLiveness, MachineInsn, gpr_info, is_rdata_all_zero,
 };
-use crate::optimize::cost::{compare_sequences, is_pareto_better};
+use crate::optimize::cost::{estimate_sequence, is_pareto_better};
 use crate::optimize::model::{
     Candidate, ExclusionReason, PassId, VerificationStatus, Zen2Cost, Zen2CostDelta,
 };
@@ -56,14 +56,30 @@ pub fn run(
     let mut exclusions = BTreeMap::new();
     let function_rva = span.start_va.saturating_sub(ctx.image.image_base);
     let started = Instant::now();
+    let total_fn_insns: usize = block_insns.iter().map(Vec::len).sum();
+    let is_giant_fn = total_fn_insns > 5_000;
+    let high_budget = ctx.budget_ms.is_some_and(|ms| ms >= 2_000);
     let eval_budget = match ctx.budget_ms {
         Some(0) => return (candidates, exclusions),
-        Some(ms) => (ms.saturating_mul(8) as usize).clamp(64, 1024),
-        None => DEFAULT_EVAL_BUDGET,
+        Some(ms) => {
+            let base = (ms.saturating_mul(8) as usize).clamp(64, 1024);
+            if is_giant_fn && !high_budget {
+                base.min(64)
+            } else {
+                base
+            }
+        }
+        None => {
+            if is_giant_fn {
+                64
+            } else {
+                DEFAULT_EVAL_BUDGET
+            }
+        }
     };
     let mut evals_used = 0usize;
 
-    let flat_insns: Vec<MachineInsn> = block_insns.iter().flat_map(|b| b.iter().cloned()).collect();
+    let mut flat_insns_opt: Option<Vec<MachineInsn>> = None;
     let mut factory = InstructionInfoFactory::new();
 
     for (block_id, block) in cfg.blocks.iter().enumerate() {
@@ -106,6 +122,11 @@ pub fn run(
                 if window.iter().any(|i| i.is_barrier) {
                     continue;
                 }
+                // Fast zero-allocation pre-filter before liveness/cost/target lookups.
+                let has_jcc = window[win_len - 1].flow_control == FlowControl::ConditionalBranch;
+                if !window_has_any_rule_trigger(window, ctx, has_jcc) {
+                    continue;
+                }
 
                 let start_va = window[0].address;
                 let end_va = window[win_len - 1]
@@ -124,35 +145,41 @@ pub fn run(
                     .flat_map(|i| i.bytes.iter().copied())
                     .collect();
 
+                let flat_insns = flat_insns_opt.get_or_insert_with(|| {
+                    block_insns.iter().flat_map(|b| b.iter().cloned()).collect()
+                });
                 let global_start = block.insn_range.start + start;
                 let global_end = block.insn_range.start + end - 1;
-                let live_after = liveness.live_after_insn(cfg, &flat_insns, block_id, global_end);
+                let live_after = liveness.live_after_insn(cfg, flat_insns, block_id, global_end);
                 let live_gprs = gpr_live_mask(&live_after.gprs);
                 let upper_zero =
-                    liveness.upper_known_zero_before_insn(cfg, &flat_insns, block_id, global_start);
+                    liveness.upper_known_zero_before_insn(cfg, flat_insns, block_id, global_start);
 
                 // Soundness guard: only pass `rdata_zero_verified = true` when EVERY
                 // RIP-relative memory load in the original window is proven all-zero in `.rdata`.
-                let rip_loads: Vec<_> = window
-                    .iter()
-                    .filter(|i| i.instr.is_ip_rel_memory_operand())
-                    .collect();
-                let all_rip_zero = !rip_loads.is_empty()
-                    && rip_loads.iter().all(|i| {
+                let mut rip_count = 0usize;
+                let mut all_rip_zero = true;
+                for i in window {
+                    if i.instr.is_ip_rel_memory_operand() {
+                        rip_count += 1;
                         let sz = i.instr.memory_size().size();
-                        sz > 0
-                            && is_rdata_all_zero(ctx.image, i.instr.ip_rel_memory_address(), sz)
-                                == Some(true)
-                    });
+                        if sz == 0
+                            || is_rdata_all_zero(ctx.image, i.instr.ip_rel_memory_address(), sz)
+                                != Some(true)
+                        {
+                            all_rip_zero = false;
+                            break;
+                        }
+                    }
+                }
+                all_rip_zero = rip_count > 0 && all_rip_zero;
 
                 let mut beam = vec![SearchNode {
                     insns: orig_insns.clone(),
                     rules: Vec::new(),
                 }];
                 let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
-                if let Ok(b) = encode_instructions(&orig_insns, start_va) {
-                    seen.insert(b);
-                }
+                seen.insert(orig_bytes.clone());
 
                 let mut best: Option<(
                     SearchNode,
@@ -161,10 +188,11 @@ pub fn run(
                     Zen2CostDelta,
                     crate::optimize::model::ProofEvidence,
                 )> = None;
-                let orig_cost = compare_sequences(&orig_insns, &orig_insns).before;
+                let orig_cost = estimate_sequence(&orig_insns);
 
-                for _depth in 0..MAX_DEPTH {
-                    let mut next_layer = Vec::new();
+                for depth in 0..MAX_DEPTH {
+                    let keep_next = depth + 1 < MAX_DEPTH;
+                    let mut next_layer: Vec<(SearchNode, ScoreKey)> = Vec::new();
                     for node in &beam {
                         let env = RewriteEnv {
                             ctx,
@@ -172,12 +200,10 @@ pub fn run(
                             live_flags: live_after.flags,
                             upper_zero,
                             all_rip_zero,
+                            has_jcc,
                         };
                         let rewrites = generate_one_step_rewrites(&node.insns, &env, &mut factory);
                         for (rule_name, cand_insns) in rewrites {
-                            if cand_insns.is_empty() && !orig_insns.is_empty() {
-                                // Empty sequence allowed only for eliminated `vzeroupper` / no-ops.
-                            }
                             let Ok(reloc) = relocate_sequence(&cand_insns, start_va) else {
                                 continue;
                             };
@@ -197,8 +223,9 @@ pub fn run(
                                 rules,
                             };
 
-                            let delta = compare_sequences(&orig_insns, &reloc);
-                            let improved = is_superopt_better(&orig_cost, &delta.after);
+                            let after_cost = estimate_sequence(&reloc);
+                            let cand_score = score_cost(&orig_cost, &after_cost);
+                            let improved = is_superopt_better(&orig_cost, &after_cost);
                             if improved {
                                 let rule_id = format!("superopt({})", next_node.rules.join("+"));
                                 let proof = verify_candidate(
@@ -215,19 +242,18 @@ pub fn run(
                                 if proof.status == VerificationStatus::Proven {
                                     let is_better = match &best {
                                         None => true,
-                                        Some((prev_node, _, _, prev_delta, _)) => {
-                                            score_cost(&orig_cost, &delta.after)
-                                                .cmp(&score_cost(&orig_cost, &prev_delta.after))
-                                                .then_with(|| {
-                                                    next_node
-                                                        .rules
-                                                        .len()
-                                                        .cmp(&prev_node.rules.len())
-                                                })
-                                                .is_gt()
-                                        }
+                                        Some((prev_node, _, _, prev_delta, _)) => cand_score
+                                            .cmp(&score_cost(&orig_cost, &prev_delta.after))
+                                            .then_with(|| {
+                                                next_node.rules.len().cmp(&prev_node.rules.len())
+                                            })
+                                            .is_gt(),
                                     };
                                     if is_better {
+                                        let delta = Zen2CostDelta {
+                                            before: orig_cost.clone(),
+                                            after: after_cost,
+                                        };
                                         best = Some((
                                             next_node.clone(),
                                             reloc,
@@ -240,26 +266,25 @@ pub fn run(
                                     bump(&mut exclusions, ExclusionReason::InsufficientProof);
                                 }
                             }
-                            next_layer.push(next_node);
+                            if keep_next {
+                                next_layer.push((next_node, cand_score));
+                            }
                         }
                     }
 
-                    // Keep top BEAM_WIDTH candidates deterministically ranked by Zen 2 cost.
-                    next_layer.sort_by(|a, b| {
-                        let ca = compare_sequences(&orig_insns, &a.insns).after;
-                        let cb = compare_sequences(&orig_insns, &b.insns).after;
-                        score_cost(&orig_cost, &cb)
-                            .cmp(&score_cost(&orig_cost, &ca))
+                    if !keep_next || next_layer.is_empty() {
+                        break;
+                    }
+                    // Keep top BEAM_WIDTH candidates deterministically ranked by precomputed Zen 2 score.
+                    next_layer.sort_by(|(a, sa), (b, sb)| {
+                        sb.cmp(sa)
                             .then_with(|| b.rules.len().cmp(&a.rules.len()))
                             .then_with(|| {
                                 deterministic_hash(&a.rules).cmp(&deterministic_hash(&b.rules))
                             })
                     });
                     next_layer.truncate(BEAM_WIDTH);
-                    beam = next_layer;
-                    if beam.is_empty() {
-                        break;
-                    }
+                    beam = next_layer.into_iter().map(|(n, _)| n).collect();
                 }
 
                 if let Some((node, repl_insns, new_bytes, delta, proof)) = best {
@@ -315,6 +340,118 @@ struct RewriteEnv<'a> {
     live_flags: u32,
     upper_zero: u16,
     all_rip_zero: bool,
+    has_jcc: bool,
+}
+
+fn window_has_any_rule_trigger(
+    window: &[MachineInsn],
+    ctx: &PassContext<'_>,
+    has_jcc: bool,
+) -> bool {
+    let n = window.len();
+    for i in 0..n {
+        let cur = &window[i].instr;
+        match cur.mnemonic() {
+            Mnemonic::Mov if cur.op_count() == 2 && cur.op0_kind() == OpKind::Register => {
+                if is_zero_imm(cur, 1) {
+                    return true;
+                }
+                if cur.op1_kind() == OpKind::Register
+                    && cur.op0_register() == cur.op1_register()
+                    && cur.op0_register().is_gpr64()
+                {
+                    return true;
+                }
+                if i + 2 < n
+                    && window[i + 1].instr.mnemonic() == Mnemonic::Shl
+                    && window[i + 2].instr.mnemonic() == Mnemonic::Add
+                {
+                    return true;
+                }
+            }
+            Mnemonic::Cmp if cur.op_count() == 2 && is_zero_imm(cur, 1) => return true,
+            Mnemonic::Imul
+                if cur.op_count() == 3 && matches!(imm_value(cur, 2), Some(3 | 5 | 9)) =>
+            {
+                return true;
+            }
+            Mnemonic::Vzeroupper => return true,
+            Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovupd
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+                if cur.is_ip_rel_memory_operand() =>
+            {
+                let sz = cur.memory_size().size();
+                if sz > 0
+                    && is_rdata_all_zero(ctx.image, cur.ip_rel_memory_address(), sz) == Some(true)
+                {
+                    return true;
+                }
+            }
+            Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movapd
+            | Mnemonic::Movupd
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu => {
+                if cur.is_ip_rel_memory_operand() {
+                    let sz = cur.memory_size().size();
+                    if sz > 0
+                        && is_rdata_all_zero(ctx.image, cur.ip_rel_memory_address(), sz)
+                            == Some(true)
+                    {
+                        return true;
+                    }
+                }
+                if i + 1 < n
+                    && cur.op_count() == 2
+                    && cur.op0_kind() == OpKind::Register
+                    && cur.op1_kind() == OpKind::Register
+                    && cur.op0_register().is_xmm()
+                    && window[i + 1].instr.encoding() == EncodingKind::Legacy
+                {
+                    return true;
+                }
+            }
+            Mnemonic::Shl
+                if i + 1 < n
+                    && window[i + 1].instr.mnemonic() == Mnemonic::Add
+                    && matches!(imm_value(cur, 1), Some(1 | 2 | 3)) =>
+            {
+                return true;
+            }
+            Mnemonic::Test
+                if i > 0
+                    && cur.op_count() == 2
+                    && cur.op0_kind() == OpKind::Register
+                    && cur.op1_kind() == OpKind::Register
+                    && cur.op0_register() == cur.op1_register()
+                    && matches!(
+                        window[i - 1].instr.mnemonic(),
+                        Mnemonic::And
+                            | Mnemonic::Or
+                            | Mnemonic::Xor
+                            | Mnemonic::Sub
+                            | Mnemonic::Add
+                    ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if has_jcc && n >= 3 {
+        return window[..n - 2].iter().any(|m| {
+            matches!(
+                m.instr.mnemonic(),
+                Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Sub | Mnemonic::Add | Mnemonic::And
+            )
+        });
+    }
+    false
 }
 
 fn score_cost(before: &Zen2Cost, after: &Zen2Cost) -> ScoreKey {
@@ -501,8 +638,8 @@ fn generate_one_step_rewrites(
             }
         }
 
-        // 10. Adjacent independent swap (enables macro-fusion adjacency or exposes copy/shl pairs).
-        if are_independent_swappable(a, b, factory) && is_swap_worthwhile(a, b) {
+        // 10. Adjacent independent swap (only when window ends with `jcc` to enable macro-fusion).
+        if env.has_jcc && are_independent_swappable(a, b, factory) && is_swap_worthwhile(a, b) {
             let mut swapped = insns.to_vec();
             swapped.swap(i, i + 1);
             out.push(("macro-fusion", swapped));
@@ -761,6 +898,9 @@ fn is_swap_worthwhile(a: &Instruction, b: &Instruction) -> bool {
 }
 
 fn relocate_sequence(insns: &[Instruction], start_va: u64) -> Result<Vec<Instruction>, String> {
+    if !insns.iter().any(Instruction::is_ip_rel_memory_operand) {
+        return Ok(insns.to_vec());
+    }
     let mut out = Vec::with_capacity(insns.len());
     let mut cursor = start_va;
     for insn in insns {

@@ -96,6 +96,58 @@ impl CycleResources {
     }
 }
 
+/// Fast pre-filter returning `true` only when a basic block is eligible for
+/// Zen 2 list scheduling and could plausibly benefit (has an instruction with
+/// latency > 1, or a macro-fusible ALU separated from a trailing `jcc` by 1..=3 insns).
+pub(crate) fn block_needs_dag(insns: &[MachineInsn]) -> bool {
+    let n = insns.len();
+    if !(MIN_BLOCK_INSNS..=MAX_BLOCK_INSNS).contains(&n) {
+        return false;
+    }
+    let tail_pin = tail_pin_len(insns);
+    let sched_len = n - tail_pin;
+    if sched_len < 2 {
+        return false;
+    }
+    // Never schedule across calls, indirect calls, branches, or barriers.
+    if insns[..sched_len]
+        .iter()
+        .any(|i| i.is_barrier || i.flow_control != FlowControl::Next)
+    {
+        return false;
+    }
+    if insns[..sched_len]
+        .iter()
+        .any(|i| classify_pipe_demand(i).latency > 1)
+    {
+        return true;
+    }
+    // Check for a macro-fusible ALU separated from a trailing `jcc` by 1..=3 instructions.
+    if insns[n - 1].flow_control == FlowControl::ConditionalBranch
+        && !is_macro_fusible_alu(&insns[n - 2].instr)
+    {
+        let start = n.saturating_sub(5);
+        return insns[start..n - 2]
+            .iter()
+            .any(|i| is_macro_fusible_alu(&i.instr));
+    }
+    false
+}
+
+fn tail_pin_len(insns: &[MachineInsn]) -> usize {
+    let n = insns.len();
+    if n >= 2
+        && is_macro_fusible_alu(&insns[n - 2].instr)
+        && insns[n - 1].flow_control == FlowControl::ConditionalBranch
+    {
+        2
+    } else if n >= 1 && insns[n - 1].flow_control != FlowControl::Next {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn run(
     ctx: &PassContext<'_>,
     span: &FunctionSpan,
@@ -107,20 +159,19 @@ pub fn run(
     let mut candidates = Vec::new();
     let mut exclusions = BTreeMap::new();
     let function_rva = span.start_va.saturating_sub(ctx.image.image_base);
-
-    let flat_insns: Vec<MachineInsn> = block_insns.iter().flat_map(|b| b.iter().cloned()).collect();
+    let mut flat_insns_opt: Option<Vec<MachineInsn>> = None;
 
     for (block_id, block) in cfg.blocks.iter().enumerate() {
         let Some(insns) = block_insns.get(block_id) else {
             continue;
         };
+        if !block_needs_dag(insns) {
+            continue;
+        }
         let Some(dag) = block_dags.get(block_id) else {
             continue;
         };
         let n = insns.len();
-        if !(MIN_BLOCK_INSNS..=MAX_BLOCK_INSNS).contains(&n) {
-            continue;
-        }
         if dag.insn_count != n {
             bump(&mut exclusions, ExclusionReason::InsufficientProof);
             continue;
@@ -133,16 +184,7 @@ pub fn run(
         }
 
         // Preserve trailing control-flow instruction and any adjacent macro-fusion pair.
-        let tail_pin = if n >= 2
-            && is_macro_fusible_alu(&insns[n - 2].instr)
-            && insns[n - 1].flow_control == FlowControl::ConditionalBranch
-        {
-            2
-        } else if insns[n - 1].flow_control != FlowControl::Next {
-            1
-        } else {
-            0
-        };
+        let tail_pin = tail_pin_len(insns);
         let sched_len = n - tail_pin;
         if sched_len < 2 {
             continue;
@@ -150,6 +192,10 @@ pub fn run(
 
         let order = list_schedule_zen2(insns, dag, sched_len);
         if order.iter().enumerate().all(|(i, &idx)| i == idx) {
+            continue;
+        }
+        if has_forbidden_reorder(insns, &order, sched_len) {
+            bump(&mut exclusions, ExclusionReason::InsufficientProof);
             continue;
         }
 
@@ -174,14 +220,7 @@ pub fn run(
                     }
                 }
             } else {
-                let len = match encode_instructions(&[src.instr], cursor_ip) {
-                    Ok(b) => b.len() as u64,
-                    Err(_) => {
-                        reloc_ok = false;
-                        break;
-                    }
-                };
-                cursor_ip = cursor_ip.saturating_add(len);
+                cursor_ip = cursor_ip.saturating_add(u64::from(src.len));
                 repl_insns.push(src.instr);
             }
         }
@@ -208,12 +247,14 @@ pub fn run(
 
         // Verify with symbolic verifier first; fall back to exact DAG-permutation proof
         // only when symbolic verifier reports `Unsupported`.
+        let flat_insns = flat_insns_opt
+            .get_or_insert_with(|| block_insns.iter().flat_map(|b| b.iter().cloned()).collect());
         let last_global = block.insn_range.start + n - 1;
-        let live_after = liveness.live_after_insn(cfg, &flat_insns, block_id, last_global);
+        let live_after = liveness.live_after_insn(cfg, flat_insns, block_id, last_global);
         let live_gprs = gpr_live_mask(&live_after.gprs);
         let upper_zero = liveness.upper_known_zero_before_insn(
             cfg,
-            &flat_insns,
+            flat_insns,
             block_id,
             block.insn_range.start,
         );
@@ -416,6 +457,43 @@ pub fn list_schedule_zen2(insns: &[MachineInsn], dag: &BlockDag, sched_len: usiz
 
     order.extend(sched_len..n);
     order
+}
+
+fn has_forbidden_reorder(insns: &[MachineInsn], order: &[usize], sched_len: usize) -> bool {
+    let n = insns.len();
+    if order.len() != n || sched_len > n {
+        return true;
+    }
+    let mut pos = vec![usize::MAX; n];
+    for (new_idx, &orig_idx) in order.iter().enumerate() {
+        if orig_idx >= n || pos[orig_idx] != usize::MAX {
+            return true;
+        }
+        pos[orig_idx] = new_idx;
+    }
+    for (idx, &orig_idx) in order.iter().enumerate().skip(sched_len) {
+        if orig_idx != idx {
+            return true;
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if pos[i] > pos[j] {
+                if insns[i].is_barrier || insns[j].is_barrier {
+                    return true;
+                }
+                if insns[i].flow_control != FlowControl::Next
+                    || insns[j].flow_control != FlowControl::Next
+                {
+                    return true;
+                }
+                if insns[i].may_trap && insns[j].may_trap {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Exact fail-closed proof helper verifying that `order` is a legal DAG-respecting
