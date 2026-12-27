@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use iced_x86::{
-    Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register,
+    Decoder, DecoderOptions, Encoder, FlowControl, Formatter, Instruction, IntelFormatter,
+    MemoryOperand, Mnemonic, OpKind, Register,
 };
 
 use crate::audit::model::FunctionSpan;
@@ -17,10 +18,12 @@ use crate::optimize::analysis::{
 };
 use crate::optimize::cost::{compare_sequences, zen2_profitable};
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
-use crate::optimize::rewrite::encode_instructions;
+use crate::optimize::rewrite::{encode_instructions, relocate_rip_relative};
 use crate::optimize::verify::verify_candidate;
 
 use super::PassContext;
+
+const MAX_COPY_DISTANCE: usize = 6;
 
 pub fn run(
     ctx: &PassContext<'_>,
@@ -101,58 +104,95 @@ pub fn run(
                 continue;
             }
 
-            // 2. Forward copy propagation into immediately following instruction.
+            // 2. Forward copy propagation into adjacent or non-adjacent consumer.
             if i + 1 >= insns.len() {
                 continue;
             }
-            let next = &insns[i + 1];
-            let start_va = cur.address;
-            let end_va = next.address.saturating_add(u64::from(next.len));
-            if ctx.targets.has_interior(start_va, end_va) {
-                bump(&mut exclusions, ExclusionReason::InteriorTarget);
-                continue;
-            }
-            if next.is_barrier || next.may_trap || next.flow_control != iced_x86::FlowControl::Next
-            {
-                continue;
-            }
-            if !is_dst_dead_after(dst, is_simd, &live_after[i + 1]) {
-                continue;
-            }
-            let Some(new_next) = propagate_into_consumer(&next.instr, dst, src, is_simd) else {
-                continue;
-            };
-            let mut orig_bytes = Vec::with_capacity(cur.bytes.len() + next.bytes.len());
-            orig_bytes.extend_from_slice(&cur.bytes);
-            orig_bytes.extend_from_slice(&next.bytes);
-            let orig = [cur.instr, next.instr];
-            let repl = [new_next];
-            let rule_id = if is_simd {
-                "copy-prop-simd"
-            } else {
-                "copy-prop-gpr"
-            };
-            if let Some(cand) = validate_and_build(
-                ctx,
-                fn_rva,
-                RewriteCheck {
-                    start_va,
-                    end_va,
-                    orig_bytes: &orig_bytes,
-                    orig: &orig,
-                    repl: &repl,
-                    live_after: &live_after[i + 1],
-                    upper_zero_mask: upper_zero_before[i],
-                    rule_id,
-                    description: if is_simd {
-                        "Propagate SIMD register copy into consumer"
-                    } else {
-                        "Propagate GPR register copy into consumer"
-                    },
-                },
-                &mut exclusions,
-            ) {
-                candidates.push(cand);
+            let max_end = (i + 1 + MAX_COPY_DISTANCE).min(insns.len());
+            for j in (i + 1)..max_end {
+                let consumer = &insns[j];
+                if consumer.is_barrier
+                    || consumer.may_trap
+                    || consumer.flow_control != FlowControl::Next
+                {
+                    break;
+                }
+                let start_va = cur.address;
+                let end_va = consumer.address.saturating_add(u64::from(consumer.len));
+                let reads_dst = touches_reg_alias(consumer, dst, is_simd, true, false);
+                let writes_dst = touches_reg_alias(consumer, dst, is_simd, false, true);
+                let writes_src = touches_reg_alias(consumer, src, is_simd, false, true);
+
+                if reads_dst {
+                    let dst_redefined_by_lea = !is_simd
+                        && consumer.instr.mnemonic() == Mnemonic::Lea
+                        && consumer.instr.op_count() == 2
+                        && consumer.instr.op0_kind() == OpKind::Register
+                        && same_gpr_number(consumer.instr.op0_register(), dst)
+                        && consumer.instr.op0_register().is_gpr64();
+                    let dst_dead =
+                        is_dst_dead_after(dst, is_simd, &live_after[j]) || dst_redefined_by_lea;
+                    if dst_dead
+                        && let Some(new_consumer) =
+                            propagate_into_consumer(&consumer.instr, dst, src, is_simd)
+                    {
+                        if ctx.targets.has_interior(start_va, end_va) {
+                            bump(&mut exclusions, ExclusionReason::InteriorTarget);
+                            break;
+                        }
+                        let Some(repl) = build_propagated_sequence(
+                            &insns[(i + 1)..j],
+                            &new_consumer,
+                            consumer.address,
+                            start_va,
+                        ) else {
+                            bump(&mut exclusions, ExclusionReason::RelocationProtected);
+                            break;
+                        };
+                        let orig: Vec<Instruction> = insns[i..=j].iter().map(|m| m.instr).collect();
+                        let mut orig_bytes = Vec::new();
+                        for m in &insns[i..=j] {
+                            orig_bytes.extend_from_slice(&m.bytes);
+                        }
+                        let (rule_id, description) = if is_simd {
+                            (
+                                "copy-prop-simd",
+                                "Propagate SIMD register copy into consumer",
+                            )
+                        } else if consumer.instr.mnemonic() == Mnemonic::Lea {
+                            (
+                                "copy-prop-lea",
+                                "Propagate GPR register copy into LEA address operand",
+                            )
+                        } else {
+                            ("copy-prop-gpr", "Propagate GPR register copy into consumer")
+                        };
+                        if let Some(cand) = validate_and_build(
+                            ctx,
+                            fn_rva,
+                            RewriteCheck {
+                                start_va,
+                                end_va,
+                                orig_bytes: &orig_bytes,
+                                orig: &orig,
+                                repl: &repl,
+                                live_after: &live_after[j],
+                                upper_zero_mask: upper_zero_before[i],
+                                rule_id,
+                                description,
+                            },
+                            &mut exclusions,
+                        ) {
+                            candidates.push(cand);
+                        }
+                    }
+                    break;
+                }
+
+                // Stop scanning if `dst` is overwritten or `src` changes before consumer.
+                if writes_dst || writes_src {
+                    break;
+                }
             }
         }
     }
@@ -213,6 +253,104 @@ fn is_dst_dead_after(dst: Register, is_simd: bool, live: &RegState) -> bool {
     }
 }
 
+fn build_propagated_sequence(
+    intervening: &[MachineInsn],
+    new_consumer_raw: &Instruction,
+    consumer_orig_ip: u64,
+    start_va: u64,
+) -> Option<Vec<Instruction>> {
+    let mut repl = Vec::with_capacity(intervening.len() + 1);
+    let mut cursor_ip = start_va;
+    let mut encoder = Encoder::new(64);
+    for m in intervening {
+        let reloc = relocate_rip_relative(&m.instr, m.address, cursor_ip).ok()?;
+        let len = encoder.encode(&reloc, cursor_ip).ok()?;
+        cursor_ip = cursor_ip.checked_add(len as u64)?;
+        repl.push(reloc);
+    }
+    let consumer = relocate_rip_relative(new_consumer_raw, consumer_orig_ip, cursor_ip).ok()?;
+    repl.push(consumer);
+    Some(repl)
+}
+
+fn touches_reg_alias(
+    insn: &MachineInsn,
+    reg: Register,
+    is_simd: bool,
+    check_reads: bool,
+    check_writes: bool,
+) -> bool {
+    if is_simd {
+        let Some((target, _)) = vec_info(reg) else {
+            return true;
+        };
+        (check_reads
+            && insn
+                .all_reads()
+                .any(|r| matches!(vec_info(r.reg), Some((idx, _)) if idx == target)))
+            || (check_writes
+                && insn
+                    .all_writes()
+                    .any(|w| matches!(vec_info(w.reg), Some((idx, _)) if idx == target)))
+    } else {
+        let Some((target, _, _)) = gpr_info(reg) else {
+            return true;
+        };
+        (check_reads
+            && insn
+                .all_reads()
+                .any(|r| matches!(gpr_info(r.reg), Some((idx, _, _)) if idx == target)))
+            || (check_writes
+                && insn
+                    .all_writes()
+                    .any(|w| matches!(gpr_info(w.reg), Some((idx, _, _)) if idx == target)))
+    }
+}
+
+fn propagate_into_lea(consumer: &Instruction, dst: Register, src: Register) -> Option<Instruction> {
+    if consumer.mnemonic() != Mnemonic::Lea
+        || consumer.op_count() != 2
+        || consumer.op0_kind() != OpKind::Register
+        || consumer.op1_kind() != OpKind::Memory
+        || consumer.segment_prefix() != Register::None
+        || consumer.is_ip_rel_memory_operand()
+    {
+        return None;
+    }
+    if !(dst.is_gpr64() && src.is_gpr64()) || dst == src {
+        return None;
+    }
+    let base = consumer.memory_base();
+    let index = consumer.memory_index();
+    // Reject partial-register aliases (e.g. 0x67 32-bit address override).
+    if (base != dst && same_gpr_number(base, dst)) || (index != dst && same_gpr_number(index, dst))
+    {
+        return None;
+    }
+    let new_base = if base == dst { src } else { base };
+    let new_index = if index == dst { src } else { index };
+    if new_base == base && new_index == index {
+        return None;
+    }
+    // RSP cannot be encoded as an x86-64 SIB index register.
+    if new_index == Register::RSP {
+        return None;
+    }
+    let displ = consumer.memory_displacement64() as i64;
+    let mut displ_size = consumer.memory_displ_size();
+    if matches!(new_base, Register::RBP | Register::R13) && displ == 0 && displ_size == 0 {
+        displ_size = 1;
+    }
+    let mem = MemoryOperand::with_base_index_scale_displ_size(
+        new_base,
+        new_index,
+        consumer.memory_index_scale(),
+        displ,
+        displ_size,
+    );
+    Instruction::with2(consumer.code(), consumer.op0_register(), mem).ok()
+}
+
 fn propagate_into_consumer(
     consumer: &Instruction,
     dst: Register,
@@ -221,6 +359,9 @@ fn propagate_into_consumer(
 ) -> Option<Instruction> {
     if dst == src {
         return None;
+    }
+    if !is_simd && consumer.mnemonic() == Mnemonic::Lea {
+        return propagate_into_lea(consumer, dst, src);
     }
     // Only rewrite pure register operands whose width matches dst/src exactly.
     let mut updated = *consumer;
@@ -579,5 +720,86 @@ mod tests {
             Instruction::with(Code::Retnq),
         ]);
         assert!(simd_cands.iter().any(|c| c.rule_id == "copy-prop-simd"));
+    }
+
+    #[test]
+    fn propagates_gpr_copy_into_lea_index_and_base() {
+        // Mirrors address_macro_fusion.exe fn=0x1310 (140001313 -> 140001316).
+        let mem_idx = MemoryOperand::with_base_index_scale(Register::R10, Register::R11, 4);
+        let (idx_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RCX).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_idx).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let hit = idx_cands
+            .iter()
+            .find(|c| c.rule_id == "copy-prop-lea")
+            .expect("should propagate r11 -> rcx into lea index");
+        assert_eq!(
+            hit.proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+        assert!(hit.new_asm.contains("rcx*4"));
+
+        // Propagate into LEA base register as well.
+        let mem_base = MemoryOperand::with_base_index_scale(Register::R11, Register::RCX, 2);
+        let (base_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::R10).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_base).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let base_hit = base_cands
+            .iter()
+            .find(|c| c.rule_id == "copy-prop-lea")
+            .expect("should propagate r11 -> r10 into lea base");
+        assert!(base_hit.new_asm.contains("r10+rcx*2"));
+
+        // Destination redefined by LEA: `mov r11, rcx; lea r11, [r10+r11*4]` with r11 live after.
+        let (redef_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RCX).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::R11, mem_idx).unwrap(),
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, Register::R11).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(redef_cands.iter().any(|c| c.rule_id == "copy-prop-lea"));
+    }
+
+    #[test]
+    fn rejects_lea_copy_prop_when_dst_live_or_src_clobbered_or_rsp_index() {
+        let mem_idx = MemoryOperand::with_base_index_scale(Register::R10, Register::R11, 4);
+        // `r11` still live after `lea`.
+        let (live_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RCX).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_idx).unwrap(),
+            Instruction::with2(Code::Add_r64_rm64, Register::RAX, Register::R11).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(live_cands.iter().all(|c| c.rule_id != "copy-prop-lea"));
+
+        // `rcx` clobbered between `mov` and `lea`.
+        let (clob_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RCX).unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RCX, 1).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_idx).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(clob_cands.iter().all(|c| c.rule_id != "copy-prop-lea"));
+
+        // `RSP` cannot be encoded as a SIB index register.
+        let (rsp_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RSP).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_idx).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(rsp_cands.iter().all(|c| c.rule_id != "copy-prop-lea"));
+
+        // Non-adjacent propagation succeeds when intervening op touches neither dst nor src.
+        let (nonadj_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::R11, Register::RCX).unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::R9, 1).unwrap(),
+            Instruction::with2(Code::Lea_r64_m, Register::RAX, mem_idx).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(nonadj_cands.iter().any(|c| c.rule_id == "copy-prop-lea"));
     }
 }

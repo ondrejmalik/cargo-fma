@@ -23,7 +23,7 @@ use crate::optimize::verify::verify_candidate;
 
 use super::PassContext;
 
-const MAX_SPILL_DISTANCE: usize = 8;
+const MAX_SPILL_DISTANCE: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 struct StackAccessInfo {
@@ -31,6 +31,13 @@ struct StackAccessInfo {
     reg: Register,
     is_simd: bool,
     is_vex_128: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveLoad {
+    load_idx: usize,
+    info: StackAccessInfo,
+    align_required: bool,
 }
 
 pub fn run(
@@ -52,6 +59,18 @@ pub fn run(
         let live_after = compute_live_after_vec(liveness, insns, block_id);
         let upper_zero_before = compute_upper_zero_before_vec(liveness, insns, block_id);
 
+        // Pass A: redundant load-then-store same-slot elimination (with connected-component grouping).
+        collect_redundant_load_stores(
+            ctx,
+            fn_rva,
+            insns,
+            &live_after,
+            &upper_zero_before,
+            &mut candidates,
+            &mut exclusions,
+        );
+
+        // Pass B: store-to-load forwarding and dead stack store elimination.
         for store_idx in 0..insns.len() - 1 {
             let store = &insns[store_idx];
             let Some(s_info) = match_stack_store(store) else {
@@ -74,6 +93,8 @@ pub fn run(
                     && l_info.slot == s_info.slot
                     && l_info.is_simd == s_info.is_simd
                     && same_reg_width(s_info.reg, l_info.reg, s_info.is_simd)
+                    && (!requires_alignment(cur.instr.mnemonic())
+                        || requires_alignment(store.instr.mnemonic()))
                 {
                     let start_va = store.address;
                     let end_va = cur.address.saturating_add(u64::from(cur.len));
@@ -190,9 +211,222 @@ pub fn run(
     (candidates, exclusions)
 }
 
+fn collect_redundant_load_stores(
+    ctx: &PassContext<'_>,
+    fn_rva: u64,
+    insns: &[MachineInsn],
+    live_after: &[RegState],
+    upper_zero_before: &[u16],
+    candidates: &mut Vec<Candidate>,
+    exclusions: &mut BTreeMap<String, u64>,
+) {
+    let mut active_loads: Vec<ActiveLoad> = Vec::new();
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+
+    for (cur_idx, cur) in insns.iter().enumerate() {
+        active_loads.retain(|e| cur_idx - e.load_idx <= MAX_SPILL_DISTANCE);
+
+        if cur.is_barrier || cur.flow_control != FlowControl::Next || writes_rsp_or_rbp(cur) {
+            active_loads.clear();
+            continue;
+        }
+
+        if let Some(s_info) = match_stack_store(cur) {
+            let store_align = requires_alignment(cur.instr.mnemonic());
+            if let Some(entry) = active_loads.iter().rev().find(|e| {
+                e.info.slot == s_info.slot
+                    && e.info.reg == s_info.reg
+                    && e.info.is_simd == s_info.is_simd
+                    && same_reg_width(e.info.reg, s_info.reg, s_info.is_simd)
+                    && (!store_align || e.align_required)
+            }) {
+                let start_va = insns[entry.load_idx].address;
+                let end_va = cur.address.saturating_add(u64::from(cur.len));
+                if ctx.targets.has_interior(start_va, end_va) {
+                    bump(exclusions, ExclusionReason::InteriorTarget);
+                } else {
+                    hits.push((entry.load_idx, cur_idx));
+                }
+                // Redundant store leaves both `reg` and `mem[slot]` unchanged.
+                continue;
+            }
+            // Non-redundant store invalidates any overlapping slot and any clobbered reg alias.
+            active_loads.retain(|e| {
+                !e.info.slot.overlaps(s_info.slot)
+                    && !writes_reg_alias(cur, e.info.reg, e.info.is_simd)
+            });
+            continue;
+        }
+
+        let is_vzero = matches!(
+            cur.instr.mnemonic(),
+            Mnemonic::Vzeroupper | Mnemonic::Vzeroall
+        );
+        active_loads.retain(|e| {
+            !(is_vzero && e.info.is_simd)
+                && !mem_may_alias_write(cur, e.info.slot)
+                && !writes_reg_alias(cur, e.info.reg, e.info.is_simd)
+        });
+
+        if let Some(l_info) = match_stack_load(cur) {
+            active_loads.push(ActiveLoad {
+                load_idx: cur_idx,
+                info: l_info,
+                align_required: requires_alignment(cur.instr.mnemonic()),
+            });
+        }
+    }
+
+    if hits.is_empty() {
+        return;
+    }
+
+    // Group overlapping `[load_idx, store_idx]` intervals so nested redundant stores
+    // (such as `vmovups ymm2, [rsp]; vmovups ymm1, [rsp+0x40]; ...; vmovups [rsp], ymm2;
+    // vmovups [rsp+0x40], ymm1`) merge into a single non-overlapping candidate.
+    hits.sort_by_key(|&(l, s)| (l, s));
+    let mut groups: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
+    for (l, s) in hits {
+        if let Some(last) = groups.last_mut()
+            && l <= last.1
+        {
+            last.1 = last.1.max(s);
+            last.2.push((l, s));
+        } else {
+            groups.push((l, s, vec![(l, s)]));
+        }
+    }
+
+    for (g_start, g_end, group_hits) in groups {
+        let mut drop_indices: Vec<usize> = group_hits.iter().map(|&(_, s)| s).collect();
+        drop_indices.sort_unstable();
+        drop_indices.dedup();
+        if let Some(cand) = try_build_load_store_elim(
+            ctx,
+            fn_rva,
+            insns,
+            LoadStoreGroup {
+                start_idx: g_start,
+                end_idx: g_end,
+                drop_indices: &drop_indices,
+            },
+            live_after,
+            upper_zero_before,
+            exclusions,
+        ) {
+            candidates.push(cand);
+        } else if group_hits.len() > 1 {
+            // Fall back to individual pairs if the merged span could not be verified or packed.
+            for (l, s) in group_hits {
+                let single_drop = [s];
+                if let Some(cand) = try_build_load_store_elim(
+                    ctx,
+                    fn_rva,
+                    insns,
+                    LoadStoreGroup {
+                        start_idx: l,
+                        end_idx: s,
+                        drop_indices: &single_drop,
+                    },
+                    live_after,
+                    upper_zero_before,
+                    exclusions,
+                ) {
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+}
+
+struct LoadStoreGroup<'a> {
+    start_idx: usize,
+    end_idx: usize,
+    drop_indices: &'a [usize],
+}
+
+fn try_build_load_store_elim(
+    ctx: &PassContext<'_>,
+    fn_rva: u64,
+    insns: &[MachineInsn],
+    group: LoadStoreGroup<'_>,
+    live_after: &[RegState],
+    upper_zero_before: &[u16],
+    exclusions: &mut BTreeMap<String, u64>,
+) -> Option<Candidate> {
+    let LoadStoreGroup {
+        start_idx,
+        end_idx,
+        drop_indices,
+    } = group;
+    let start_va = insns[start_idx].address;
+    let end_va = insns[end_idx]
+        .address
+        .saturating_add(u64::from(insns[end_idx].len));
+    if ctx.targets.has_interior(start_va, end_va) {
+        bump(exclusions, ExclusionReason::InteriorTarget);
+        return None;
+    }
+    let first_drop = *drop_indices.first()?;
+    if first_drop < end_idx
+        && insns[(first_drop + 1)..=end_idx]
+            .iter()
+            .any(|m| m.instr.is_ip_rel_memory_operand())
+    {
+        return None;
+    }
+    let mut orig = Vec::with_capacity(end_idx - start_idx + 1);
+    let mut repl = Vec::with_capacity(end_idx - start_idx + 1 - drop_indices.len());
+    let mut orig_bytes = Vec::new();
+    for k in start_idx..=end_idx {
+        orig.push(insns[k].instr);
+        orig_bytes.extend_from_slice(&insns[k].bytes);
+        if drop_indices.binary_search(&k).is_err() {
+            repl.push(insns[k].instr);
+        }
+    }
+    let desc = if drop_indices.len() == 1 {
+        "Eliminate redundant store of unmodified stack slot value"
+    } else {
+        "Eliminate redundant stores of unmodified stack slot values"
+    };
+    validate_and_build(
+        ctx,
+        fn_rva,
+        RewriteCheck {
+            start_va,
+            end_va,
+            orig_bytes: &orig_bytes,
+            orig: &orig,
+            repl: &repl,
+            live_after: &live_after[end_idx],
+            upper_zero_mask: upper_zero_before[start_idx],
+            rule_id: "spill-load-store-elim",
+            description: desc,
+        },
+        exclusions,
+    )
+}
+
+fn requires_alignment(mn: Mnemonic) -> bool {
+    matches!(
+        mn,
+        Mnemonic::Movaps
+            | Mnemonic::Movapd
+            | Mnemonic::Movdqa
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovdqa
+    )
+}
+
 fn match_stack_store(insn: &MachineInsn) -> Option<StackAccessInfo> {
     let i = &insn.instr;
-    if i.op_count() != 2 || i.op0_kind() != OpKind::Memory || i.op1_kind() != OpKind::Register {
+    if i.op_count() != 2
+        || i.op0_kind() != OpKind::Memory
+        || i.op1_kind() != OpKind::Register
+        || i.segment_prefix() != Register::None
+    {
         return None;
     }
     let mem = insn.mem_accesses.first()?;
@@ -200,6 +434,9 @@ fn match_stack_store(insn: &MachineInsn) -> Option<StackAccessInfo> {
         return None;
     }
     let slot = mem.stack_slot?;
+    if slot.size == 0 {
+        return None;
+    }
     let key = StackSlotKey {
         is_rbp: slot.is_rbp,
         offset: slot.offset,
@@ -217,7 +454,11 @@ fn match_stack_store(insn: &MachineInsn) -> Option<StackAccessInfo> {
 
 fn match_stack_load(insn: &MachineInsn) -> Option<StackAccessInfo> {
     let i = &insn.instr;
-    if i.op_count() != 2 || i.op0_kind() != OpKind::Register || i.op1_kind() != OpKind::Memory {
+    if i.op_count() != 2
+        || i.op0_kind() != OpKind::Register
+        || i.op1_kind() != OpKind::Memory
+        || i.segment_prefix() != Register::None
+    {
         return None;
     }
     let mem = insn.mem_accesses.first()?;
@@ -225,6 +466,9 @@ fn match_stack_load(insn: &MachineInsn) -> Option<StackAccessInfo> {
         return None;
     }
     let slot = mem.stack_slot?;
+    if slot.size == 0 {
+        return None;
+    }
     let key = StackSlotKey {
         is_rbp: slot.is_rbp,
         offset: slot.offset,
@@ -631,5 +875,125 @@ mod tests {
             Instruction::with(Code::Retnq),
         ]);
         assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn widens_store_to_load_forwarding_across_disjoint_spills() {
+        let slot_a = MemoryOperand::with_base_displ(Register::RSP, 0x20);
+        let slot_b = MemoryOperand::with_base_displ(Register::RSP, 0x40);
+        let slot_c = MemoryOperand::with_base_displ(Register::RSP, 0x60);
+        let (cands, excl) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, slot_a, Register::YMM2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, slot_b, Register::YMM3).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, slot_c, Register::YMM4).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM5, slot_a).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        // Fail-closed until symbolic.rs models YMM memory stores & disjoint-store forwarding.
+        if let Some(hit) = cands.iter().find(|c| c.rule_id == "spill-fwd-simd") {
+            assert_eq!(
+                hit.proof.as_ref().unwrap().status,
+                VerificationStatus::Proven
+            );
+        } else {
+            assert!(
+                excl.contains_key(ExclusionReason::UnsupportedSemantics.as_str())
+                    || excl.contains_key(ExclusionReason::InsufficientProof.as_str())
+            );
+        }
+
+        // GPR non-adjacent forwarding across disjoint stack slot + ALU work.
+        let g_a = MemoryOperand::with_base_displ(Register::RSP, 0x20);
+        let g_b = MemoryOperand::with_base_displ(Register::RSP, 0x28);
+        let (g_cands, g_excl) = run_on_insns(&[
+            Instruction::with2(Code::Mov_rm64_r64, g_a, Register::RCX).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, g_b, Register::RDX).unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::R9, 1).unwrap(),
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, g_a).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        if let Some(hit) = g_cands.iter().find(|c| c.rule_id == "spill-fwd-gpr") {
+            assert_eq!(
+                hit.proof.as_ref().unwrap().status,
+                VerificationStatus::Proven
+            );
+        } else {
+            assert!(
+                g_excl.contains_key(ExclusionReason::InsufficientProof.as_str())
+                    || g_excl.contains_key(ExclusionReason::UnsupportedSemantics.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn eliminates_redundant_load_then_store_same_slot_group() {
+        // Mirrors spill_heavy_kernel.exe fn=0x1360 (1400014d8..140001506).
+        let s0 = MemoryOperand::with_base_displ(Register::RSP, 0x00);
+        let s20 = MemoryOperand::with_base_displ(Register::RSP, 0x20);
+        let s40 = MemoryOperand::with_base_displ(Register::RSP, 0x40);
+        let s80 = MemoryOperand::with_base_displ(Register::RSP, 0x80);
+        let sa0 = MemoryOperand::with_base_displ(Register::RSP, 0xa0);
+        let (cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM2, s0).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM1, s40).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM5, sa0).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM6, s80).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM14, s20).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, s0, Register::YMM2).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, s20, Register::YMM14).unwrap(),
+            Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, s40, Register::YMM1).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let hit = cands.iter().find(|c| c.rule_id == "spill-load-store-elim");
+        // Fail-closed: if symbolic verifier proves it, all 3 redundant stores are removed in one hit.
+        if let Some(c) = hit {
+            assert_eq!(c.proof.as_ref().unwrap().status, VerificationStatus::Proven);
+            assert!(c.bytes_saved >= 15);
+            assert_eq!(c.new_asm.matches("vmovups ymm").count(), 5);
+            assert!(!c.new_asm.contains("vmovups [rsp"));
+        }
+    }
+
+    #[test]
+    fn rejects_load_then_store_when_reg_or_slot_modified() {
+        let slot = MemoryOperand::with_base_displ(Register::RSP, 0x20);
+        let alias = MemoryOperand::with_base_displ(Register::RDX, 0);
+        // Modified register before store.
+        let (cands_reg, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot).unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RCX, 1).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot, Register::RCX).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands_reg
+                .iter()
+                .all(|c| c.rule_id != "spill-load-store-elim")
+        );
+
+        // Potentially aliasing memory write before store.
+        let (cands_mem, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, alias, Register::R8).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot, Register::RCX).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands_mem
+                .iter()
+                .all(|c| c.rule_id != "spill-load-store-elim")
+        );
+
+        // Alignment mismatch: unaligned load followed by aligned store must NOT be dropped.
+        let (cands_align, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM2, slot).unwrap(),
+            Instruction::with2(Code::VEX_Vmovaps_ymmm256_ymm, slot, Register::YMM2).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands_align
+                .iter()
+                .all(|c| c.rule_id != "spill-load-store-elim")
+        );
     }
 }

@@ -1,10 +1,10 @@
-//! Fold GPR/SIMD loads directly into immediately following compute instructions when temp reg is dead.
+//! Fold GPR/SIMD loads directly into following compute instructions when temp reg is dead.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter,
+    Code, Decoder, DecoderOptions, Encoder, FlowControl, Formatter, Instruction, IntelFormatter,
     MemoryOperand, Mnemonic, OpKind, Register,
 };
 
@@ -22,6 +22,8 @@ use crate::optimize::rewrite::{encode_instructions, relocate_rip_relative};
 use crate::optimize::verify::verify_candidate;
 
 use super::PassContext;
+
+const MAX_FOLD_DISTANCE: usize = 8;
 
 pub fn run(
     ctx: &PassContext<'_>,
@@ -44,105 +46,189 @@ pub fn run(
 
         for i in 0..insns.len() - 1 {
             let load = &insns[i];
-            let op = &insns[i + 1];
-            if op.is_barrier
-                || op.flow_control != FlowControl::Next
-                || op.has_mem_read()
-                || op.has_mem_write()
-            {
+            let gpr_match = match_gpr_load(&load.instr);
+            let simd_match = if gpr_match.is_none() {
+                match_simd_load(&load.instr)
+            } else {
+                None
+            };
+            if gpr_match.is_none() && simd_match.is_none() {
                 continue;
             }
-            let start_va = load.address;
-            let end_va = op.address.saturating_add(u64::from(op.len));
-            if ctx.targets.has_interior(start_va, end_va) {
-                bump(&mut exclusions, ExclusionReason::InteriorTarget);
+            let (tmp, mem_op, is_simd) = if let Some((t, m)) = gpr_match {
+                (t, m, false)
+            } else if let Some((t, m)) = simd_match {
+                (t, m, true)
+            } else {
                 continue;
-            }
+            };
+            let base_reg = load.instr.memory_base();
+            let index_reg = load.instr.memory_index();
+            let max_end = (i + 1 + MAX_FOLD_DISTANCE).min(insns.len());
 
-            // 1. GPR load + compute fold.
-            if let Some((tmp, mem_op)) = match_gpr_load(&load.instr) {
-                let Some((tmp_idx, _, _)) = gpr_info(tmp) else {
-                    continue;
-                };
-                if live_after[i + 1].is_gpr_live(tmp_idx, BYTE_MASK_64) {
-                    continue;
+            for j in (i + 1)..max_end {
+                let op = &insns[j];
+                if op.is_barrier || op.flow_control != FlowControl::Next {
+                    break;
                 }
-                let Some(folded_raw) = fold_gpr_op(&op.instr, tmp, mem_op) else {
-                    continue;
-                };
-                let folded = match relocate_rip_relative(&folded_raw, load.address, start_va) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        bump(&mut exclusions, ExclusionReason::RelocationProtected);
-                        continue;
-                    }
-                };
-                let orig = [load.instr, op.instr];
-                let orig_bytes = concat_bytes(&insns[i..=i + 1]);
-                if let Some(cand) = validate_and_build(
-                    ctx,
-                    fn_rva,
-                    RewriteCheck {
-                        start_va,
-                        end_va,
-                        orig_bytes: &orig_bytes,
-                        orig: &orig,
-                        repl: &[folded],
-                        live_after: &live_after[i + 1],
-                        upper_zero_mask: upper_zero_before[i],
-                        rule_id: "mem-fold-gpr",
-                        description: "Fold GPR load directly into ALU operand",
-                    },
-                    &mut exclusions,
-                ) {
-                    candidates.push(cand);
-                }
-                continue;
-            }
 
-            // 2. SIMD load + VEX compute fold.
-            if let Some((tmp, mem_op)) = match_simd_load(&load.instr) {
-                let Some((tmp_idx, _)) = vec_info(tmp) else {
-                    continue;
-                };
-                if live_after[i + 1].is_simd_lane_live(tmp_idx, LANE_ALL_512) {
-                    continue;
-                }
-                let Some(folded_raw) = fold_simd_op(&op.instr, tmp, mem_op) else {
-                    continue;
-                };
-                let folded = match relocate_rip_relative(&folded_raw, load.address, start_va) {
-                    Ok(f) => f,
-                    Err(_) => {
-                        bump(&mut exclusions, ExclusionReason::RelocationProtected);
-                        continue;
+                // Attempt to fold `load` into `op` when `op` itself does not touch memory.
+                if !op.has_mem_read() && !op.has_mem_write() {
+                    let temp_dead = if is_simd {
+                        vec_info(tmp).is_some_and(|(idx, _)| {
+                            !live_after[j].is_simd_lane_live(idx, LANE_ALL_512)
+                        })
+                    } else {
+                        gpr_info(tmp).is_some_and(|(idx, _, _)| {
+                            !live_after[j].is_gpr_live(idx, BYTE_MASK_64)
+                        })
+                    };
+                    if temp_dead {
+                        let folded_opt = if is_simd {
+                            fold_simd_op(&op.instr, load.instr.mnemonic(), tmp, mem_op)
+                        } else {
+                            fold_gpr_op(&op.instr, tmp, mem_op)
+                        };
+                        if let Some(folded_raw) = folded_opt {
+                            let start_va = load.address;
+                            let end_va = op.address.saturating_add(u64::from(op.len));
+                            if ctx.targets.has_interior(start_va, end_va) {
+                                bump(&mut exclusions, ExclusionReason::InteriorTarget);
+                                break;
+                            }
+                            let Some(repl) = build_folded_sequence(
+                                &insns[(i + 1)..j],
+                                &folded_raw,
+                                load.address,
+                                start_va,
+                            ) else {
+                                bump(&mut exclusions, ExclusionReason::RelocationProtected);
+                                break;
+                            };
+                            let orig: Vec<Instruction> =
+                                insns[i..=j].iter().map(|m| m.instr).collect();
+                            let orig_bytes = concat_bytes(&insns[i..=j]);
+                            let (rule_id, description) = if is_simd {
+                                (
+                                    "mem-fold-simd",
+                                    "Fold VEX SIMD load directly into compute operand",
+                                )
+                            } else {
+                                ("mem-fold-gpr", "Fold GPR load directly into ALU operand")
+                            };
+                            if let Some(cand) = validate_and_build(
+                                ctx,
+                                fn_rva,
+                                RewriteCheck {
+                                    start_va,
+                                    end_va,
+                                    orig_bytes: &orig_bytes,
+                                    orig: &orig,
+                                    repl: &repl,
+                                    live_after: &live_after[j],
+                                    upper_zero_mask: upper_zero_before[i],
+                                    rule_id,
+                                    description,
+                                },
+                                &mut exclusions,
+                            ) {
+                                candidates.push(cand);
+                            }
+                            break;
+                        }
                     }
-                };
-                let orig = [load.instr, op.instr];
-                let orig_bytes = concat_bytes(&insns[i..=i + 1]);
-                if let Some(cand) = validate_and_build(
-                    ctx,
-                    fn_rva,
-                    RewriteCheck {
-                        start_va,
-                        end_va,
-                        orig_bytes: &orig_bytes,
-                        orig: &orig,
-                        repl: &[folded],
-                        live_after: &live_after[i + 1],
-                        upper_zero_mask: upper_zero_before[i],
-                        rule_id: "mem-fold-simd",
-                        description: "Fold VEX SIMD load directly into compute operand",
-                    },
-                    &mut exclusions,
-                ) {
-                    candidates.push(cand);
+                }
+
+                // Can we skip `op` as an intervening pure/non-aliasing instruction?
+                if op.has_mem_write()
+                    || op.may_trap
+                    || (op.has_mem_read() && is_aligned_load(load.instr.mnemonic()))
+                    || touches_reg_alias(op, tmp, is_simd, true)
+                    || writes_addr_reg_alias(op, base_reg)
+                    || writes_addr_reg_alias(op, index_reg)
+                {
+                    break;
                 }
             }
         }
     }
 
     (candidates, exclusions)
+}
+
+fn build_folded_sequence(
+    intervening: &[MachineInsn],
+    folded_raw: &Instruction,
+    load_orig_ip: u64,
+    start_va: u64,
+) -> Option<Vec<Instruction>> {
+    let mut repl = Vec::with_capacity(intervening.len() + 1);
+    let mut cursor_ip = start_va;
+    let mut encoder = Encoder::new(64);
+    for m in intervening {
+        let reloc = relocate_rip_relative(&m.instr, m.address, cursor_ip).ok()?;
+        let len = encoder.encode(&reloc, cursor_ip).ok()?;
+        cursor_ip = cursor_ip.checked_add(len as u64)?;
+        repl.push(reloc);
+    }
+    let folded = relocate_rip_relative(folded_raw, load_orig_ip, cursor_ip).ok()?;
+    repl.push(folded);
+    Some(repl)
+}
+
+fn is_aligned_load(mn: Mnemonic) -> bool {
+    matches!(
+        mn,
+        Mnemonic::Vmovaps | Mnemonic::Vmovapd | Mnemonic::Vmovdqa
+    )
+}
+
+fn touches_reg_alias(
+    insn: &MachineInsn,
+    reg: Register,
+    is_simd: bool,
+    include_reads: bool,
+) -> bool {
+    if is_simd {
+        let Some((target, _)) = vec_info(reg) else {
+            return true;
+        };
+        let write_hit = insn
+            .all_writes()
+            .any(|w| matches!(vec_info(w.reg), Some((idx, _)) if idx == target));
+        if write_hit {
+            return true;
+        }
+        include_reads
+            && insn
+                .all_reads()
+                .any(|r| matches!(vec_info(r.reg), Some((idx, _)) if idx == target))
+    } else {
+        let Some((target, _, _)) = gpr_info(reg) else {
+            return true;
+        };
+        let write_hit = insn
+            .all_writes()
+            .any(|w| matches!(gpr_info(w.reg), Some((idx, _, _)) if idx == target));
+        if write_hit {
+            return true;
+        }
+        include_reads
+            && insn
+                .all_reads()
+                .any(|r| matches!(gpr_info(r.reg), Some((idx, _, _)) if idx == target))
+    }
+}
+
+fn writes_addr_reg_alias(insn: &MachineInsn, reg: Register) -> bool {
+    if reg == Register::None || reg == Register::RIP || reg == Register::EIP {
+        return false;
+    }
+    let Some((target, _, _)) = gpr_info(reg) else {
+        return true;
+    };
+    insn.all_writes()
+        .any(|w| matches!(gpr_info(w.reg), Some((idx, _, _)) if idx == target))
 }
 
 fn mem_operand_from_insn(instr: &Instruction) -> Option<MemoryOperand> {
@@ -255,7 +341,12 @@ fn match_simd_load(instr: &Instruction) -> Option<(Register, MemoryOperand)> {
     Some((tmp, mem_operand_from_insn(instr)?))
 }
 
-fn fold_simd_op(op: &Instruction, tmp: Register, mem: MemoryOperand) -> Option<Instruction> {
+fn fold_simd_op(
+    op: &Instruction,
+    load_mn: Mnemonic,
+    tmp: Register,
+    mem: MemoryOperand,
+) -> Option<Instruction> {
     if op.op_count() != 3
         || op.op0_kind() != OpKind::Register
         || op.op1_kind() != OpKind::Register
@@ -279,49 +370,75 @@ fn fold_simd_op(op: &Instruction, tmp: Register, mem: MemoryOperand) -> Option<I
         return None;
     };
 
-    let (code, is_comm) = match (op.mnemonic(), is_ymm) {
-        (Mnemonic::Vaddps, false) => (Code::VEX_Vaddps_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vaddps, true) => (Code::VEX_Vaddps_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vaddpd, false) => (Code::VEX_Vaddpd_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vaddpd, true) => (Code::VEX_Vaddpd_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vsubps, false) => (Code::VEX_Vsubps_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vsubps, true) => (Code::VEX_Vsubps_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vsubpd, false) => (Code::VEX_Vsubpd_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vsubpd, true) => (Code::VEX_Vsubpd_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vmulps, false) => (Code::VEX_Vmulps_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vmulps, true) => (Code::VEX_Vmulps_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vmulpd, false) => (Code::VEX_Vmulpd_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vmulpd, true) => (Code::VEX_Vmulpd_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vdivps, false) => (Code::VEX_Vdivps_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vdivps, true) => (Code::VEX_Vdivps_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vdivpd, false) => (Code::VEX_Vdivpd_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vdivpd, true) => (Code::VEX_Vdivpd_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vminps, false) => (Code::VEX_Vminps_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vminps, true) => (Code::VEX_Vminps_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vmaxps, false) => (Code::VEX_Vmaxps_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vmaxps, true) => (Code::VEX_Vmaxps_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vandps, false) => (Code::VEX_Vandps_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vandps, true) => (Code::VEX_Vandps_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vorps, false) => (Code::VEX_Vorps_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vorps, true) => (Code::VEX_Vorps_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vxorps, false) => (Code::VEX_Vxorps_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vxorps, true) => (Code::VEX_Vxorps_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vpaddb, false) => (Code::VEX_Vpaddb_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vpaddb, true) => (Code::VEX_Vpaddb_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vpaddw, false) => (Code::VEX_Vpaddw_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vpaddw, true) => (Code::VEX_Vpaddw_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vpaddd, false) => (Code::VEX_Vpaddd_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vpaddd, true) => (Code::VEX_Vpaddd_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vpaddq, false) => (Code::VEX_Vpaddq_xmm_xmm_xmmm128, true),
-        (Mnemonic::Vpaddq, true) => (Code::VEX_Vpaddq_ymm_ymm_ymmm256, true),
-        (Mnemonic::Vpsubb, false) => (Code::VEX_Vpsubb_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vpsubb, true) => (Code::VEX_Vpsubb_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vpsubw, false) => (Code::VEX_Vpsubw_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vpsubw, true) => (Code::VEX_Vpsubw_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vpsubd, false) => (Code::VEX_Vpsubd_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vpsubd, true) => (Code::VEX_Vpsubd_ymm_ymm_ymmm256, false),
-        (Mnemonic::Vpsubq, false) => (Code::VEX_Vpsubq_xmm_xmm_xmmm128, false),
-        (Mnemonic::Vpsubq, true) => (Code::VEX_Vpsubq_ymm_ymm_ymmm256, false),
+    // Match scalar loads strictly to scalar ops and packed loads to packed ops.
+    let (code, is_comm) = match (load_mn, op.mnemonic(), is_ymm) {
+        (Mnemonic::Vmovss, Mnemonic::Vaddss, false) => (Code::VEX_Vaddss_xmm_xmm_xmmm32, true),
+        (Mnemonic::Vmovss, Mnemonic::Vsubss, false) => (Code::VEX_Vsubss_xmm_xmm_xmmm32, false),
+        (Mnemonic::Vmovss, Mnemonic::Vmulss, false) => (Code::VEX_Vmulss_xmm_xmm_xmmm32, true),
+        (Mnemonic::Vmovss, Mnemonic::Vdivss, false) => (Code::VEX_Vdivss_xmm_xmm_xmmm32, false),
+        (Mnemonic::Vmovsd, Mnemonic::Vaddsd, false) => (Code::VEX_Vaddsd_xmm_xmm_xmmm64, true),
+        (Mnemonic::Vmovsd, Mnemonic::Vsubsd, false) => (Code::VEX_Vsubsd_xmm_xmm_xmmm64, false),
+        (Mnemonic::Vmovsd, Mnemonic::Vmulsd, false) => (Code::VEX_Vmulsd_xmm_xmm_xmmm64, true),
+        (Mnemonic::Vmovsd, Mnemonic::Vdivsd, false) => (Code::VEX_Vdivsd_xmm_xmm_xmmm64, false),
+        (Mnemonic::Vmovss | Mnemonic::Vmovsd, _, _) => return None,
+        (_, Mnemonic::Vaddps, false) => (Code::VEX_Vaddps_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vaddps, true) => (Code::VEX_Vaddps_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vaddpd, false) => (Code::VEX_Vaddpd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vaddpd, true) => (Code::VEX_Vaddpd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vsubps, false) => (Code::VEX_Vsubps_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vsubps, true) => (Code::VEX_Vsubps_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vsubpd, false) => (Code::VEX_Vsubpd_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vsubpd, true) => (Code::VEX_Vsubpd_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vmulps, false) => (Code::VEX_Vmulps_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vmulps, true) => (Code::VEX_Vmulps_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vmulpd, false) => (Code::VEX_Vmulpd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vmulpd, true) => (Code::VEX_Vmulpd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vdivps, false) => (Code::VEX_Vdivps_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vdivps, true) => (Code::VEX_Vdivps_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vdivpd, false) => (Code::VEX_Vdivpd_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vdivpd, true) => (Code::VEX_Vdivpd_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vminps, false) => (Code::VEX_Vminps_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vminps, true) => (Code::VEX_Vminps_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vmaxps, false) => (Code::VEX_Vmaxps_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vmaxps, true) => (Code::VEX_Vmaxps_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vminpd, false) => (Code::VEX_Vminpd_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vminpd, true) => (Code::VEX_Vminpd_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vmaxpd, false) => (Code::VEX_Vmaxpd_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vmaxpd, true) => (Code::VEX_Vmaxpd_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vandps, false) => (Code::VEX_Vandps_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vandps, true) => (Code::VEX_Vandps_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vorps, false) => (Code::VEX_Vorps_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vorps, true) => (Code::VEX_Vorps_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vxorps, false) => (Code::VEX_Vxorps_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vxorps, true) => (Code::VEX_Vxorps_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vandpd, false) => (Code::VEX_Vandpd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vandpd, true) => (Code::VEX_Vandpd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vorpd, false) => (Code::VEX_Vorpd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vorpd, true) => (Code::VEX_Vorpd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vxorpd, false) => (Code::VEX_Vxorpd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vxorpd, true) => (Code::VEX_Vxorpd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpand, false) => (Code::VEX_Vpand_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpand, true) => (Code::VEX_Vpand_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpor, false) => (Code::VEX_Vpor_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpor, true) => (Code::VEX_Vpor_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpxor, false) => (Code::VEX_Vpxor_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpxor, true) => (Code::VEX_Vpxor_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpaddb, false) => (Code::VEX_Vpaddb_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpaddb, true) => (Code::VEX_Vpaddb_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpaddw, false) => (Code::VEX_Vpaddw_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpaddw, true) => (Code::VEX_Vpaddw_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpaddd, false) => (Code::VEX_Vpaddd_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpaddd, true) => (Code::VEX_Vpaddd_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpaddq, false) => (Code::VEX_Vpaddq_xmm_xmm_xmmm128, true),
+        (_, Mnemonic::Vpaddq, true) => (Code::VEX_Vpaddq_ymm_ymm_ymmm256, true),
+        (_, Mnemonic::Vpsubb, false) => (Code::VEX_Vpsubb_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vpsubb, true) => (Code::VEX_Vpsubb_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vpsubw, false) => (Code::VEX_Vpsubw_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vpsubw, true) => (Code::VEX_Vpsubw_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vpsubd, false) => (Code::VEX_Vpsubd_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vpsubd, true) => (Code::VEX_Vpsubd_ymm_ymm_ymmm256, false),
+        (_, Mnemonic::Vpsubq, false) => (Code::VEX_Vpsubq_xmm_xmm_xmmm128, false),
+        (_, Mnemonic::Vpsubq, true) => (Code::VEX_Vpsubq_ymm_ymm_ymmm256, false),
         _ => return None,
     };
     if commutative && !is_comm {
@@ -604,5 +721,174 @@ mod tests {
             Instruction::with(Code::Retnq),
         ]);
         assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn folds_vmovups_into_vsubps_and_commutative_vaddps() {
+        let slot = MemoryOperand::with_base_displ(Register::RSP, 0x60);
+        // Mirrors spill_heavy_kernel.exe fn=0x1360 (14000149e -> 1400014a4).
+        // Use YMM3 as volatile temp so it is dead at Win64 ret (XMM0 is return, XMM6..15 are NV).
+        let (sub_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM2,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let sub_hit = sub_cands
+            .iter()
+            .find(|c| c.rule_id == "mem-fold-simd")
+            .expect("should fold vmovups into vsubps");
+        assert_eq!(
+            sub_hit.proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+        assert!(sub_hit.new_asm.contains("vsubps"));
+
+        // Commutative swap: vmovups ymm3, [mem]; vaddps ymm2, ymm3, ymm4 -> vaddps ymm2, ymm4, [mem].
+        let (comm_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                Register::YMM4,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(comm_cands.iter().any(|c| c.rule_id == "mem-fold-simd"));
+
+        // Negative control: non-commutative vsubps with temp in src1 MUST NOT swap operands.
+        let (nc_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM3,
+                Register::YMM4,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(nc_cands.is_empty());
+
+        // Also mirror exact ymm0 register from spill_heavy_kernel.exe when ymm0 is overwritten after.
+        let (y0_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM0, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM2,
+                Register::YMM0,
+            )
+            .unwrap(),
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM2,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(y0_cands.iter().any(|c| c.rule_id == "mem-fold-simd"));
+    }
+
+    #[test]
+    fn folds_non_adjacent_load_across_pure_intervening_and_rejects_alias() {
+        let slot = MemoryOperand::with_base_displ(Register::RDX, 0x20);
+        // Pure intervening op does not touch ymm3, rdx, or memory.
+        let (cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM4,
+                Register::YMM4,
+                Register::YMM5,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM2,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        let hit = cands
+            .iter()
+            .find(|c| c.rule_id == "mem-fold-simd")
+            .expect("should fold non-adjacent vmovups across pure vmulps");
+        assert_eq!(
+            hit.proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+
+        // Intervening memory write must block folding.
+        let store_slot = MemoryOperand::with_base_displ(Register::RSI, 0);
+        let (blocked_mem, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, store_slot, Register::R8).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM2,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(blocked_mem.is_empty());
+
+        // Intervening base-register write must block folding.
+        let (blocked_base, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, Register::YMM3, slot).unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RDX, 8).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM2,
+                Register::YMM2,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(blocked_base.is_empty());
+    }
+
+    #[test]
+    fn folds_scalar_vmovss_only_into_scalar_ops() {
+        let slot = MemoryOperand::with_base_displ(Register::RDX, 0x10);
+        let (ok_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovss_xmm_m32, Register::XMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(ok_cands.iter().any(|c| c.rule_id == "mem-fold-simd"));
+
+        // Negative control: scalar vmovss MUST NOT fold into packed vaddps.
+        let (bad_cands, _) = run_on_insns(&[
+            Instruction::with2(Code::VEX_Vmovss_xmm_m32, Register::XMM3, slot).unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(bad_cands.is_empty());
     }
 }
