@@ -13,8 +13,8 @@ use crate::optimize::analysis::liveness::{
     transfer_lane_state_forward, transfer_liveness_backward,
 };
 use crate::optimize::analysis::{
-    BlockDag, FunctionCfg, FunctionLiveness, MachineInsn, MemAccessDir, NUM_GPRS, NUM_SIMD,
-    RegState, StackSlotKey, gpr_info, upper_known_zero_in_table, vec_info,
+    BlockDag, FunctionCfg, FunctionLiveness, MachineInsn, MemAccessDir, NUM_SIMD, RegState,
+    StackSlotKey, gpr_info, upper_known_zero_in_table, vec_info,
 };
 use crate::optimize::cost::{compare_sequences, zen2_profitable};
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
@@ -109,15 +109,16 @@ pub fn run(
                         let mut orig = Vec::with_capacity(cur_idx - store_idx + 1);
                         let mut repl = Vec::with_capacity(cur_idx - store_idx + 1);
                         let mut orig_bytes = Vec::new();
-                        for k in store_idx..=cur_idx {
-                            orig.push(insns[k].instr);
-                            orig_bytes.extend_from_slice(&insns[k].bytes);
+                        for (k, insn) in insns.iter().enumerate().take(cur_idx + 1).skip(store_idx)
+                        {
+                            orig.push(insn.instr);
+                            orig_bytes.extend_from_slice(&insn.bytes);
                             if k == cur_idx {
                                 if let Some(r_insn) = repl_load {
                                     repl.push(r_insn);
                                 }
                             } else {
-                                repl.push(insns[k].instr);
+                                repl.push(insn.instr);
                             }
                         }
                         let rule_id = if repl_load.is_none() {
@@ -154,44 +155,46 @@ pub fn run(
                 }
 
                 // 2. Dead stack store elimination: overwritten by covering store before any read.
-                if !saw_read && let Some(s2_info) = match_stack_store(cur) {
-                    if s2_info.slot.covers(s_info.slot) {
-                        let start_va = store.address;
-                        let end_va = cur.address.saturating_add(u64::from(cur.len));
-                        if ctx.targets.has_interior(start_va, end_va) {
-                            bump(&mut exclusions, ExclusionReason::InteriorTarget);
-                        } else {
-                            let mut orig = Vec::with_capacity(cur_idx - store_idx + 1);
-                            let mut repl = Vec::with_capacity(cur_idx - store_idx);
-                            let mut orig_bytes = Vec::new();
-                            for k in store_idx..=cur_idx {
-                                orig.push(insns[k].instr);
-                                orig_bytes.extend_from_slice(&insns[k].bytes);
-                                if k != store_idx {
-                                    repl.push(insns[k].instr);
-                                }
-                            }
-                            if let Some(cand) = validate_and_build(
-                                ctx,
-                                fn_rva,
-                                RewriteCheck {
-                                    start_va,
-                                    end_va,
-                                    orig_bytes: &orig_bytes,
-                                    orig: &orig,
-                                    repl: &repl,
-                                    live_after: &live_after[cur_idx],
-                                    upper_zero_mask: upper_zero_before[store_idx],
-                                    rule_id: "spill-dead-store-elim",
-                                    description: "Eliminate dead stack spill store overwritten before read",
-                                },
-                                &mut exclusions,
-                            ) {
-                                candidates.push(cand);
+                if !saw_read
+                    && let Some(s2_info) = match_stack_store(cur)
+                    && s2_info.slot.covers(s_info.slot)
+                {
+                    let start_va = store.address;
+                    let end_va = cur.address.saturating_add(u64::from(cur.len));
+                    if ctx.targets.has_interior(start_va, end_va) {
+                        bump(&mut exclusions, ExclusionReason::InteriorTarget);
+                    } else {
+                        let mut orig = Vec::with_capacity(cur_idx - store_idx + 1);
+                        let mut repl = Vec::with_capacity(cur_idx - store_idx);
+                        let mut orig_bytes = Vec::new();
+                        for (k, insn) in insns.iter().enumerate().take(cur_idx + 1).skip(store_idx)
+                        {
+                            orig.push(insn.instr);
+                            orig_bytes.extend_from_slice(&insn.bytes);
+                            if k != store_idx {
+                                repl.push(insn.instr);
                             }
                         }
-                        break;
+                        if let Some(cand) = validate_and_build(
+                            ctx,
+                            fn_rva,
+                            RewriteCheck {
+                                start_va,
+                                end_va,
+                                orig_bytes: &orig_bytes,
+                                orig: &orig,
+                                repl: &repl,
+                                live_after: &live_after[cur_idx],
+                                upper_zero_mask: upper_zero_before[store_idx],
+                                rule_id: "spill-dead-store-elim",
+                                description: "Eliminate dead stack spill store overwritten before read",
+                            },
+                            &mut exclusions,
+                        ) {
+                            candidates.push(cand);
+                        }
                     }
+                    break;
                 }
 
                 // Check aliasing memory accesses that stop forwarding / dead-store tracking.
@@ -285,7 +288,8 @@ fn collect_redundant_load_stores(
     // (such as `vmovups ymm2, [rsp]; vmovups ymm1, [rsp+0x40]; ...; vmovups [rsp], ymm2;
     // vmovups [rsp+0x40], ymm1`) merge into a single non-overlapping candidate.
     hits.sort_by_key(|&(l, s)| (l, s));
-    let mut groups: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
+    type HitGroup = (usize, usize, Vec<(usize, usize)>);
+    let mut groups: Vec<HitGroup> = Vec::new();
     for (l, s) in hits {
         if let Some(last) = groups.last_mut()
             && l <= last.1
@@ -378,11 +382,11 @@ fn try_build_load_store_elim(
     let mut orig = Vec::with_capacity(end_idx - start_idx + 1);
     let mut repl = Vec::with_capacity(end_idx - start_idx + 1 - drop_indices.len());
     let mut orig_bytes = Vec::new();
-    for k in start_idx..=end_idx {
-        orig.push(insns[k].instr);
-        orig_bytes.extend_from_slice(&insns[k].bytes);
+    for (k, insn) in insns.iter().enumerate().take(end_idx + 1).skip(start_idx) {
+        orig.push(insn.instr);
+        orig_bytes.extend_from_slice(&insn.bytes);
         if drop_indices.binary_search(&k).is_err() {
-            repl.push(insns[k].instr);
+            repl.push(insn.instr);
         }
     }
     let desc = if drop_indices.len() == 1 {
@@ -750,8 +754,8 @@ fn compute_upper_zero_before_vec(
 
 fn regstate_live_gprs(state: &RegState) -> u16 {
     let mut mask = 0u16;
-    for r in 0..NUM_GPRS {
-        if state.gprs[r] != 0 {
+    for (r, &live) in state.gprs.iter().enumerate() {
+        if live != 0 {
             mask |= 1u16 << r;
         }
     }

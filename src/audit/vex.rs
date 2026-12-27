@@ -157,13 +157,13 @@ fn entry_points(image: &LoadedImage) -> Vec<u64> {
         .flat_map_iter(|span| {
             Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE)
                 .into_iter()
-                .filter_map(|i| {
+                .filter(|i| {
                     matches!(
                         i.op0_kind(),
                         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
                     )
-                    .then(|| i.near_branch_target())
                 })
+                .map(|i| i.near_branch_target())
         })
         .collect();
     entries.extend(image.native_symbols.keys().copied());

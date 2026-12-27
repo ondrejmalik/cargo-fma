@@ -13,8 +13,8 @@ use crate::optimize::analysis::liveness::{
     transfer_lane_state_forward, transfer_liveness_backward,
 };
 use crate::optimize::analysis::{
-    BlockDag, EFLAGS_AF, EFLAGS_ARITH_MASK, FunctionCfg, FunctionLiveness, MachineInsn, NUM_GPRS,
-    NUM_SIMD, RegState, upper_known_zero_in_table,
+    BlockDag, EFLAGS_AF, EFLAGS_ARITH_MASK, FunctionCfg, FunctionLiveness, MachineInsn, NUM_SIMD,
+    RegState, upper_known_zero_in_table,
 };
 use crate::optimize::cost::{compare_sequences, zen2_profitable};
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
@@ -469,7 +469,7 @@ fn signed_imm_i32(instr: &Instruction, op_idx: u32) -> Option<i32> {
         OpKind::Immediate8 => Some(i32::from(instr.immediate8())),
         OpKind::Immediate8to32 => Some(instr.immediate8to32()),
         OpKind::Immediate8to64 => Some(instr.immediate8to64() as i32),
-        OpKind::Immediate32 => i32::try_from(instr.immediate32() as i32).ok(),
+        OpKind::Immediate32 => Some(instr.immediate32() as i32),
         OpKind::Immediate32to64 => i32::try_from(instr.immediate32to64()).ok(),
         _ => None,
     }
@@ -612,8 +612,8 @@ fn compute_upper_zero_before_vec(
 
 fn regstate_live_gprs(state: &RegState) -> u16 {
     let mut mask = 0u16;
-    for r in 0..NUM_GPRS {
-        if state.gprs[r] != 0 {
+    for (r, &live) in state.gprs.iter().enumerate() {
+        if live != 0 {
             mask |= 1u16 << r;
         }
     }

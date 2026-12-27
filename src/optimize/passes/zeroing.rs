@@ -80,11 +80,11 @@ pub fn run(
                             let mut orig_bytes = Vec::new();
                             let mut orig = Vec::with_capacity(i - prev_idx + 1);
                             let mut repl = Vec::with_capacity(i - prev_idx);
-                            for k in prev_idx..=i {
-                                orig_bytes.extend_from_slice(&insns[k].bytes);
-                                orig.push(insns[k].instr);
+                            for (k, insn) in insns.iter().enumerate().take(i + 1).skip(prev_idx) {
+                                orig_bytes.extend_from_slice(&insn.bytes);
+                                orig.push(insn.instr);
                                 if k != i {
-                                    repl.push(insns[k].instr);
+                                    repl.push(insn.instr);
                                 }
                             }
                             let rule_id = if is_simd {
@@ -244,10 +244,10 @@ fn update_zero_tracking(
             if (r as usize) < NUM_GPRS {
                 gpr_zero_at[r as usize] = None;
             }
-        } else if let Some((r, _)) = vec_info(w.reg) {
-            if (r as usize) < NUM_SIMD {
-                simd_zero_at[r as usize] = None;
-            }
+        } else if let Some((r, _)) = vec_info(w.reg)
+            && (r as usize) < NUM_SIMD
+        {
+            simd_zero_at[r as usize] = None;
         }
     }
     if let Some((r, is_simd, zeroes_256)) = classify_zeroing(&insn.instr) {
@@ -409,8 +409,8 @@ fn compute_upper_zero_before_vec(
 
 fn regstate_live_gprs(state: &RegState) -> u16 {
     let mut mask = 0u16;
-    for r in 0..NUM_GPRS {
-        if state.gprs[r] != 0 {
+    for (r, &live) in state.gprs.iter().enumerate() {
+        if live != 0 {
             mask |= 1u16 << r;
         }
     }

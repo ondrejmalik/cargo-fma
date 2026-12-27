@@ -184,7 +184,7 @@ fn fma_code(form: FpForm, op: FmaOp, order: FmaOrder) -> Code {
 }
 
 fn rule_name(form: FpForm, op: FmaOp, order: FmaOrder) -> &'static str {
-    let suffix = match (form, op, order) {
+    match (form, op, order) {
         (FpForm::Ps128 | FpForm::Ps256, FmaOp::Fmadd, FmaOrder::O132) => "fma_contract_vfmadd132ps",
         (FpForm::Ps128 | FpForm::Ps256, FmaOp::Fmadd, FmaOrder::O213) => "fma_contract_vfmadd213ps",
         (FpForm::Ps128 | FpForm::Ps256, FmaOp::Fmadd, FmaOrder::O231) => "fma_contract_vfmadd231ps",
@@ -199,8 +199,7 @@ fn rule_name(form: FpForm, op: FmaOp, order: FmaOrder) -> &'static str {
         (FpForm::Sd, FmaOp::Fmadd, FmaOrder::O231) => "fma_contract_vfmadd231sd",
         (_, FmaOp::Fmsub, _) => "fma_contract_vfmsub",
         (_, FmaOp::Fnmadd, _) => "fma_contract_vfnmadd",
-    };
-    suffix
+    }
 }
 
 fn memory_operand_from_insn(insn: &Instruction) -> MemoryOperand {
@@ -389,30 +388,48 @@ fn is_pure_for_sink(mid: &MachineInsn) -> bool {
         && !is_non_mem_trap(mid)
 }
 
-fn can_sink_across(
-    mid: &MachineInsn,
+#[derive(Clone, Copy)]
+struct MulSinkInfo {
     t_idx: u8,
     a_idx: u8,
     b_idx_opt: Option<u8>,
     c_idx_opt: Option<u8>,
-    mul_has_mem: bool,
-    mul_mem_gprs: (Option<u8>, Option<u8>),
-) -> bool {
+    has_mem: bool,
+    mem_gprs: (Option<u8>, Option<u8>),
+}
+
+struct BlockCtx<'a> {
+    cfg: &'a FunctionCfg,
+    liveness: &'a FunctionLiveness,
+    flat_insns: &'a [MachineInsn],
+    block_id: usize,
+    block_start: usize,
+    insns: &'a [MachineInsn],
+}
+
+fn can_sink_across(mid: &MachineInsn, sink: MulSinkInfo) -> bool {
     if !is_pure_for_sink(mid) {
         return false;
     }
-    if insn_touches_vec_idx(mid, t_idx) || insn_writes_vec_idx(mid, a_idx) {
+    if insn_touches_vec_idx(mid, sink.t_idx) || insn_writes_vec_idx(mid, sink.a_idx) {
         return false;
     }
-    if b_idx_opt.is_some_and(|b_idx| insn_writes_vec_idx(mid, b_idx)) {
+    if sink
+        .b_idx_opt
+        .is_some_and(|b_idx| insn_writes_vec_idx(mid, b_idx))
+    {
         return false;
     }
-    if mul_has_mem {
-        if mid.has_mem_read() && c_idx_opt.is_some_and(|c_idx| insn_writes_vec_idx(mid, c_idx)) {
+    if sink.has_mem {
+        if mid.has_mem_read()
+            && sink
+                .c_idx_opt
+                .is_some_and(|c_idx| insn_writes_vec_idx(mid, c_idx))
+        {
             return false;
         }
-        if mul_mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(mid, g))
-            || mul_mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(mid, g))
+        if sink.mem_gprs.0.is_some_and(|g| insn_writes_gpr_idx(mid, g))
+            || sink.mem_gprs.1.is_some_and(|g| insn_writes_gpr_idx(mid, g))
         {
             return false;
         }
@@ -424,34 +441,18 @@ fn can_fuse_non_adjacent(
     insns: &[MachineInsn],
     mul_idx: usize,
     add_idx: usize,
-    t_idx: u8,
-    a_idx: u8,
-    b_idx_opt: Option<u8>,
-    c_idx_opt: Option<u8>,
-    mul_has_mem: bool,
-    mul_mem_gprs: (Option<u8>, Option<u8>),
+    sink: MulSinkInfo,
 ) -> bool {
     let mut saw_mem_read = false;
     for mid in &insns[(mul_idx + 1)..add_idx] {
         if mid.has_mem_read() {
             saw_mem_read = true;
         }
-        if !can_sink_across(
-            mid,
-            t_idx,
-            a_idx,
-            b_idx_opt,
-            c_idx_opt,
-            mul_has_mem,
-            mul_mem_gprs,
-        ) {
+        if !can_sink_across(mid, sink) {
             return false;
         }
     }
-    if mul_has_mem && saw_mem_read && (add_idx - mul_idx - 1) > MAX_MEM_LOAD_SINK_GAP {
-        return false;
-    }
-    true
+    !(sink.has_mem && saw_mem_read && (add_idx - mul_idx - 1) > MAX_MEM_LOAD_SINK_GAP)
 }
 
 /// Match an interleaved 4-instruction dual-FMA window:
@@ -464,15 +465,18 @@ fn can_fuse_non_adjacent(
 fn try_dual_interleaved_fma(
     ctx: &PassContext<'_>,
     fn_rva: u64,
-    cfg: &FunctionCfg,
-    liveness: &FunctionLiveness,
-    flat_insns: &[MachineInsn],
-    block_id: usize,
-    block_start: usize,
-    insns: &[MachineInsn],
+    blk: &BlockCtx<'_>,
     claimed: &mut [bool],
     mul_idx: usize,
 ) -> Option<Candidate> {
+    let BlockCtx {
+        cfg,
+        liveness,
+        flat_insns,
+        block_id,
+        block_start,
+        insns,
+    } = *blk;
     if ctx.mode != OptMode::Contract || mul_idx + 3 >= insns.len() {
         return None;
     }
@@ -726,22 +730,19 @@ pub fn run(
         let block_start = block.insn_range.start;
         let mut claimed = vec![false; insns.len()];
 
+        let blk = BlockCtx {
+            cfg,
+            liveness,
+            flat_insns: &flat_insns,
+            block_id,
+            block_start,
+            insns,
+        };
         for mul_idx in 0..insns.len() {
             if claimed[mul_idx] {
                 continue;
             }
-            if let Some(dual) = try_dual_interleaved_fma(
-                ctx,
-                fn_rva,
-                cfg,
-                liveness,
-                &flat_insns,
-                block_id,
-                block_start,
-                insns,
-                &mut claimed,
-                mul_idx,
-            ) {
+            if let Some(dual) = try_dual_interleaved_fma(ctx, fn_rva, &blk, &mut claimed, mul_idx) {
                 candidates.push(dual);
                 continue;
             }
@@ -802,12 +803,14 @@ pub fn run(
                                 insns,
                                 mul_idx,
                                 add_idx,
-                                t_idx,
-                                a_idx,
-                                b_idx_opt,
-                                c_idx_opt,
-                                mul_has_mem,
-                                mul_mem_gprs,
+                                MulSinkInfo {
+                                    t_idx,
+                                    a_idx,
+                                    b_idx_opt,
+                                    c_idx_opt,
+                                    has_mem: mul_has_mem,
+                                    mem_gprs: mul_mem_gprs,
+                                },
                             )
                         {
                             matched = Some((add_idx, kind, lhs_is_t));
@@ -821,12 +824,14 @@ pub fn run(
                 if (mul_has_mem && saw_mem_read && (add_idx - mul_idx) > MAX_MEM_LOAD_SINK_GAP)
                     || !can_sink_across(
                         cand,
-                        t_idx,
-                        a_idx,
-                        b_idx_opt,
-                        None,
-                        mul_has_mem,
-                        mul_mem_gprs,
+                        MulSinkInfo {
+                            t_idx,
+                            a_idx,
+                            b_idx_opt,
+                            c_idx_opt: None,
+                            has_mem: mul_has_mem,
+                            mem_gprs: mul_mem_gprs,
+                        },
                     )
                 {
                     break;

@@ -12,7 +12,7 @@ use crate::optimize::analysis::liveness::{
     transfer_lane_state_forward, transfer_liveness_backward,
 };
 use crate::optimize::analysis::{
-    BlockDag, DepKind, FunctionCfg, FunctionLiveness, MachineInsn, NUM_GPRS, NUM_SIMD, RegState,
+    BlockDag, DepKind, FunctionCfg, FunctionLiveness, MachineInsn, NUM_SIMD, RegState,
     upper_known_zero_in_table,
 };
 use crate::optimize::cost::compare_sequences;
@@ -70,8 +70,7 @@ pub fn run(
 
             // Every intervening instruction k in (i+1)..j must be safe to hoist above `alu`.
             let mut safe = true;
-            for k in (i + 1)..j {
-                let mid = &insns[k];
+            for (k, mid) in insns.iter().enumerate().take(j).skip(i + 1) {
                 if mid.may_trap || mid.is_barrier || mid.flow_control != FlowControl::Next {
                     safe = false;
                     break;
@@ -99,8 +98,8 @@ pub fn run(
             }
 
             let mut reordered_raw = Vec::with_capacity(orig.len());
-            for k in (i + 1)..j {
-                reordered_raw.push((insns[k].instr, insns[k].address));
+            for mid in &insns[(i + 1)..j] {
+                reordered_raw.push((mid.instr, mid.address));
             }
             reordered_raw.push((insns[i].instr, insns[i].address));
             reordered_raw.push((insns[j].instr, insns[j].address));
@@ -240,8 +239,8 @@ fn compute_upper_zero_before_vec(
 
 fn regstate_live_gprs(state: &RegState) -> u16 {
     let mut mask = 0u16;
-    for r in 0..NUM_GPRS {
-        if state.gprs[r] != 0 {
+    for (r, &live) in state.gprs.iter().enumerate() {
+        if live != 0 {
             mask |= 1u16 << r;
         }
     }
