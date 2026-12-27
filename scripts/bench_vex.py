@@ -12,7 +12,7 @@ def run(*cmd):
     return subprocess.check_output(cmd, cwd=OUT, text=True)
 
 
-def kernel(mode, pairs=()):
+def kernel(mode):
     lines = [
         ".intel_syntax noprefix", ".text", ".p2align 6", ".global transform",
         ".type transform,@function", "transform:", ".loop:", "vzeroupper",
@@ -21,7 +21,6 @@ def kernel(mode, pairs=()):
     spare = 8
     for i in regs:
         lines.append(f"movdqu xmm{i}, [rdi+{16*i}]")
-    count = 0
     for bit in (1, 2, 4):
         for i in range(8):
             if i & bit:
@@ -30,12 +29,8 @@ def kernel(mode, pairs=()):
             a, b = regs[i], regs[j]
             if mode == "original":
                 lines.extend([f"movdqa xmm{spare}, xmm{a}", f"paddd xmm{spare}, xmm{b}"])
-            elif mode == "expected":
-                lines.append(f"vpaddd xmm{spare}, xmm{a}, xmm{b}")
             else:
-                code = bytes(pairs[count]["replacement_bytes"])
-                lines.append(".byte " + ", ".join(map(str, code)))
-            count += 1
+                lines.append(f"vpaddd xmm{spare}, xmm{a}, xmm{b}")
             lines.append(f"psubd xmm{a}, xmm{b}")
             regs[i], regs[j], spare = spare, a, b
     for i, r in enumerate(regs):
@@ -46,6 +41,41 @@ def kernel(mode, pairs=()):
     run("cc", "-c", f"{mode}.S", "-o", f"{mode}.o")
     run("objcopy", "-O", "binary", "-j", ".text", f"{mode}.o", f"{mode}.bin")
     return (OUT / f"{mode}.bin").read_bytes()
+
+
+def fold_fixture(fn, original):
+    pairs = fn["candidates"]
+    if len(pairs) != 12:
+        raise ValueError(f"expected 12 folds, got {len(pairs)}")
+    if original[-7:-5] != bytes.fromhex("0f85") or original[-1] != 0xc3:
+        raise ValueError("unexpected loop terminator")
+    if int.from_bytes(original[-5:-1], "little", signed=True) != 1 - len(original):
+        raise ValueError("loop branch does not target function entry")
+    out = bytearray()
+    cursor = 0
+    for pair in pairs:
+        start = pair["rva"] - fn["rva"]
+        before = bytes(pair["original_bytes"])
+        if start < cursor or not original.startswith(before, start):
+            raise ValueError(f"overlap or original byte mismatch at {start}")
+        out.extend(original[cursor:start])
+        out.extend(pair["replacement_bytes"])
+        cursor = start + len(before)
+    out.extend(original[cursor:-5])
+    out.extend((-len(out) - 4).to_bytes(4, "little", signed=True))
+    out.append(0xc3)
+    return bytes(out)
+
+
+def write_fixture(source, destination, original, folded):
+    data = (OUT / source).read_bytes()
+    if data.count(original) != 1 or len(folded) >= len(original):
+        raise ValueError(f"unexpected transform layout in {source}")
+    start = data.index(original)
+    fill = bytes([0x90]) * (len(original) - len(folded))
+    target = OUT / destination
+    target.write_bytes(data[:start] + folded + fill + data[start + len(original):])
+    target.chmod((OUT / source).stat().st_mode)
 
 
 def main():
@@ -60,22 +90,22 @@ def main():
     run(rustlib / "rust-lld", "-flavor", "link", "/entry:transform", "/subsystem:console",
         "/nodefaultlib", "/out:win.exe", "win.obj")
     expected = kernel("expected")
-    for path in ["original.o", "win.obj", "win.exe"]:
+    run("cc", "-O3", ROOT / "tests/data/hadamard.c", "original.o", "-o", "original")
+    for path, dest in [("win.obj", None), ("win.exe", "win.opt.exe"), ("original", "candidate")]:
         report = json.loads(run(exe, "optimize", path, "--analyze", "--json"))
-        fn, = report["functions"]
-        pairs = fn["candidates"]
-        if len(pairs) != 12:
-            raise ValueError(f"{path} expected 12 candidates")
-        for pair in pairs:
-            start = pair["rva"] - fn["rva"]
-            if not original.startswith(bytes(pair["original_bytes"]), start):
-                raise ValueError(f"{path} original byte mismatch at {start}")
-        if kernel("candidate", pairs) != expected:
+        fn, = [f for f in report["functions"] if path != "original" or f["name"] == "transform"]
+        folded = fold_fixture(fn, original)
+        if folded != expected:
             raise ValueError(f"{path} emitted code differs from independent assembly")
+        if dest:
+            write_fixture(path, dest, original, folded)
+            after = json.loads(run(exe, "optimize", dest, "--analyze", "--json"))
+            if after["totals"]["candidates"] != report["totals"]["candidates"] - 12:
+                raise ValueError(f"{dest} still contains foldable pairs")
     for arm in ["original", "candidate"]:
-        run("cc", "-O3", ROOT / "tests/data/hadamard.c", f"{arm}.o", "-o", arm)
         run(f"./{arm}", "check")
-    print("12 folds verified for ELF, COFF and PE64. Both kernels matched 327680 scalar results each.", flush=True)
+    print(f"12 folds verified against COFF, PE64 and ELF. Kernel {len(original)} -> {len(expected)} bytes.")
+    print("Both ELF fixtures matched 327680 scalar results each.", flush=True)
     if sys.argv[1:] == ["--check"]:
         return
     core = min(os.sched_getaffinity(0))
