@@ -518,6 +518,238 @@ static int test_fma_strict_diff(void) {
     return 0;
 }
 
+// 10. Redundant vmovups load -> store same slot elimination (256-bit YMM exact + neg ctrl)
+static int test_redundant_load_store_ymm(void) {
+    unsigned matches = 0, neg_ok = 0;
+    const unsigned N = 10000;
+    for (unsigned i = 0; i < N; ++i) {
+        __attribute__((aligned(32))) Vec256 slot_a, slot_b;
+        Vec256 orig_reg, repl_reg;
+        Vec256 init_val = {{next_u64(), next_u64(), next_u64(), next_u64()}};
+        Vec256 delta = {{0x3f8000003f800000ULL, 0x3f8000003f800000ULL,
+                         0x3f8000003f800000ULL, 0x3f8000003f800000ULL}};
+        slot_a = init_val;
+        slot_b = init_val;
+        __asm__ volatile(
+            "vmovups %[s], %%ymm2\n\t"
+            "vmovups %%ymm2, %[s]\n\t"
+            "vmovups %%ymm2, %[o]\n\t"
+            : [s] "+m"(slot_a), [o] "=m"(orig_reg) :: "ymm2", "memory");
+        __asm__ volatile(
+            "vmovups %[s], %%ymm2\n\t"
+            "vmovups %%ymm2, %[o]\n\t"
+            : [s] "+m"(slot_b), [o] "=m"(repl_reg) :: "ymm2", "memory");
+        if (memcmp(&slot_a, &slot_b, 32) || memcmp(&orig_reg, &repl_reg, 32)) {
+            fprintf(stderr, "FAIL redundant_load_store_ymm case=%u\n", i);
+            return 1;
+        }
+        ++matches;
+        // Negative control: modifying ymm2 between load and store MUST change slot contents!
+        if (i < 256) {
+            slot_a = init_val;
+            slot_b = init_val;
+            __asm__ volatile(
+                "vmovups %[s], %%ymm2\n\t"
+                "vmovups %[d], %%ymm1\n\t"
+                "vaddps %%ymm1, %%ymm2, %%ymm2\n\t"
+                "vmovups %%ymm2, %[s]\n\t"
+                : [s] "+m"(slot_a) : [d] "m"(delta) : "ymm1", "ymm2", "memory");
+            __asm__ volatile(
+                "vmovups %[s], %%ymm2\n\t"
+                "vmovups %[d], %%ymm1\n\t"
+                "vaddps %%ymm1, %%ymm2, %%ymm2\n\t"
+                : [s] "+m"(slot_b) : [d] "m"(delta) : "ymm1", "ymm2", "memory");
+            if (memcmp(&slot_a, &slot_b, 32) == 0 &&
+                (init_val.lane[0] & 0x7f800000ULL) != 0x7f800000ULL) {
+                // Only assert divergence on finite non-saturating lanes.
+                if (memcmp(&init_val, &slot_a, 32) != 0) {
+                    fprintf(stderr, "FAIL redundant_load_store_ymm neg ctrl case=%u\n", i);
+                    return 1;
+                }
+            }
+            if (memcmp(&slot_a, &slot_b, 32) != 0) ++neg_ok;
+        }
+    }
+    if (neg_ok == 0) {
+        fprintf(stderr, "FAIL redundant_load_store_ymm neg ctrl never diverged\n");
+        return 1;
+    }
+    printf("[PASS] redundant_load_store_ymm: %u exact 256-bit YMM matches, %u reg-mod neg controls\n",
+           matches, neg_ok);
+    return 0;
+}
+
+// 11. Interleaved non-adjacent vmulps + vmulps + vaddps -> vmulps + vfmadd231ps
+static int test_interleaved_fma(void) {
+    unsigned matches = 0, strict_divs = 0;
+    const unsigned N = 4096;
+    for (unsigned i = 0; i < N; ++i) {
+        __attribute__((aligned(32))) Vec256 m1, m2;
+        Vec256 y7, y1, y11_init;
+        Vec256 o_y1, o_y11, r_y1, r_y11, ref_fma;
+        for (unsigned l = 0; l < 4; ++l) {
+            m1.lane[l] = next_u64();
+            m2.lane[l] = next_u64();
+            y7.lane[l] = next_u64();
+            y1.lane[l] = next_u64();
+            y11_init.lane[l] = next_u64();
+        }
+        // Check Strict rounding witness in lane 0 on case 0:
+        // a = 1 + 2^-12, b = 1 + 2^-12, c = -1.0 -> unfused != fused!
+        if (i == 0) {
+            uint32_t a_bits = 0x3f800800U;
+            uint32_t c_bits = 0xbf800000U;
+            uint64_t ap = ((uint64_t)a_bits << 32) | a_bits;
+            uint64_t cp = ((uint64_t)c_bits << 32) | c_bits;
+            for (unsigned l = 0; l < 4; ++l) {
+                y7.lane[l] = ap;
+                m1.lane[l] = ap;
+                y1.lane[l] = cp;
+            }
+        }
+        // orig: vmulps ymm14, ymm7, [m1]; vmulps ymm11, ymm11, [m2]; vaddps ymm1, ymm14, ymm1
+        __asm__ volatile(
+            "vmovups %[y7], %%ymm7\n\t"
+            "vmovups %[y1], %%ymm1\n\t"
+            "vmovups %[y11], %%ymm11\n\t"
+            "vmulps %[m1], %%ymm7, %%ymm14\n\t"
+            "vmulps %[m2], %%ymm11, %%ymm11\n\t"
+            "vaddps %%ymm1, %%ymm14, %%ymm1\n\t"
+            "vmovups %%ymm1, %[oy1]\n\t"
+            "vmovups %%ymm11, %[oy11]\n\t"
+            : [oy1] "=m"(o_y1), [oy11] "=m"(o_y11)
+            : [y7] "m"(y7), [y1] "m"(y1), [y11] "m"(y11_init), [m1] "m"(m1), [m2] "m"(m2)
+            : "ymm1", "ymm7", "ymm11", "ymm14", "memory");
+        // repl: vmulps ymm11, ymm11, [m2]; vfmadd231ps ymm1, ymm7, [m1]
+        __asm__ volatile(
+            "vmovups %[y7], %%ymm7\n\t"
+            "vmovups %[y1], %%ymm1\n\t"
+            "vmovups %[y11], %%ymm11\n\t"
+            "vmulps %[m2], %%ymm11, %%ymm11\n\t"
+            "vfmadd231ps %[m1], %%ymm7, %%ymm1\n\t"
+            "vmovups %%ymm1, %[ry1]\n\t"
+            "vmovups %%ymm11, %[ry11]\n\t"
+            : [ry1] "=m"(r_y1), [ry11] "=m"(r_y11)
+            : [y7] "m"(y7), [y1] "m"(y1), [y11] "m"(y11_init), [m1] "m"(m1), [m2] "m"(m2)
+            : "ymm1", "ymm7", "ymm11", "memory");
+        // Direct adjacent reference FMA for ymm1 (must match repl bit-for-bit!).
+        __asm__ volatile(
+            "vmovups %[y7], %%ymm7\n\t"
+            "vmovups %[y1], %%ymm1\n\t"
+            "vfmadd231ps %[m1], %%ymm7, %%ymm1\n\t"
+            "vmovups %%ymm1, %[rf]\n\t"
+            : [rf] "=m"(ref_fma)
+            : [y7] "m"(y7), [y1] "m"(y1), [m1] "m"(m1)
+            : "ymm1", "ymm7", "memory");
+        if (memcmp(&o_y11, &r_y11, 32) || memcmp(&r_y1, &ref_fma, 32)) {
+            fprintf(stderr, "FAIL interleaved_fma exact match case=%u\n", i);
+            return 1;
+        }
+        if (i == 0) {
+            if (memcmp(&o_y1, &r_y1, 4) == 0) {
+                fprintf(stderr, "FAIL interleaved_fma strict rounding witness matched\n");
+                return 1;
+            }
+            ++strict_divs;
+        }
+        ++matches;
+    }
+    printf("[PASS] interleaved_fma: %u exact ymm11+vfmadd231ps matches, %u strict rounding divergences\n",
+           matches, strict_divs);
+    return 0;
+}
+
+// 12. vmovups + vsubps -> vsubps [mem] memory load folding (256-bit YMM exact + unaligned!)
+static int test_vmovups_vsubps_mem_fold_unaligned(void) {
+    unsigned matches = 0;
+    const unsigned N = 10000;
+    // Backing buffer with +1 byte offset guarantees truly unaligned 32B access.
+    unsigned char buf[64];
+    for (unsigned i = 0; i < N; ++i) {
+        Vec256 mem_v, dst_v, v1, v2;
+        for (unsigned l = 0; l < 4; ++l) {
+            mem_v.lane[l] = i < N_FP_EDGES * N_FP_EDGES
+                ? FP_EDGES[(i / N_FP_EDGES + l) % N_FP_EDGES] : next_u64();
+            dst_v.lane[l] = i < N_FP_EDGES * N_FP_EDGES
+                ? FP_EDGES[(i % N_FP_EDGES + l) % N_FP_EDGES] : next_u64();
+        }
+        unsigned shift = 1U + (i & 15U); // always unaligned (1..16; 1..15 non-16B, 16 non-32B)
+        if (shift == 16U) shift = 17U;
+        unsigned char *unaligned = buf + shift;
+        memcpy(unaligned, &mem_v, 32);
+        unsigned c1, c2, csr = 0x1f80U | ((i & 3U) << 13);
+        __asm__ volatile(
+            "ldmxcsr %[csr]\n\t"
+            "vmovups %[d], %%ymm2\n\t"
+            "vmovups (%[p]), %%ymm0\n\t"
+            "vsubps %%ymm0, %%ymm2, %%ymm2\n\t"
+            "vmovups %%ymm2, %[o]\n\t"
+            "stmxcsr %[st]\n\t"
+            "ldmxcsr %[sv]\n\t"
+            : [o] "=m"(v1), [st] "=m"(c1)
+            : [d] "m"(dst_v), [p] "r"(unaligned), [csr] "m"(csr), [sv] "m"(saved_mxcsr)
+            : "ymm0", "ymm2", "memory");
+        __asm__ volatile(
+            "ldmxcsr %[csr]\n\t"
+            "vmovups %[d], %%ymm2\n\t"
+            "vsubps (%[p]), %%ymm2, %%ymm2\n\t"
+            "vmovups %%ymm2, %[o]\n\t"
+            "stmxcsr %[st]\n\t"
+            "ldmxcsr %[sv]\n\t"
+            : [o] "=m"(v2), [st] "=m"(c2)
+            : [d] "m"(dst_v), [p] "r"(unaligned), [csr] "m"(csr), [sv] "m"(saved_mxcsr)
+            : "ymm2", "memory");
+        if (memcmp(&v1, &v2, 32) || c1 != c2) {
+            fprintf(stderr, "FAIL vmovups_vsubps_mem_fold_unaligned case=%u shift=%u\n", i, shift);
+            return 1;
+        }
+        ++matches;
+    }
+    printf("[PASS] vmovups_vsubps_mem_fold_unaligned: %u exact 256-bit YMM/MXCSR unaligned matches\n",
+           matches);
+    return 0;
+}
+
+// 13. mov r11, rcx; lea rax, [r10 + r11*4] -> lea rax, [r10 + rcx*4]
+static int test_lea_copy_prop(void) {
+    unsigned matches = 0;
+    const unsigned N = 10000;
+    for (unsigned i = 0; i < N; ++i) {
+        uint64_t r10_v = i < N_GPR_EDGES ? GPR_EDGES[i % N_GPR_EDGES] : next_u64();
+        uint64_t rcx_v = i < N_GPR_EDGES ? GPR_EDGES[(i / 3) % N_GPR_EDGES] : next_u64();
+        uint64_t pre = 0x202ULL | ((i & 1U) ? FLAGS_ALL : 0ULL);
+        uint64_t a_orig, a_repl, f_orig, f_repl;
+        __asm__ volatile(
+            "push %[pre]\n\tpopfq\n\t"
+            "mov %[r10], %%r10\n\t"
+            "mov %[rcx], %%rcx\n\t"
+            "mov %%rcx, %%r11\n\t"
+            "lea (%%r10, %%r11, 4), %%rax\n\t"
+            "mov %%rax, %[ao]\n\t"
+            "pushfq\n\tpop %[fo]\n\t"
+            : [ao] "=r"(a_orig), [fo] "=r"(f_orig)
+            : [r10] "r"(r10_v), [rcx] "r"(rcx_v), [pre] "r"(pre)
+            : "rax", "rcx", "r10", "r11", "cc");
+        __asm__ volatile(
+            "push %[pre]\n\tpopfq\n\t"
+            "mov %[r10], %%r10\n\t"
+            "mov %[rcx], %%rcx\n\t"
+            "lea (%%r10, %%rcx, 4), %%rax\n\t"
+            "mov %%rax, %[ar]\n\t"
+            "pushfq\n\tpop %[fr]\n\t"
+            : [ar] "=r"(a_repl), [fr] "=r"(f_repl)
+            : [r10] "r"(r10_v), [rcx] "r"(rcx_v), [pre] "r"(pre)
+            : "rax", "rcx", "r10", "cc");
+        if (a_orig != a_repl || (f_orig & FLAGS_ALL) != (f_repl & FLAGS_ALL)) {
+            fprintf(stderr, "FAIL lea_copy_prop case=%u\n", i);
+            return 1;
+        }
+        ++matches;
+    }
+    printf("[PASS] lea_copy_prop: %u exact 64-bit RAX + RFLAGS matches\n", matches);
+    return 0;
+}
+
 int main(void) {
     if (!cpu_features_ok()) {
         fputs("AVX, AVX2, FMA, and OS YMM state support required\n", stderr);
@@ -533,7 +765,11 @@ int main(void) {
     if (test_redundant_test()) return 1;
     if (test_memory_load_fold()) return 1;
     if (test_fma_strict_diff()) return 1;
-    puts("verify_diff: ALL 9 FAMILIES PASSED (100% match + all negative controls passed)");
+    if (test_redundant_load_store_ymm()) return 1;
+    if (test_interleaved_fma()) return 1;
+    if (test_vmovups_vsubps_mem_fold_unaligned()) return 1;
+    if (test_lea_copy_prop()) return 1;
+    puts("verify_diff: ALL 13 FAMILIES PASSED (100% match + all negative controls passed)");
     return 0;
 }
 """
