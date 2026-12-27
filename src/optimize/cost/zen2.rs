@@ -7,8 +7,8 @@
 //! SSE<->AVX transition penalties, critical-path DAG latency, and reciprocal throughput.
 
 use iced_x86::{
-    Code, EncodingKind, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
+    Code, Encoder, EncodingKind, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 
 use crate::optimize::model::{Zen2Cost, Zen2CostDelta};
@@ -28,6 +28,8 @@ struct InsnCost {
     uops: f64,
     latency: f64,
     alu: f64,
+    int_mul: f64,
+    complex_lea: f64,
     agu_load: f64,
     agu_store: f64,
     fpu_mul: f64,
@@ -45,6 +47,8 @@ impl Default for InsnCost {
             uops: 1.0,
             latency: 1.0,
             alu: 0.0,
+            int_mul: 0.0,
+            complex_lea: 0.0,
             agu_load: 0.0,
             agu_store: 0.0,
             fpu_mul: 0.0,
@@ -706,7 +710,8 @@ fn classify_insn(
                 fpu_other: if has_load || has_store { 0.0 } else { 1.0 },
                 ..InsnCost::default()
             },
-            // LEA: simple base+disp / base+index is 1c ALU; scaled/3-component is 2c ALU.
+            // LEA: simple base+disp / base+index is 1 uop, 1c lat, 4/cyc on Zen 2 ALUs;
+            // scaled or 3-component forms are 1 uop, 2c lat, 2/cyc (AGU -> ALU2/ALU3).
             Mnemonic::Lea => {
                 let has_base = insn.memory_base() != Register::None;
                 let has_index = insn.memory_index() != Register::None;
@@ -715,18 +720,20 @@ fn classify_insn(
                 let complex = has_base && has_index && (scaled || has_disp);
                 InsnCost {
                     mops: 1.0,
-                    uops: if complex { 2.0 } else { 1.0 },
+                    uops: 1.0,
                     latency: if complex { 2.0 } else { 1.0 },
-                    alu: if complex { 2.0 } else { 1.0 },
+                    alu: 1.0,
+                    complex_lea: if complex { 1.0 } else { 0.0 },
                     ..InsnCost::default()
                 }
             }
-            // Integer multiply: lat 3.
+            // Integer multiply: Zen 2 ALU1 multiplier, 1 uop, lat 3, rtp 1.0.
             Mnemonic::Imul | Mnemonic::Mul => InsnCost {
                 mops: 1.0,
                 uops: 1.0 + agu_load,
                 latency: 3.0 + load_lat,
                 alu: 1.0,
+                int_mul: 1.0,
                 agu_load,
                 agu_store,
                 ..InsnCost::default()
@@ -812,14 +819,65 @@ fn classify_insn(
     (cost, has_load, has_store)
 }
 
+fn encode_single_len_at(enc: &mut Encoder, insn: &Instruction, ip: u64) -> Option<u32> {
+    let res = enc.encode(insn, ip);
+    let mut buf = enc.take_buffer();
+    buf.clear();
+    enc.set_buffer(buf);
+    res.ok().filter(|&n| n > 0).map(|n| n as u32)
+}
+
+/// Return the encoded byte length of `insn`.
+///
+/// Decoded instructions already carry a non-zero `len()`. Synthetic instructions
+/// constructed via `Instruction::with*` have `len() == 0`, so encode them with
+/// `iced_x86::Encoder` instead of silently reporting 0 bytes.
+fn effective_insn_len(insn: &Instruction, encoder: &mut Option<Encoder>) -> u32 {
+    let raw_len = insn.len();
+    if raw_len > 0 {
+        return raw_len as u32;
+    }
+    if insn.is_invalid() {
+        return 0;
+    }
+
+    let enc = encoder.get_or_insert_with(|| Encoder::new(64));
+    if let Some(len) = encode_single_len_at(enc, insn, insn.ip()) {
+        return len;
+    }
+
+    // Retry relative branches and RIP-relative operands at their target address
+    // when a synthetic instruction carries a placeholder `ip() == 0`.
+    if insn.flow_control() != FlowControl::Next
+        && let Some(len) = encode_single_len_at(enc, insn, insn.near_branch_target())
+    {
+        return len;
+    }
+    if insn.is_ip_rel_memory_operand()
+        && let Some(len) = encode_single_len_at(enc, insn, insn.ip_rel_memory_address())
+    {
+        return len;
+    }
+
+    // Never silently return 0 bytes for a non-invalid instruction.
+    match insn.encoding() {
+        EncodingKind::EVEX | EncodingKind::MVEX => 6,
+        EncodingKind::VEX | EncodingKind::XOP => 4,
+        _ => 3,
+    }
+}
+
 /// Estimate the AMD Zen 2 microarchitectural execution cost of a linear instruction sequence.
 pub fn estimate_sequence(insns: &[Instruction]) -> Zen2Cost {
     let mut info_factory = InstructionInfoFactory::new();
+    let mut encoder: Option<Encoder> = None;
 
     let mut total_bytes: u32 = 0;
     let mut total_mops: f64 = 0.0;
     let mut total_uops: f64 = 0.0;
     let mut alu_pressure: f64 = 0.0;
+    let mut int_mul_pressure: f64 = 0.0;
+    let mut complex_lea_pressure: f64 = 0.0;
     let mut agu_load_pressure: f64 = 0.0;
     let mut agu_store_pressure: f64 = 0.0;
     let mut fpu_mul_pressure: f64 = 0.0;
@@ -841,7 +899,7 @@ pub fn estimate_sequence(insns: &[Instruction]) -> Zen2Cost {
 
     for insn in insns {
         let m = insn.mnemonic();
-        let len = insn.len() as u32;
+        let len = effective_insn_len(insn, &mut encoder);
         total_bytes = total_bytes.saturating_add(len);
 
         // SSE <-> AVX transition check (dirty upper YMM followed by legacy SSE).
@@ -869,6 +927,8 @@ pub fn estimate_sequence(insns: &[Instruction]) -> Zen2Cost {
         total_mops += cost.mops;
         total_uops += cost.uops;
         alu_pressure += cost.alu;
+        int_mul_pressure += cost.int_mul;
+        complex_lea_pressure += cost.complex_lea;
         agu_load_pressure += cost.agu_load;
         agu_store_pressure += cost.agu_store;
         fpu_mul_pressure += cost.fpu_mul;
@@ -970,6 +1030,8 @@ pub fn estimate_sequence(insns: &[Instruction]) -> Zen2Cost {
     rthroughput = rthroughput.max(total_mops / 4.0);
     rthroughput = rthroughput.max(f64::from(total_bytes) / 32.0);
     rthroughput = rthroughput.max(alu_pressure / 4.0);
+    rthroughput = rthroughput.max(int_mul_pressure / 1.0);
+    rthroughput = rthroughput.max(complex_lea_pressure / 2.0);
     rthroughput = rthroughput.max(agu_load_pressure / 2.0);
     rthroughput = rthroughput.max(agu_store_pressure / 1.0);
     rthroughput = rthroughput.max(agu_pressure / 3.0);
@@ -1065,7 +1127,7 @@ pub fn zen2_profitable(delta: &Zen2CostDelta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced_x86::{Decoder, DecoderOptions, Encoder};
+    use iced_x86::{Decoder, DecoderOptions, MemoryOperand};
 
     fn encode_all(insns: &[Instruction]) -> Vec<Instruction> {
         let mut encoder = Encoder::new(64);
@@ -1197,6 +1259,72 @@ mod tests {
         assert_eq!(delta.before.critical_path_cycles, 7.0); // 4 (mul) + 3 (add)
         assert_eq!(delta.after.critical_path_cycles, 5.0); // 5 (fma)
         assert!(delta.after.mops < delta.before.mops);
+        assert!(zen2_profitable(&delta));
+    }
+
+    #[test]
+    fn unencoded_sse_to_vex_single_reports_exact_bytes() {
+        let before = encode_all(&[Instruction::with2(
+            Code::Mulsd_xmm_xmmm64,
+            Register::XMM0,
+            Register::XMM7,
+        )
+        .unwrap()]);
+        let unencoded_after = [Instruction::with3(
+            Code::VEX_Vmulsd_xmm_xmm_xmmm64,
+            Register::XMM0,
+            Register::XMM0,
+            Register::XMM7,
+        )
+        .unwrap()];
+        assert_eq!(unencoded_after[0].len(), 0);
+        let delta = compare_sequences(&before, &unencoded_after);
+        assert_eq!(delta.before.bytes, 4);
+        assert_eq!(delta.after.bytes, 4);
+        assert!(!is_pareto_better(&delta.before, &delta.after));
+        assert!(!zen2_profitable(&delta));
+    }
+
+    #[test]
+    fn unencoded_valid_insns_and_branches_never_report_zero_bytes() {
+        let add = Instruction::with2(Code::Add_rm64_r64, Register::RAX, Register::RCX).unwrap();
+        let mov = Instruction::with2(Code::Mov_r64_imm64, Register::RAX, 0u64).unwrap();
+        let je = Instruction::with_branch(Code::Je_rel8_64, 0x1020).unwrap();
+        assert_eq!(add.len(), 0);
+        assert_eq!(mov.len(), 0);
+        assert_eq!(je.len(), 0);
+        assert_eq!(estimate_sequence(&[add]).bytes, 3);
+        assert_eq!(estimate_sequence(&[mov]).bytes, 10);
+        assert_eq!(estimate_sequence(&[je]).bytes, 2);
+        assert_eq!(estimate_sequence(&[Instruction::default()]).bytes, 0);
+    }
+
+    #[test]
+    fn imul_const_to_scaled_lea_is_profitable_on_zen2() {
+        let before = encode_all(&[Instruction::with3(
+            Code::Imul_r64_rm64_imm8,
+            Register::RAX,
+            Register::RCX,
+            5i32,
+        )
+        .unwrap()]);
+        let after = [Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RAX,
+            MemoryOperand::with_base_index_scale(Register::RCX, Register::RCX, 4),
+        )
+        .unwrap()];
+        assert_eq!(after[0].len(), 0);
+        let delta = compare_sequences(&before, &after);
+        assert_eq!(delta.before.bytes, 4);
+        assert_eq!(delta.after.bytes, 4);
+        assert_eq!(delta.before.uops, 1.0);
+        assert_eq!(delta.after.uops, 1.0);
+        assert_eq!(delta.before.critical_path_cycles, 3.0);
+        assert_eq!(delta.after.critical_path_cycles, 2.0);
+        assert_eq!(delta.before.rthroughput, 1.0);
+        assert_eq!(delta.after.rthroughput, 0.5);
+        assert!(is_pareto_better(&delta.before, &delta.after));
         assert!(zen2_profitable(&delta));
     }
 }
