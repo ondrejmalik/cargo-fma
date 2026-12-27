@@ -184,10 +184,16 @@ pub struct RegAccess {
     pub lane_mask: u8,
     pub zero_extends_gpr64: bool,
     pub simd_behavior: SimdLaneBehavior,
+    pub is_cond_write: bool,
 }
 
 impl RegAccess {
-    fn from_iced(reg: Register, access: OpAccess, simd_behavior: SimdLaneBehavior) -> Self {
+    fn from_iced(
+        reg: Register,
+        access: OpAccess,
+        simd_behavior: SimdLaneBehavior,
+        is_cond_write: bool,
+    ) -> Self {
         let (byte_mask, zero_extends_gpr64) = match gpr_info(reg) {
             Some((_, mask, zext)) => (mask, zext),
             None => (0, false),
@@ -200,6 +206,7 @@ impl RegAccess {
             lane_mask,
             zero_extends_gpr64,
             simd_behavior,
+            is_cond_write,
         }
     }
 }
@@ -275,6 +282,7 @@ impl MachineInsn {
         let mut implicit_reads = Vec::new();
         let mut implicit_writes = Vec::new();
 
+        let cond_write_instr = is_cond_write_instr(&instr);
         let op_count = instr.op_count();
         for op_idx in 0..op_count {
             if instr.op_kind(op_idx) != OpKind::Register {
@@ -287,7 +295,11 @@ impl MachineInsn {
             } else {
                 SimdLaneBehavior::None
             };
-            let ra = RegAccess::from_iced(reg, access, behavior);
+            let is_cond_write = access_writes(access)
+                && (access_is_cond_write(access)
+                    || cond_write_instr
+                    || is_partial_xchg(&instr, reg));
+            let ra = RegAccess::from_iced(reg, access, behavior, is_cond_write);
             if access_reads(access) {
                 explicit_reads.push(ra);
             }
@@ -305,15 +317,20 @@ impl MachineInsn {
             if access_reads(access) && !explicit_reads.iter().any(|r| r.reg == reg) {
                 implicit_reads.push(RegAccess::from_iced(
                     reg,
-                    OpAccess::Read,
+                    access,
                     SimdLaneBehavior::None,
+                    false,
                 ));
             }
             if access_writes(access) && !explicit_writes.iter().any(|w| w.reg == reg) {
+                let is_cond_write = access_is_cond_write(access)
+                    || cond_write_instr
+                    || is_partial_xchg(&instr, reg);
                 implicit_writes.push(RegAccess::from_iced(
                     reg,
-                    OpAccess::Write,
+                    access,
                     SimdLaneBehavior::None,
+                    is_cond_write,
                 ));
             }
         }
@@ -429,6 +446,58 @@ const fn access_writes(access: OpAccess) -> bool {
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
+}
+
+const fn access_is_cond_write(access: OpAccess) -> bool {
+    matches!(access, OpAccess::CondWrite | OpAccess::ReadCondWrite)
+}
+
+fn is_cond_write_instr(instr: &Instruction) -> bool {
+    if instr.op_mask() != Register::None {
+        return true;
+    }
+    matches!(
+        instr.mnemonic(),
+        Mnemonic::Cmova
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmovbe
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovge
+            | Mnemonic::Cmovl
+            | Mnemonic::Cmovle
+            | Mnemonic::Cmovne
+            | Mnemonic::Cmovno
+            | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns
+            | Mnemonic::Cmovo
+            | Mnemonic::Cmovp
+            | Mnemonic::Cmovs
+            | Mnemonic::Fcmovb
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovnu
+            | Mnemonic::Fcmovu
+            | Mnemonic::Cmpxchg
+            | Mnemonic::Cmpxchg8b
+            | Mnemonic::Cmpxchg16b
+            | Mnemonic::Maskmovq
+            | Mnemonic::Maskmovdqu
+            | Mnemonic::Vmaskmovdqu
+            | Mnemonic::Vmaskmovps
+            | Mnemonic::Vmaskmovpd
+            | Mnemonic::Vpmaskmovd
+            | Mnemonic::Vpmaskmovq
+    )
+}
+
+fn is_partial_xchg(instr: &Instruction, reg: Register) -> bool {
+    instr.mnemonic() == Mnemonic::Xchg
+        && gpr_info(reg).is_some_and(|(_, mask, zext)| mask != BYTE_MASK_64 && !zext)
 }
 
 fn scalar_fp_lane_mask(mn: Mnemonic) -> Option<u8> {
@@ -598,6 +667,9 @@ fn classify_simd_lane_behavior(instr: &Instruction) -> SimdLaneBehavior {
 }
 
 fn detect_zero_idiom(instr: &Instruction) -> bool {
+    if instr.op_mask() != Register::None {
+        return false;
+    }
     let mn = instr.mnemonic();
     let ops = instr.op_count();
     if ops == 2 && instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register {
@@ -1102,5 +1174,33 @@ mod tests {
         let dag = BlockDag::build(&insns);
         assert!(!dag.has_edge(0, 1, DepKind::Waw));
         assert!(!dag.has_edge(0, 1, DepKind::Raw));
+    }
+
+    #[test]
+    fn conditional_writes_are_marked_is_cond_write() {
+        // cmovne rbx, r9 (49 0f 45 d9)
+        // cmpxchg [rcx], edx (0f b1 11)
+        // xchg al, bl (86 d8)
+        // mov rax, rbx (48 89 d8)
+        // vpxord xmm0 {k1}, xmm0, xmm0 (62 f1 7d 09 ef c0)
+        let code = [
+            0x49, 0x0f, 0x45, 0xd9, // cmovne rbx, r9
+            0x0f, 0xb1, 0x11, // cmpxchg [rcx], edx
+            0x86, 0xd8, // xchg al, bl
+            0x48, 0x89, 0xd8, // mov rax, rbx
+            0x62, 0xf1, 0x7d, 0x09, 0xef, 0xc0, // vpxord xmm0{k1}, xmm0, xmm0
+        ];
+        let insns = decode_block(&code, 0x1000);
+        assert!(
+            insns[0]
+                .explicit_writes
+                .iter()
+                .any(|w| w.reg == Register::RBX && w.is_cond_write)
+        );
+        assert!(insns[1].all_writes().all(|w| w.is_cond_write));
+        assert!(insns[2].explicit_writes.iter().all(|w| w.is_cond_write));
+        assert!(insns[3].explicit_writes.iter().all(|w| !w.is_cond_write));
+        assert!(insns[4].explicit_writes.iter().all(|w| w.is_cond_write));
+        assert!(!insns[4].is_zero_idiom);
     }
 }

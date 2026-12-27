@@ -262,15 +262,31 @@ pub fn analyze_function_liveness(
     let mut blocks = vec![BlockLiveness::default(); num_blocks];
 
     // --- Pass 1: Backward liveness fixed point ---
+    // Cover ALL blocks (not just `rpo()`) so unreachable / jump-table target blocks
+    // propagate exit liveness properly instead of staying `RegState::empty()`.
+    let rpo = cfg.rpo();
+    let mut seen_bwd = vec![false; num_blocks];
+    let mut bwd_order = Vec::with_capacity(num_blocks);
+    for &block_id in rpo.iter().rev() {
+        if block_id < num_blocks && !seen_bwd[block_id] {
+            seen_bwd[block_id] = true;
+            bwd_order.push(block_id);
+        }
+    }
+    for block_id in (0..num_blocks).rev() {
+        if !seen_bwd[block_id] {
+            bwd_order.push(block_id);
+        }
+    }
+
     for block in &cfg.blocks {
         if block.is_return {
             blocks[block.id].live_out = abi_return_live_out(abi);
-        } else if block.has_unknown_cf && block.succs.is_empty() {
+        } else if block.succs.is_empty() || block.has_unknown_cf {
             blocks[block.id].live_out = RegState::all_live();
         }
     }
 
-    let rpo = cfg.rpo();
     let mut changed = true;
     let mut iterations = 0usize;
     let max_iterations = (num_blocks.saturating_mul(16)).max(32);
@@ -279,11 +295,13 @@ pub fn analyze_function_liveness(
         changed = false;
         iterations += 1;
 
-        for &block_id in rpo.iter().rev() {
+        for &block_id in &bwd_order {
             let block = &cfg.blocks[block_id];
             let mut out = if block.is_return {
                 abi_return_live_out(abi)
-            } else if block.has_unknown_cf && block.succs.is_empty() {
+            } else if block.succs.is_empty() {
+                // Treat dead-end non-return blocks (including unreachable/jump-table
+                // or unknown-CF exits) conservatively as all-live.
                 RegState::all_live()
             } else {
                 RegState::empty()
@@ -292,7 +310,7 @@ pub fn analyze_function_liveness(
             for &succ in &block.succs {
                 out.merge_from(&blocks[succ].live_in);
             }
-            if block.has_unknown_cf && !block.succs.is_empty() {
+            if block.has_unknown_cf && !block.is_return {
                 out.merge_from(&RegState::all_live());
             }
 
@@ -408,6 +426,12 @@ fn abi_return_live_out(abi: CallAbi) -> RegState {
 
 /// Backward transfer function for a single instruction.
 pub fn transfer_liveness_backward(state: &mut RegState, insn: &MachineInsn, abi: CallAbi) {
+    if insn.instr.is_invalid() {
+        state.merge_from(&RegState::all_live());
+        state.stack_slots.clear();
+        return;
+    }
+
     if matches!(
         insn.flow_control,
         FlowControl::Call | FlowControl::IndirectCall
@@ -445,7 +469,9 @@ pub fn transfer_liveness_backward(state: &mut RegState, insn: &MachineInsn, abi:
 
     // 3. Handle register zero idioms: they define their dst without reading it.
     if insn.is_zero_idiom {
-        if let Some(dst) = insn.explicit_writes.first() {
+        if let Some(dst) = insn.explicit_writes.first()
+            && !dst.is_cond_write
+        {
             if let Some((idx, _, zext)) = gpr_info(dst.reg)
                 && (idx as usize) < NUM_GPRS
             {
@@ -477,20 +503,30 @@ pub fn transfer_liveness_backward(state: &mut RegState, insn: &MachineInsn, abi:
         }
     }
 
-    // 4. Kill destination writes first.
+    // 4. Kill unconditional destination writes first.
     let mut gpr_sp_bp_written = false;
+    let mut has_cond_write = insn.instr.op_mask() != Register::None;
     for w in insn.all_writes() {
+        if w.is_cond_write {
+            has_cond_write = true;
+        }
         if let Some((idx, mask, zext)) = gpr_info(w.reg)
             && (idx as usize) < NUM_GPRS
         {
             if idx == 4 || idx == 5 {
                 gpr_sp_bp_written = true;
             }
+            if w.is_cond_write {
+                continue;
+            }
             let kill = if zext { BYTE_MASK_64 } else { mask };
             state.gprs[idx as usize] &= !kill;
         } else if let Some((idx, lane_mask)) = vec_info(w.reg)
             && (idx as usize) < NUM_SIMD
         {
+            if w.is_cond_write {
+                continue;
+            }
             let kill_lanes = match w.simd_behavior {
                 SimdLaneBehavior::PreserveUpper { written_lanes, .. } => written_lanes,
                 SimdLaneBehavior::ZeroUpper {
@@ -512,7 +548,7 @@ pub fn transfer_liveness_backward(state: &mut RegState, insn: &MachineInsn, abi:
     } else {
         for mem in &insn.mem_accesses {
             match (mem.dir, mem.stack_slot) {
-                (MemAccessDir::Write, Some(slot)) => {
+                (MemAccessDir::Write, Some(slot)) if !has_cond_write => {
                     let key = StackSlotKey {
                         is_rbp: slot.is_rbp,
                         offset: slot.offset,
@@ -569,24 +605,14 @@ fn simd_read_lanes(insn: &MachineInsn, _reg: Register, default_mask: u8) -> u8 {
 }
 
 fn apply_call_backward(state: &mut RegState, abi: CallAbi) {
-    // Caller-saved registers are killed across a call; ABI arg registers become live.
+    // Be conservative across calls: do NOT kill any register or flag that was
+    // live after the call (CRT helpers such as `__security_check_cookie` and
+    // `__guard_dispatch_icall` can read/preserve registers outside the base
+    // ABI contract). Union in ABI argument registers + RAX and clear stack slots.
     match abi {
         CallAbi::Win64 => {
-            // Kill volatile GPRs: RAX, RCX, RDX, R8..R11.
-            for idx in [0, 1, 2, 8, 9, 10, 11] {
-                state.gprs[idx] = 0;
-            }
-            // Kill volatile XMM0..XMM5 completely; upper lanes of XMM6..XMM15 are volatile.
-            for idx in 0..6 {
-                state.simd[idx] = 0;
-            }
-            for idx in 6..NUM_SIMD {
-                state.simd[idx] &= !LANE_UPPER_ALL;
-            }
-            // Kill flags across call.
-            state.flags = 0;
-            // Conservatively gen integer & FP argument regs.
-            for idx in [1, 2, 8, 9] {
+            // Conservatively gen RAX + integer & FP argument regs.
+            for idx in [0, 1, 2, 8, 9] {
                 state.gprs[idx] = BYTE_MASK_64;
             }
             for idx in 0..4 {
@@ -594,15 +620,8 @@ fn apply_call_backward(state: &mut RegState, abi: CallAbi) {
             }
         }
         CallAbi::SysV => {
-            // Kill volatile GPRs: RAX, RCX, RDX, RSI, RDI, R8..R11.
-            for idx in [0, 1, 2, 6, 7, 8, 9, 10, 11] {
-                state.gprs[idx] = 0;
-            }
-            // All XMM0..XMM15 are volatile.
-            state.simd = [0; NUM_SIMD];
-            state.flags = 0;
-            // Conservatively gen SysV arg regs.
-            for idx in [1, 2, 6, 7, 8, 9] {
+            // Conservatively gen RAX + SysV integer & FP arg regs.
+            for idx in [0, 1, 2, 6, 7, 8, 9] {
                 state.gprs[idx] = BYTE_MASK_64;
             }
             for idx in 0..8 {
@@ -930,5 +949,67 @@ mod tests {
         let alias_code = [0x89, 0x11, 0x8b, 0x44, 0x24, 0x08, 0xc3];
         let (_cfg, _insns, live) = analyze(&alias_code, CallAbi::Win64);
         assert!(!live.blocks[0].live_in.stack_slots.contains(&key));
+    }
+
+    #[test]
+    fn cmovne_does_not_kill_destination_liveness() {
+        // lea rbx, [rip + 0x100]; test r9, r9; cmovne rbx, r9; ret
+        let code = [
+            0x48, 0x8d, 0x1d, 0x00, 0x01, 0x00, 0x00, // lea rbx, [rip+0x100]
+            0x4d, 0x85, 0xc9, // test r9, r9
+            0x49, 0x0f, 0x45, 0xd9, // cmovne rbx, r9
+            0xc3, // ret
+        ];
+        let (cfg, insns, live) = analyze(&code, CallAbi::Win64);
+        let after_lea = live.live_after_insn(&cfg, &insns, 0, 0);
+        let after_test = live.live_after_insn(&cfg, &insns, 0, 1);
+        assert!(after_lea.is_gpr_live(3, BYTE_MASK_64));
+        assert!(after_test.is_gpr_live(3, BYTE_MASK_64));
+    }
+
+    #[test]
+    fn call_keeps_eax_and_live_after_rax_live() {
+        // xor eax, eax; call 0x2000 (rel32 = 0x2000 - 0x1007 = 0x0ff9); ret
+        let code1 = [
+            0x31, 0xc0, // xor eax, eax
+            0xe8, 0xf9, 0x0f, 0x00, 0x00, // call 0x2000
+            0xc3, // ret
+        ];
+        let (cfg1, insns1, live1) = analyze(&code1, CallAbi::Win64);
+        let after_xor = live1.live_after_insn(&cfg1, &insns1, 0, 0);
+        assert!(after_xor.is_gpr_live(0, 0x0F));
+
+        // mov rax, rcx; call 0x2000 (rel32 = 0x2000 - 0x1008 = 0x0ff8); call rax; ret
+        let code2 = [
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0xe8, 0xf8, 0x0f, 0x00, 0x00, // call 0x2000
+            0xff, 0xd0, // call rax
+            0xc3, // ret
+        ];
+        let (cfg2, insns2, live2) = analyze(&code2, CallAbi::Win64);
+        let after_mov = live2.live_after_insn(&cfg2, &insns2, 0, 0);
+        assert!(after_mov.is_gpr_live(0, BYTE_MASK_64));
+    }
+
+    #[test]
+    fn unreachable_jump_table_block_keeps_eax_live_before_ret() {
+        // 0x1000: jmp rax          (block 0, indirect branch, no edge to block 1)
+        // 0x1002: xor eax, eax     (block 1, unreachable from block 0, falls through to block 2)
+        // 0x1004: jmp 0x1006       (explicit block split before ret)
+        // 0x1006: ret              (block 2)
+        let code = [
+            0xff, 0xe0, // jmp rax
+            0x31, 0xc0, // xor eax, eax
+            0xeb, 0x00, // jmp 0x1006
+            0xc3, // ret
+        ];
+        let (cfg, insns, live) = analyze(&code, CallAbi::Win64);
+        assert!(cfg.blocks.len() >= 3);
+        let blk1 = cfg.block_containing_va(0x1002).expect("block 1");
+        assert!(!cfg.rpo().contains(&blk1));
+        assert!(live.blocks[blk1].live_out.is_gpr_live(0, BYTE_MASK_64));
+        let xor_idx = cfg.blocks[blk1].insn_range.start;
+        let after_xor = live.live_after_insn(&cfg, &insns, blk1, xor_idx);
+        assert!(after_xor.is_gpr_live(0, 0x0F));
     }
 }

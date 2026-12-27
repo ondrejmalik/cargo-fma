@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use iced_x86::{FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic};
+use iced_x86::{FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpAccess, Register};
 
 use crate::audit::model::FunctionSpan;
 use crate::optimize::analysis::liveness::{
@@ -33,8 +33,27 @@ pub fn run(
     let fn_rva = span.start_va.saturating_sub(ctx.image.image_base);
     let base = ctx.image.image_base;
 
+    let fn_has_indirect_branch = cfg.blocks.iter().any(|b| b.has_indirect_branch);
     for (block_id, insns) in block_insns.iter().enumerate() {
         if insns.is_empty() || block_id >= cfg.blocks.len() {
+            continue;
+        }
+        let block = &cfg.blocks[block_id];
+        if fn_has_indirect_branch
+            || (block.preds.is_empty() && !block.is_entry)
+            || insns.iter().any(|ins| {
+                ins.instr.is_invalid()
+                    || matches!(
+                        ins.flow_control,
+                        FlowControl::IndirectBranch
+                            | FlowControl::IndirectCall
+                            | FlowControl::Exception
+                            | FlowControl::Interrupt
+                            | FlowControl::XbeginXabortXend
+                    )
+            })
+        {
+            bump(&mut exclusions, ExclusionReason::UnknownControlFlow);
             continue;
         }
         let live_after = compute_live_after_vec(liveness, insns, block_id);
@@ -46,6 +65,11 @@ pub fn run(
                 || cur.is_barrier
                 || cur.may_trap
                 || cur.has_mem_write()
+                || cur.instr.op_mask() != Register::None
+                || cur.all_writes().any(|w| {
+                    w.is_cond_write
+                        || matches!(w.access, OpAccess::CondWrite | OpAccess::ReadCondWrite)
+                })
                 || matches!(
                     cur.instr.mnemonic(),
                     Mnemonic::Nop
@@ -334,5 +358,58 @@ mod tests {
             Instruction::with(Code::Retnq),
         ]);
         assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn preserves_lea_before_cmovne() {
+        let rip_mem = iced_x86::MemoryOperand::with_base_displ(Register::RIP, 0x1100);
+        let (cands, _) = run_on_insns(&[
+            Instruction::with2(Code::Lea_r64_m, Register::RBX, rip_mem).unwrap(),
+            Instruction::with2(Code::Test_rm64_r64, Register::R9, Register::R9).unwrap(),
+            Instruction::with2(Code::Cmovne_r64_rm64, Register::RBX, Register::R9).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands.is_empty(),
+            "expected lea rbx before cmovne to be preserved, got {cands:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_eax_and_rax_across_calls() {
+        let (cands1, _) = run_on_insns(&[
+            Instruction::with2(Code::Xor_rm32_r32, Register::EAX, Register::EAX).unwrap(),
+            Instruction::with_branch(Code::Call_rel32_64, 0x2000).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands1.is_empty(),
+            "expected xor eax, eax before call to be preserved, got {cands1:?}"
+        );
+
+        let (cands2, _) = run_on_insns(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, Register::RCX).unwrap(),
+            Instruction::with_branch(Code::Call_rel32_64, 0x2000).unwrap(),
+            Instruction::with1(Code::Call_rm64, Register::RAX).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands2.is_empty(),
+            "expected mov rax, rcx before call/call rax to be preserved, got {cands2:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_unreachable_jump_table_block_xor_eax_before_ret() {
+        let (cands, excl) = run_on_insns(&[
+            Instruction::with1(Code::Jmp_rm64, Register::RAX).unwrap(),
+            Instruction::with2(Code::Xor_rm32_r32, Register::EAX, Register::EAX).unwrap(),
+            Instruction::with(Code::Retnq),
+        ]);
+        assert!(
+            cands.is_empty(),
+            "expected xor eax, eax in unreachable/jump-table block to be preserved, got {cands:?}"
+        );
+        assert!(excl.contains_key(ExclusionReason::UnknownControlFlow.as_str()));
     }
 }
