@@ -205,6 +205,92 @@ impl Expr {
             (Expr::Const64(a), Expr::Const64(b)) => Expr::Const64(a.wrapping_add(b) & mask),
             (Expr::Const64(0), r) => apply_width(r, width),
             (l, Expr::Const64(0)) => apply_width(l, width),
+            // Associative constant folding: (x + c1) + c2 -> x + (c1 + c2) at matching width.
+            (
+                Expr::Alu {
+                    op: AluOp::Add,
+                    width: inner_w,
+                    lhs: il,
+                    rhs: ir,
+                },
+                Expr::Const64(c2),
+            ) if inner_w == width => match (*il, *ir) {
+                (Expr::Const64(c1), other) | (other, Expr::Const64(c1)) => {
+                    Expr::simplify_add(other, Expr::Const64(c1.wrapping_add(c2) & mask), width)
+                }
+                (il, ir) => Expr::Alu {
+                    op: AluOp::Add,
+                    width,
+                    lhs: Box::new(Expr::Alu {
+                        op: AluOp::Add,
+                        width,
+                        lhs: Box::new(il),
+                        rhs: Box::new(ir),
+                    }),
+                    rhs: Box::new(Expr::Const64(c2 & mask)),
+                },
+            },
+            (
+                Expr::Const64(c2),
+                Expr::Alu {
+                    op: AluOp::Add,
+                    width: inner_w,
+                    lhs: il,
+                    rhs: ir,
+                },
+            ) if inner_w == width => match (*il, *ir) {
+                (Expr::Const64(c1), other) | (other, Expr::Const64(c1)) => {
+                    Expr::simplify_add(other, Expr::Const64(c1.wrapping_add(c2) & mask), width)
+                }
+                (il, ir) => Expr::Alu {
+                    op: AluOp::Add,
+                    width,
+                    lhs: Box::new(Expr::Const64(c2 & mask)),
+                    rhs: Box::new(Expr::Alu {
+                        op: AluOp::Add,
+                        width,
+                        lhs: Box::new(il),
+                        rhs: Box::new(ir),
+                    }),
+                },
+            },
+            // At 32-bit width, `zext32(x + c1) + c2 == (x + (c1 + c2)) mod 2^32`.
+            (Expr::ZeroExt32(inner), Expr::Const64(c2)) if width == 32 => {
+                if let Expr::Alu {
+                    op: AluOp::Add,
+                    width: 32,
+                    lhs: il,
+                    rhs: ir,
+                } = *inner
+                {
+                    match (*il, *ir) {
+                        (Expr::Const64(c1), other) | (other, Expr::Const64(c1)) => {
+                            Expr::simplify_add(other, Expr::Const64(c1.wrapping_add(c2) & mask), 32)
+                        }
+                        (il, ir) => Expr::Alu {
+                            op: AluOp::Add,
+                            width: 32,
+                            lhs: Box::new(Expr::ZeroExt32(Box::new(Expr::Alu {
+                                op: AluOp::Add,
+                                width: 32,
+                                lhs: Box::new(il),
+                                rhs: Box::new(ir),
+                            }))),
+                            rhs: Box::new(Expr::Const64(c2 & mask)),
+                        },
+                    }
+                } else {
+                    Expr::Alu {
+                        op: AluOp::Add,
+                        width: 32,
+                        lhs: Box::new(Expr::ZeroExt32(inner)),
+                        rhs: Box::new(Expr::Const64(c2 & mask)),
+                    }
+                }
+            }
+            (Expr::Const64(c2), Expr::ZeroExt32(inner)) if width == 32 => {
+                Expr::simplify_add(Expr::ZeroExt32(inner), Expr::Const64(c2), 32)
+            }
             // Normalize `x + (x << k)` -> `x * (1 + (1 << k))` for k in 1, 2, 3 (matches imul 3/5/9).
             (
                 l,
@@ -513,12 +599,7 @@ impl SymState {
         let mut acc: Option<Expr> = None;
         if insn.memory_base() != Register::None {
             if insn.is_ip_rel_memory_operand() {
-                let target = if insn.memory_base() == Register::EIP {
-                    u64::from(insn.next_ip32())
-                } else {
-                    insn.next_ip()
-                };
-                return Expr::Const64(target);
+                return Expr::Const64(insn.ip_rel_memory_address());
             }
             let (base, bw) = self.read_gpr(insn.memory_base());
             acc = Some(apply_width(base, bw));
@@ -915,6 +996,65 @@ impl SymState {
         ];
     }
 
+    fn step_vmov_scalar(&mut self, insn: &Instruction, is_f64: bool, rdata_zero_verified: bool) {
+        if insn.op0_kind() != OpKind::Register || insn.op0_register().is_ymm() {
+            self.unsupported = Some(format!(
+                "unsupported scalar vmov operands: {:?}",
+                insn.code()
+            ));
+            return;
+        }
+        let dst = insn.op0_register().number();
+        let mut out: [Expr; 8] = std::array::from_fn(|_| Expr::Const64(0));
+        if insn.op_count() == 3
+            && insn.op1_kind() == OpKind::Register
+            && insn.op2_kind() == OpKind::Register
+        {
+            // Intel SDM: VMOVSS/VMOVSD xmm1, xmm2, xmm3 merges low 32/64 bits from src2
+            // with upper low-128 bits from src1, and zeros [255:128].
+            let src1 = self.simd[insn.op1_register().number()].clone();
+            let src2 = self.simd[insn.op2_register().number()].clone();
+            let scalar_lanes = if is_f64 { 2 } else { 1 };
+            for l in 0..scalar_lanes {
+                out[l] = src2[l].clone();
+            }
+            for l in scalar_lanes..4 {
+                out[l] = src1[l].clone();
+            }
+            self.simd[dst] = out;
+            return;
+        }
+        if insn.op_count() == 2 && insn.op1_kind() == OpKind::Memory {
+            // Intel SDM: VMOVSS xmm1, m32 / VMOVSD xmm1, m64 zero-extends to 256 bits.
+            if insn.is_ip_rel_memory_operand() && rdata_zero_verified {
+                self.simd[dst] = out;
+                return;
+            }
+            let addr = self.mem_addr_expr(insn);
+            let seg = insn.segment_prefix() as u8;
+            let size = if is_f64 { 8 } else { 4 };
+            self.mem_effects.push(MemEffect {
+                is_write: false,
+                addr: addr.clone(),
+                size,
+                seg,
+                aligned_required: false,
+                value: None,
+            });
+            out[0] = self.read_mem_symbolic(&addr, 4, seg);
+            if is_f64 {
+                let hi_addr = Expr::simplify_add(addr, Expr::Const64(4), 64);
+                out[1] = self.read_mem_symbolic(&hi_addr, 4, seg);
+            }
+            self.simd[dst] = out;
+            return;
+        }
+        self.unsupported = Some(format!(
+            "unsupported scalar vmov operands: {:?}",
+            insn.code()
+        ));
+    }
+
     fn step_fma(
         &mut self,
         insn: &Instruction,
@@ -1086,6 +1226,33 @@ impl SymState {
                     self.set_szp_flags(&res, w);
                     return;
                 }
+            }
+            Mnemonic::Inc if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
+                let (lhs, w) = self.read_gpr(insn.op0_register());
+                let one = Expr::Const64(1);
+                let res = Expr::simplify_add(lhs.clone(), one.clone(), w);
+                self.write_gpr(insn.op0_register(), res.clone());
+                // Intel SDM: INC preserves CF; updates OF, SF, ZF, AF, PF.
+                self.flags[2] = FlagExpr::AuxAdd(lhs.clone(), one.clone());
+                self.flags[5] = FlagExpr::OverflowAdd(lhs, one, w);
+                self.set_szp_flags(&res, w);
+                return;
+            }
+            Mnemonic::Dec if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
+                let (lhs, w) = self.read_gpr(insn.op0_register());
+                let one = Expr::Const64(1);
+                let res = Expr::Alu {
+                    op: AluOp::Sub,
+                    width: w,
+                    lhs: Box::new(lhs.clone()),
+                    rhs: Box::new(one.clone()),
+                };
+                self.write_gpr(insn.op0_register(), res.clone());
+                // Intel SDM: DEC preserves CF; updates OF, SF, ZF, AF, PF.
+                self.flags[2] = FlagExpr::AuxSub(lhs.clone(), one.clone());
+                self.flags[5] = FlagExpr::OverflowSub(lhs, one, w);
+                self.set_szp_flags(&res, w);
+                return;
             }
             Mnemonic::And if insn.op_count() == 2 && insn.op0_kind() == OpKind::Register => {
                 let (lhs, w) = self.read_gpr(insn.op0_register());
@@ -1284,6 +1451,26 @@ impl SymState {
             }
             Mnemonic::Vmovhlps if is_vex && insn.code() == Code::VEX_Vmovhlps_xmm_xmm_xmm => {
                 self.step_vmovhlps(insn);
+                return;
+            }
+            Mnemonic::Vmovss
+                if is_vex
+                    && matches!(
+                        insn.code(),
+                        Code::VEX_Vmovss_xmm_xmm_xmm | Code::VEX_Vmovss_xmm_m32
+                    ) =>
+            {
+                self.step_vmov_scalar(insn, false, rdata_zero_verified);
+                return;
+            }
+            Mnemonic::Vmovsd
+                if is_vex
+                    && matches!(
+                        insn.code(),
+                        Code::VEX_Vmovsd_xmm_xmm_xmm | Code::VEX_Vmovsd_xmm_m64
+                    ) =>
+            {
+                self.step_vmov_scalar(insn, true, rdata_zero_verified);
                 return;
             }
             Mnemonic::Vaddss => {
@@ -1634,8 +1821,68 @@ fn sub64_pair(pair: &ExprPair64) -> Option<(&ExprPair64, &ExprPair64)> {
     }
 }
 
-fn expr_equal_with_mode(a: &Expr, b: &Expr, mode: OptMode) -> bool {
+fn expr_eq_exact(a: &Expr, b: &Expr) -> bool {
     if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Expr::ZeroExt32(x), Expr::ZeroExt32(y)) => expr_eq_exact(x, y),
+        (
+            Expr::MergeLow {
+                old: o1,
+                new_val: n1,
+                bit_offset: b1,
+                width: w1,
+            },
+            Expr::MergeLow {
+                old: o2,
+                new_val: n2,
+                bit_offset: b2,
+                width: w2,
+            },
+        ) => b1 == b2 && w1 == w2 && expr_eq_exact(o1, o2) && expr_eq_exact(n1, n2),
+        (
+            Expr::InitMem {
+                addr: a1,
+                size: s1,
+                seg: g1,
+            },
+            Expr::InitMem {
+                addr: a2,
+                size: s2,
+                seg: g2,
+            },
+        ) => s1 == s2 && g1 == g2 && expr_eq_exact(a1, a2),
+        (
+            Expr::Alu {
+                op: op1,
+                width: w1,
+                lhs: l1,
+                rhs: r1,
+            },
+            Expr::Alu {
+                op: op2,
+                width: w2,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) if op1 == op2 && w1 == w2 => {
+            let same_order = expr_eq_exact(l1, l2) && expr_eq_exact(r1, r2);
+            if matches!(
+                op1,
+                AluOp::Add | AluOp::Mul | AluOp::And | AluOp::Or | AluOp::Xor
+            ) {
+                same_order || (expr_eq_exact(l1, r2) && expr_eq_exact(r1, l2))
+            } else {
+                same_order
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expr_equal_with_mode(a: &Expr, b: &Expr, mode: OptMode) -> bool {
+    if expr_eq_exact(a, b) {
         return true;
     }
     if mode != OptMode::Contract {
@@ -1961,6 +2208,38 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             update_szp(&mut s.flags, res, w);
             write_concrete_gpr(s, insn.op0_register(), res);
         }
+        Mnemonic::Inc if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
+            let (a, w) = read_concrete_gpr(s, insn.op0_register());
+            let mask = width_mask(w);
+            let res = a.wrapping_add(1) & mask;
+            let sign = 1u64 << (w - 1);
+            // Preserve CF; update OF, AF, SF, ZF, PF.
+            s.flags &= !(FLAG_OF | FLAG_AF);
+            if ((!(a ^ 1)) & (a ^ res) & sign) != 0 {
+                s.flags |= FLAG_OF;
+            }
+            if (a ^ 1 ^ res) & 0x10 != 0 {
+                s.flags |= FLAG_AF;
+            }
+            update_szp(&mut s.flags, res, w);
+            write_concrete_gpr(s, insn.op0_register(), res);
+        }
+        Mnemonic::Dec if insn.op_count() == 1 && insn.op0_kind() == OpKind::Register => {
+            let (a, w) = read_concrete_gpr(s, insn.op0_register());
+            let mask = width_mask(w);
+            let res = a.wrapping_sub(1) & mask;
+            let sign = 1u64 << (w - 1);
+            // Preserve CF; update OF, AF, SF, ZF, PF.
+            s.flags &= !(FLAG_OF | FLAG_AF);
+            if ((a ^ 1) & (a ^ res) & sign) != 0 {
+                s.flags |= FLAG_OF;
+            }
+            if (a ^ 1 ^ res) & 0x10 != 0 {
+                s.flags |= FLAG_AF;
+            }
+            update_szp(&mut s.flags, res, w);
+            write_concrete_gpr(s, insn.op0_register(), res);
+        }
         Mnemonic::And if insn.op0_kind() == OpKind::Register => {
             let (a, w) = read_concrete_gpr(s, insn.op0_register());
             let Some((b, _)) = concrete_operand(s, insn, 1) else {
@@ -2192,6 +2471,30 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
             let s2 = s.simd[insn.op2_register().number()];
             s.simd[d] = [s2[2], s2[3], s1[2], s1[3], 0, 0, 0, 0];
         }
+        Mnemonic::Vmovss
+            if is_vex
+                && insn.code() == Code::VEX_Vmovss_xmm_xmm_xmm
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && insn.op2_kind() == OpKind::Register =>
+        {
+            let d = insn.op0_register().number();
+            let s1 = s.simd[insn.op1_register().number()];
+            let s2 = s.simd[insn.op2_register().number()];
+            s.simd[d] = [s2[0], s1[1], s1[2], s1[3], 0, 0, 0, 0];
+        }
+        Mnemonic::Vmovsd
+            if is_vex
+                && insn.code() == Code::VEX_Vmovsd_xmm_xmm_xmm
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && insn.op2_kind() == OpKind::Register =>
+        {
+            let d = insn.op0_register().number();
+            let s1 = s.simd[insn.op1_register().number()];
+            let s2 = s.simd[insn.op2_register().number()];
+            s.simd[d] = [s2[0], s2[1], s1[2], s1[3], 0, 0, 0, 0];
+        }
         _ => s.supported = false,
     }
 }
@@ -2293,6 +2596,87 @@ fn find_concrete_counterexample(
         }
     }
     None
+}
+
+fn split_base_offset(expr: &Expr) -> Option<(&Expr, i128)> {
+    match expr {
+        Expr::InitGpr(_) => Some((expr, 0)),
+        Expr::Alu {
+            op: AluOp::Add,
+            width: 64,
+            lhs,
+            rhs,
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::InitGpr(_), Expr::Const64(d)) => Some((lhs.as_ref(), i128::from(*d as i64))),
+            (Expr::Const64(d), Expr::InitGpr(_)) => Some((rhs.as_ref(), i128::from(*d as i64))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn mem_ranges_disjoint(a: &Expr, sa: u8, b: &Expr, sb: u8) -> bool {
+    const MAX_ABS_OFF: i128 = 1i128 << 40;
+    let (Some((base_a, off_a)), Some((base_b, off_b))) =
+        (split_base_offset(a), split_base_offset(b))
+    else {
+        return false;
+    };
+    if base_a != base_b || off_a.abs() >= MAX_ABS_OFF || off_b.abs() >= MAX_ABS_OFF {
+        return false;
+    }
+    let end_a = off_a + i128::from(sa);
+    let end_b = off_b + i128::from(sb);
+    end_a <= off_b || end_b <= off_a
+}
+
+fn mem_effects_equal(a: &MemEffect, b: &MemEffect) -> bool {
+    a.is_write == b.is_write
+        && a.size == b.size
+        && a.seg == b.seg
+        && a.aligned_required == b.aligned_required
+        && expr_eq_exact(&a.addr, &b.addr)
+        && match (&a.value, &b.value) {
+            (Some(va), Some(vb)) => expr_eq_exact(va, vb),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+/// Drops writes provably overwritten by a later write to the exact same address/segment
+/// with `size >= earlier.size`, provided no potentially aliasing load or branch intervenes.
+fn observable_writes(effects: &[MemEffect]) -> Vec<&MemEffect> {
+    let mut live = Vec::new();
+    for (i, eff) in effects.iter().enumerate() {
+        if !eff.is_write {
+            continue;
+        }
+        let mut overwritten = false;
+        for later in &effects[i + 1..] {
+            if !later.is_write {
+                // Conditional branch markers (size == 0) and any potentially aliasing load
+                // prevent eliminating the earlier store.
+                if later.size == 0
+                    || later.seg != eff.seg
+                    || !mem_ranges_disjoint(&eff.addr, eff.size, &later.addr, later.size)
+                {
+                    break;
+                }
+                continue;
+            }
+            if later.seg == eff.seg
+                && expr_eq_exact(&later.addr, &eff.addr)
+                && later.size >= eff.size
+            {
+                overwritten = true;
+                break;
+            }
+        }
+        if !overwritten {
+            live.push(eff);
+        }
+    }
+    live
 }
 
 // ---------------------------------------------------------------------------
@@ -2405,7 +2789,7 @@ pub fn verify_candidate(
 
     // 1. Live GPR 64-bit exact equivalence (catches 32-bit zero-ext bugs and partial merges).
     for r in 0..16 {
-        if (live_gprs & (1u16 << r)) != 0 && s_orig.gprs[r] != s_repl.gprs[r] {
+        if (live_gprs & (1u16 << r)) != 0 && !expr_eq_exact(&s_orig.gprs[r], &s_repl.gprs[r]) {
             let ce = find_concrete_counterexample(
                 orig,
                 repl,
@@ -2493,10 +2877,15 @@ pub fn verify_candidate(
         }
     }
 
-    // 4. Memory writes & alignment checks.
-    let orig_writes: Vec<_> = s_orig.mem_effects.iter().filter(|e| e.is_write).collect();
-    let repl_writes: Vec<_> = s_repl.mem_effects.iter().filter(|e| e.is_write).collect();
-    if orig_writes != repl_writes {
+    // 4. Memory writes & alignment checks (allowing provably overwritten dead stack stores).
+    let orig_writes = observable_writes(&s_orig.mem_effects);
+    let repl_writes = observable_writes(&s_repl.mem_effects);
+    let writes_match = orig_writes.len() == repl_writes.len()
+        && orig_writes
+            .iter()
+            .zip(repl_writes.iter())
+            .all(|(a, b)| mem_effects_equal(a, b));
+    if !writes_match {
         return ProofEvidence {
             status: VerificationStatus::Counterexample,
             rule_id: rule_id.to_owned(),
@@ -4169,5 +4558,725 @@ mod tests {
         for l in 4..8 {
             assert_eq!(s2.simd[0][l], Expr::Const64(0));
         }
+    }
+
+    #[test]
+    fn commutative_alu_mov_shl_add_to_lea_and_neg_ctrls() {
+        let orig = encode_all(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, Register::RBX).unwrap(),
+            Instruction::with2(Code::Shl_rm64_imm8, Register::RAX, 2i32).unwrap(),
+            Instruction::with2(Code::Add_rm64_r64, Register::RAX, Register::RCX).unwrap(),
+        ]);
+        let repl = encode_all(&[Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RAX,
+            MemoryOperand::with_base_index_scale(Register::RCX, Register::RBX, 4),
+        )
+        .unwrap()]);
+        // Exact match with flags dead.
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "mov_shl_add_to_lea",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+        // Live flags must reject because lea does not update RFLAGS.
+        for flag in [FLAG_CF, FLAG_ZF, FLAG_SF, FLAG_OF, FLAG_PF] {
+            assert_eq!(
+                verify_candidate(
+                    &orig,
+                    &repl,
+                    OptMode::Strict,
+                    "mov_shl_add_to_lea_live_flag",
+                    1,
+                    &[0; 16],
+                    flag,
+                    0,
+                    false
+                )
+                .status,
+                VerificationStatus::Counterexample
+            );
+        }
+        // Wrong op (sub instead of add) and wrong register (rdx vs rcx) must reject.
+        let orig_sub = encode_all(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, Register::RBX).unwrap(),
+            Instruction::with2(Code::Shl_rm64_imm8, Register::RAX, 2i32).unwrap(),
+            Instruction::with2(Code::Sub_rm64_r64, Register::RAX, Register::RCX).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig_sub,
+                &repl,
+                OptMode::Strict,
+                "neg_sub_vs_lea",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+        let orig_rdx = encode_all(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, Register::RBX).unwrap(),
+            Instruction::with2(Code::Shl_rm64_imm8, Register::RAX, 2i32).unwrap(),
+            Instruction::with2(Code::Add_rm64_r64, Register::RAX, Register::RDX).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig_rdx,
+                &repl,
+                OptMode::Strict,
+                "neg_wrong_base_vs_lea",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+        // Non-commutative ops (Sub, Shl) and mismatched widths must NOT equate.
+        let a = Expr::Alu {
+            op: AluOp::Sub,
+            width: 64,
+            lhs: Box::new(Expr::InitGpr(0)),
+            rhs: Box::new(Expr::InitGpr(1)),
+        };
+        let b = Expr::Alu {
+            op: AluOp::Sub,
+            width: 64,
+            lhs: Box::new(Expr::InitGpr(1)),
+            rhs: Box::new(Expr::InitGpr(0)),
+        };
+        assert!(!expr_eq_exact(&a, &b));
+        let w64 = Expr::Alu {
+            op: AluOp::Add,
+            width: 64,
+            lhs: Box::new(Expr::InitGpr(0)),
+            rhs: Box::new(Expr::InitGpr(1)),
+        };
+        let w32 = Expr::Alu {
+            op: AluOp::Add,
+            width: 32,
+            lhs: Box::new(Expr::InitGpr(1)),
+            rhs: Box::new(Expr::InitGpr(0)),
+        };
+        assert!(!expr_eq_exact(&w64, &w32));
+        // Commutative Mul/And/Or/Xor with matching width equate.
+        for op in [AluOp::Add, AluOp::Mul, AluOp::And, AluOp::Or, AluOp::Xor] {
+            let lhs_rhs = Expr::Alu {
+                op: op.clone(),
+                width: 64,
+                lhs: Box::new(Expr::InitGpr(0)),
+                rhs: Box::new(Expr::InitGpr(1)),
+            };
+            let rhs_lhs = Expr::Alu {
+                op,
+                width: 64,
+                lhs: Box::new(Expr::InitGpr(1)),
+                rhs: Box::new(Expr::InitGpr(0)),
+            };
+            assert!(expr_eq_exact(&lhs_rhs, &rhs_lhs));
+        }
+    }
+
+    #[test]
+    fn rip_relative_uses_target_address_not_next_ip() {
+        let mut live_ymm = [0u8; 16];
+        live_ymm[0] = LANE_LOW_128 | LANE_128_256;
+
+        // orig: vmulps ymm0, ymm1, [rip+0x3000]; vaddps ymm0, ymm0, ymm3 (next_ip of mul != fma)
+        let orig = encode_all(&[
+            Instruction::with3(
+                Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                MemoryOperand::with_base_displ(Register::RIP, 0x3000),
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+        ]);
+        // repl: vmovaps ymm0, ymm3; vfmadd231ps ymm0, ymm1, [rip+0x3000] (same target 0x3000, diff next_ip)
+        let repl_same = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                MemoryOperand::with_base_displ(Register::RIP, 0x3000),
+            )
+            .unwrap(),
+        ]);
+        assert_ne!(orig[0].next_ip(), repl_same[1].next_ip());
+        assert_eq!(
+            orig[0].ip_rel_memory_address(),
+            repl_same[1].ip_rel_memory_address()
+        );
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl_same,
+                OptMode::Contract,
+                "fma_rip_rel_same_target",
+                0,
+                &live_ymm,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Different RIP-relative target (0x3020 vs 0x3000) MUST still be rejected!
+        let repl_diff = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                MemoryOperand::with_base_displ(Register::RIP, 0x3020),
+            )
+            .unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl_diff,
+                OptMode::Contract,
+                "fma_rip_rel_diff_target",
+                0,
+                &live_ymm,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        // lea with different next_ip but same resolved target 0x3000 proves!
+        let lea_orig = encode_all(&[Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RAX,
+            MemoryOperand::with_base_displ(Register::RIP, 0x3000),
+        )
+        .unwrap()]);
+        let lea_repl = encode_all(&[
+            Instruction::with(Code::Nopd),
+            Instruction::with2(
+                Code::Lea_r64_m,
+                Register::RAX,
+                MemoryOperand::with_base_displ(Register::RIP, 0x3000),
+            )
+            .unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &lea_orig,
+                &lea_repl,
+                OptMode::Strict,
+                "lea_rip_rel_same_target",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+    }
+
+    #[test]
+    fn associative_const_add_folding_lea_and_neg_ctrls() {
+        // lea rax, [rax + 4]; add rax, 8 -> lea rax, [rax + 12] (flags dead).
+        let orig = encode_all(&[
+            Instruction::with2(
+                Code::Lea_r64_m,
+                Register::RAX,
+                MemoryOperand::with_base_displ(Register::RAX, 4),
+            )
+            .unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RAX, 8i32).unwrap(),
+        ]);
+        let repl = encode_all(&[Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RAX,
+            MemoryOperand::with_base_displ(Register::RAX, 12),
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "lea_add_fold",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+        // Live flags reject add -> lea.
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &repl,
+                OptMode::Strict,
+                "lea_add_fold_live_flags",
+                1,
+                &[0; 16],
+                FLAG_CF,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+        // Wrong folded constant (13 vs 12) rejects.
+        let bad = encode_all(&[Instruction::with2(
+            Code::Lea_r64_m,
+            Register::RAX,
+            MemoryOperand::with_base_displ(Register::RAX, 13),
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig,
+                &bad,
+                OptMode::Strict,
+                "lea_add_fold_bad",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+        // Canceling constants: (x + 8) + (-8) == x.
+        let cancel = encode_all(&[
+            Instruction::with2(
+                Code::Lea_r64_m,
+                Register::RAX,
+                MemoryOperand::with_base_displ(Register::RAX, 8),
+            )
+            .unwrap(),
+            Instruction::with2(Code::Add_rm64_imm8, Register::RAX, -8i32).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &cancel,
+                &[],
+                OptMode::Strict,
+                "lea_add_cancel",
+                1,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+    }
+
+    #[test]
+    fn inc_dec_redundant_test_and_cf_preserved() {
+        let orig_inc = encode_all(&[
+            Instruction::with1(Code::Inc_rm64, Register::RAX).unwrap(),
+            Instruction::with2(Code::Test_rm64_r64, Register::RAX, Register::RAX).unwrap(),
+        ]);
+        let repl_inc = encode_all(&[Instruction::with1(Code::Inc_rm64, Register::RAX).unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_inc,
+                &repl_inc,
+                OptMode::Strict,
+                "redundant_test_after_inc",
+                1,
+                &[0; 16],
+                FLAG_ZF | FLAG_SF | FLAG_PF,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+        for f in [FLAG_CF, FLAG_OF, FLAG_AF] {
+            assert_eq!(
+                verify_candidate(
+                    &orig_inc,
+                    &repl_inc,
+                    OptMode::Strict,
+                    "redundant_test_after_inc_bad_flag",
+                    1,
+                    &[0; 16],
+                    f,
+                    0,
+                    false
+                )
+                .status,
+                VerificationStatus::Counterexample
+            );
+        }
+
+        let orig_dec = encode_all(&[
+            Instruction::with1(Code::Dec_rm64, Register::RAX).unwrap(),
+            Instruction::with2(Code::Test_rm64_r64, Register::RAX, Register::RAX).unwrap(),
+        ]);
+        let repl_dec = encode_all(&[Instruction::with1(Code::Dec_rm64, Register::RAX).unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_dec,
+                &repl_dec,
+                OptMode::Strict,
+                "redundant_test_after_dec",
+                1,
+                &[0; 16],
+                FLAG_ZF | FLAG_SF | FLAG_PF,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+        // INC does not update CF, unlike ADD 1.
+        let add1 =
+            encode_all(&[Instruction::with2(Code::Add_rm64_imm8, Register::RAX, 1i32).unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &add1,
+                &repl_inc,
+                OptMode::Strict,
+                "add1_vs_inc_live_cf",
+                1,
+                &[0; 16],
+                FLAG_CF,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+        assert_eq!(
+            verify_candidate(
+                &add1,
+                &repl_inc,
+                OptMode::Strict,
+                "add1_vs_inc_dead_cf",
+                1,
+                &[0; 16],
+                FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_OF | FLAG_AF,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+    }
+
+    #[test]
+    fn vmovss_vmovsd_load_fold_and_upper_zero() {
+        let mut live_xmm = [0u8; 16];
+        live_xmm[0] = LANE_LOW_128;
+        let mut live_ymm = [0u8; 16];
+        live_ymm[0] = LANE_LOW_128 | LANE_128_256;
+
+        // vmovss load fold: vmovss xmm1, [rax]; vaddss xmm0, xmm2, xmm1 -> vaddss xmm0, xmm2, [rax]
+        let orig_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovss_xmm_m32,
+                Register::XMM1,
+                MemoryOperand::with_base(Register::RAX),
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM2,
+                Register::XMM1,
+            )
+            .unwrap(),
+        ]);
+        let repl_ss = encode_all(&[Instruction::with3(
+            Code::VEX_Vaddss_xmm_xmm_xmmm32,
+            Register::XMM0,
+            Register::XMM2,
+            MemoryOperand::with_base(Register::RAX),
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_ss,
+                &repl_ss,
+                OptMode::Strict,
+                "mem_fold_vmovss",
+                0,
+                &live_ymm,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // vmovsd load fold: vmovsd xmm1, [rax]; vaddsd xmm0, xmm2, xmm1 -> vaddsd xmm0, xmm2, [rax]
+        let orig_sd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovsd_xmm_m64,
+                Register::XMM1,
+                MemoryOperand::with_base(Register::RAX),
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM2,
+                Register::XMM1,
+            )
+            .unwrap(),
+        ]);
+        let repl_sd = encode_all(&[Instruction::with3(
+            Code::VEX_Vaddsd_xmm_xmm_xmmm64,
+            Register::XMM0,
+            Register::XMM2,
+            MemoryOperand::with_base(Register::RAX),
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_sd,
+                &repl_sd,
+                OptMode::Strict,
+                "mem_fold_vmovsd",
+                0,
+                &live_ymm,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // VEX vmovss reg-reg merges lane0 from op2, lanes 1..3 from op1, zeros [255:128].
+        let rr_ss = encode_all(&[Instruction::with3(
+            Code::VEX_Vmovss_xmm_xmm_xmm,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let mut s = SymState::new(0);
+        s.step(&rr_ss[0], false);
+        assert_eq!(s.simd[0][0], Expr::InitSimdLane { reg: 2, lane32: 0 });
+        assert_eq!(s.simd[0][1], Expr::InitSimdLane { reg: 1, lane32: 1 });
+        assert_eq!(s.simd[0][2], Expr::InitSimdLane { reg: 1, lane32: 2 });
+        assert_eq!(s.simd[0][3], Expr::InitSimdLane { reg: 1, lane32: 3 });
+        for l in 4..8 {
+            assert_eq!(s.simd[0][l], Expr::Const64(0));
+        }
+        // Swapped op1/op2 must fail with concrete counterexample.
+        let bad_rr_ss = encode_all(&[Instruction::with3(
+            Code::VEX_Vmovss_xmm_xmm_xmm,
+            Register::XMM0,
+            Register::XMM2,
+            Register::XMM1,
+        )
+        .unwrap()]);
+        let ce = verify_candidate(
+            &rr_ss,
+            &bad_rr_ss,
+            OptMode::Strict,
+            "vmovss_reg_swap",
+            0,
+            &live_xmm,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(ce.status, VerificationStatus::Counterexample);
+        assert!(
+            ce.counterexample
+                .as_deref()
+                .unwrap()
+                .contains("COUNTEREXAMPLE")
+        );
+    }
+
+    #[test]
+    fn dead_stack_store_elimination_and_aliasing_neg_ctrls() {
+        let slot10 = MemoryOperand::with_base_displ(Register::RSP, 0x10);
+        let slot20 = MemoryOperand::with_base_displ(Register::RSP, 0x20);
+
+        // Overwritten identical slot with no intervening load -> Proven.
+        let orig_dead = encode_all(&[
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RAX).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        let repl_dead =
+            encode_all(&[Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_dead,
+                &repl_dead,
+                OptMode::Strict,
+                "dead_stack_store",
+                0,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Intervening load from DISJOINT stack slot [rsp+0x20] -> still Proven!
+        let orig_disjoint = encode_all(&[
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RAX).unwrap(),
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot20).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        let repl_disjoint = encode_all(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot20).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig_disjoint,
+                &repl_disjoint,
+                OptMode::Strict,
+                "dead_stack_store_disjoint_load",
+                1u16 << Register::RCX.number(),
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Intervening load from UNKNOWN base [rdx] -> must REJECT!
+        let orig_alias = encode_all(&[
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RAX).unwrap(),
+            Instruction::with2(
+                Code::Mov_r64_rm64,
+                Register::RCX,
+                MemoryOperand::with_base(Register::RDX),
+            )
+            .unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        let repl_alias = encode_all(&[
+            Instruction::with2(
+                Code::Mov_r64_rm64,
+                Register::RCX,
+                MemoryOperand::with_base(Register::RDX),
+            )
+            .unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig_alias,
+                &repl_alias,
+                OptMode::Strict,
+                "dead_stack_store_may_alias",
+                1u16 << Register::RCX.number(),
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        // Partial overwrite (8B then 4B) -> must REJECT!
+        let orig_partial = encode_all(&[
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RAX).unwrap(),
+            Instruction::with2(Code::Mov_rm32_r32, slot10, Register::EBX).unwrap(),
+        ]);
+        let repl_partial =
+            encode_all(&[Instruction::with2(Code::Mov_rm32_r32, slot10, Register::EBX).unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &orig_partial,
+                &repl_partial,
+                OptMode::Strict,
+                "dead_stack_store_partial",
+                0,
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        // Intervening load from SAME slot [rsp+0x10] -> must REJECT!
+        let orig_same_load = encode_all(&[
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RAX).unwrap(),
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot10).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        let repl_same_load = encode_all(&[
+            Instruction::with2(Code::Mov_r64_rm64, Register::RCX, slot10).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot10, Register::RBX).unwrap(),
+        ]);
+        assert_eq!(
+            verify_candidate(
+                &orig_same_load,
+                &repl_same_load,
+                OptMode::Strict,
+                "dead_stack_store_observed_load",
+                1u16 << Register::RCX.number(),
+                &[0; 16],
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
     }
 }
