@@ -101,6 +101,15 @@ enum AluOp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+struct ExprPair64(Box<Expr>, Box<Expr>);
+
+impl ExprPair64 {
+    fn is_zero(&self) -> bool {
+        self.0.is_zero() && self.1.is_zero()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Expr {
     Const64(u64),
     InitGpr(u8),
@@ -128,12 +137,36 @@ enum Expr {
     },
     /// Bitwise exact FP/integer SIMD scalar 32-bit lane expression.
     FpAdd32(Box<Expr>, Box<Expr>),
+    FpSub32(Box<Expr>, Box<Expr>),
     FpMul32(Box<Expr>, Box<Expr>),
     FpFma32 {
         kind: FmaKind,
         a: Box<Expr>,
         b: Box<Expr>,
         c: Box<Expr>,
+    },
+    /// Bitwise exact FP 64-bit element expression stored as two 32-bit halves (`half = 0 | 1`).
+    FpAdd64 {
+        lhs: ExprPair64,
+        rhs: ExprPair64,
+        half: u8,
+    },
+    FpSub64 {
+        lhs: ExprPair64,
+        rhs: ExprPair64,
+        half: u8,
+    },
+    FpMul64 {
+        lhs: ExprPair64,
+        rhs: ExprPair64,
+        half: u8,
+    },
+    FpFma64 {
+        kind: FmaKind,
+        a: ExprPair64,
+        b: ExprPair64,
+        c: ExprPair64,
+        half: u8,
     },
     /// Whole 128-bit or 32-bit lane tagged with exact 3-op/2-op identity.
     SimdPackedOp {
@@ -633,28 +666,75 @@ impl SymState {
             }
         }
 
-        for l in 0..lane_limit {
-            let expr = match kind {
-                SimdBinKind::Xor if lhs_lanes[l] == rhs_lanes[l] => Expr::Const64(0),
-                SimdBinKind::And if lhs_lanes[l].is_zero() || rhs_lanes[l].is_zero() => {
-                    Expr::Const64(0)
+        if matches!(
+            kind,
+            SimdBinKind::AddPd
+                | SimdBinKind::AddSd
+                | SimdBinKind::SubPd
+                | SimdBinKind::SubSd
+                | SimdBinKind::MulPd
+                | SimdBinKind::MulSd
+        ) {
+            let mut l = 0;
+            while l + 1 < lane_limit {
+                let lhs = ExprPair64(
+                    Box::new(lhs_lanes[l].clone()),
+                    Box::new(lhs_lanes[l + 1].clone()),
+                );
+                let rhs = ExprPair64(
+                    Box::new(rhs_lanes[l].clone()),
+                    Box::new(rhs_lanes[l + 1].clone()),
+                );
+                for half in 0..2u8 {
+                    new_lanes[l + half as usize] = match kind {
+                        SimdBinKind::AddPd | SimdBinKind::AddSd => Expr::FpAdd64 {
+                            lhs: lhs.clone(),
+                            rhs: rhs.clone(),
+                            half,
+                        },
+                        SimdBinKind::SubPd | SimdBinKind::SubSd => Expr::FpSub64 {
+                            lhs: lhs.clone(),
+                            rhs: rhs.clone(),
+                            half,
+                        },
+                        SimdBinKind::MulPd | SimdBinKind::MulSd => Expr::FpMul64 {
+                            lhs: lhs.clone(),
+                            rhs: rhs.clone(),
+                            half,
+                        },
+                        _ => unreachable!(),
+                    };
                 }
-                SimdBinKind::AddPs | SimdBinKind::AddSs => Expr::FpAdd32(
-                    Box::new(lhs_lanes[l].clone()),
-                    Box::new(rhs_lanes[l].clone()),
-                ),
-                SimdBinKind::MulPs | SimdBinKind::MulSs => Expr::FpMul32(
-                    Box::new(lhs_lanes[l].clone()),
-                    Box::new(rhs_lanes[l].clone()),
-                ),
-                _ => Expr::SimdPackedOp {
-                    kind: kind.clone(),
-                    lane32: l as u8,
-                    lhs: Box::new(lhs_lanes[l].clone()),
-                    rhs: Box::new(rhs_lanes[l].clone()),
-                },
-            };
-            new_lanes[l] = expr;
+                l += 2;
+            }
+        } else {
+            for l in 0..lane_limit {
+                let expr = match kind {
+                    SimdBinKind::Xor if lhs_lanes[l] == rhs_lanes[l] => Expr::Const64(0),
+                    SimdBinKind::And if lhs_lanes[l].is_zero() || rhs_lanes[l].is_zero() => {
+                        Expr::Const64(0)
+                    }
+                    SimdBinKind::AddPs | SimdBinKind::AddSs => Expr::FpAdd32(
+                        Box::new(lhs_lanes[l].clone()),
+                        Box::new(rhs_lanes[l].clone()),
+                    ),
+                    SimdBinKind::SubPs | SimdBinKind::SubSs => Expr::FpSub32(
+                        Box::new(lhs_lanes[l].clone()),
+                        Box::new(rhs_lanes[l].clone()),
+                    ),
+                    SimdBinKind::MulPs | SimdBinKind::MulSs => Expr::FpMul32(
+                        Box::new(lhs_lanes[l].clone()),
+                        Box::new(rhs_lanes[l].clone()),
+                    ),
+                    _ => Expr::SimdPackedOp {
+                        kind: kind.clone(),
+                        lane32: l as u8,
+                        lhs: Box::new(lhs_lanes[l].clone()),
+                        rhs: Box::new(rhs_lanes[l].clone()),
+                    },
+                };
+                new_lanes[l] = expr;
+            }
         }
         self.simd[dst] = new_lanes;
     }
@@ -773,13 +853,83 @@ impl SymState {
         self.simd[dst] = out;
     }
 
+    fn step_vmovshdup(&mut self, insn: &Instruction) {
+        if insn.op_count() != 2 || insn.op0_kind() != OpKind::Register {
+            self.unsupported = Some(format!("unsupported vmovshdup operands: {:?}", insn.code()));
+            return;
+        }
+        let dst_reg = insn.op0_register();
+        let dst = dst_reg.number();
+        let is_ymm = dst_reg.is_ymm();
+        let src = self.read_simd_src_lanes(insn, 1, is_ymm);
+        let mut out = self.simd[dst].clone();
+        if !is_ymm {
+            for lane in &mut out[4..8] {
+                *lane = Expr::Const64(0);
+            }
+        }
+        // Per 128-bit lane: duplicate odd 32-bit elements [1, 1, 3, 3].
+        out[0] = src[1].clone();
+        out[1] = src[1].clone();
+        out[2] = src[3].clone();
+        out[3] = src[3].clone();
+        if is_ymm {
+            out[4] = src[5].clone();
+            out[5] = src[5].clone();
+            out[6] = src[7].clone();
+            out[7] = src[7].clone();
+        }
+        self.simd[dst] = out;
+    }
+
+    fn step_vmovhlps(&mut self, insn: &Instruction) {
+        if insn.op_count() != 3
+            || insn.op0_kind() != OpKind::Register
+            || insn.op1_kind() != OpKind::Register
+            || insn.op2_kind() != OpKind::Register
+        {
+            self.unsupported = Some(format!("unsupported vmovhlps operands: {:?}", insn.code()));
+            return;
+        }
+        let dst_reg = insn.op0_register();
+        if dst_reg.is_ymm() {
+            self.unsupported = Some(format!("unexpected ymm vmovhlps: {:?}", insn.code()));
+            return;
+        }
+        let dst = dst_reg.number();
+        // Intel SDM: VMOVHLPS xmm1, xmm2, xmm3
+        //   DEST[63:0]       := SRC2[127:64]  (op2 lanes 2, 3)
+        //   DEST[127:64]     := SRC1[127:64]  (op1 lanes 2, 3)
+        //   DEST[MAXVL-1:128] := 0
+        let src1 = self.simd[insn.op1_register().number()].clone();
+        let src2 = self.simd[insn.op2_register().number()].clone();
+        self.simd[dst] = [
+            src2[2].clone(),
+            src2[3].clone(),
+            src1[2].clone(),
+            src1[3].clone(),
+            Expr::Const64(0),
+            Expr::Const64(0),
+            Expr::Const64(0),
+            Expr::Const64(0),
+        ];
+    }
+
     fn step_fma(
         &mut self,
         insn: &Instruction,
         kind: FmaKind,
         order: (u32, u32, u32),
         is_scalar: bool,
+        is_f64: bool,
     ) {
+        if insn.op_count() != 3
+            || insn.op0_kind() != OpKind::Register
+            || insn.op1_kind() != OpKind::Register
+        {
+            self.unsupported = Some(format!("unsupported fma operands: {:?}", insn.code()));
+            return;
+        }
         self.may_trap_fp = true;
         let dst_reg = insn.op0_register();
         let dst = dst_reg.number();
@@ -792,26 +942,53 @@ impl SymState {
         let a = &ops[order.0 as usize];
         let b = &ops[order.1 as usize];
         let c = &ops[order.2 as usize];
+        // Intel SDM: scalar FMA (ss/sd) preserves op0[127:32] / op0[127:64] and zeros [255:128].
         let mut out = self.simd[dst].clone();
         if !is_ymm {
             for lane in &mut out[4..8] {
                 *lane = Expr::Const64(0);
             }
         }
-        let limit = if is_scalar {
-            1
-        } else if is_ymm {
-            8
-        } else {
-            4
-        };
-        for l in 0..limit {
-            out[l] = Expr::FpFma32 {
-                kind: kind.clone(),
-                a: Box::new(a[l].clone()),
-                b: Box::new(b[l].clone()),
-                c: Box::new(c[l].clone()),
+        if is_f64 {
+            let limit = if is_scalar {
+                2
+            } else if is_ymm {
+                8
+            } else {
+                4
             };
+            let mut l = 0;
+            while l + 1 < limit {
+                let pa = ExprPair64(Box::new(a[l].clone()), Box::new(a[l + 1].clone()));
+                let pb = ExprPair64(Box::new(b[l].clone()), Box::new(b[l + 1].clone()));
+                let pc = ExprPair64(Box::new(c[l].clone()), Box::new(c[l + 1].clone()));
+                for half in 0..2u8 {
+                    out[l + half as usize] = Expr::FpFma64 {
+                        kind: kind.clone(),
+                        a: pa.clone(),
+                        b: pb.clone(),
+                        c: pc.clone(),
+                        half,
+                    };
+                }
+                l += 2;
+            }
+        } else {
+            let limit = if is_scalar {
+                1
+            } else if is_ymm {
+                8
+            } else {
+                4
+            };
+            for l in 0..limit {
+                out[l] = Expr::FpFma32 {
+                    kind: kind.clone(),
+                    a: Box::new(a[l].clone()),
+                    b: Box::new(b[l].clone()),
+                    c: Box::new(c[l].clone()),
+                };
+            }
         }
         self.simd[dst] = out;
     }
@@ -1095,6 +1272,20 @@ impl SymState {
                 self.step_shufps(insn, is_vex);
                 return;
             }
+            Mnemonic::Vmovshdup
+                if is_vex
+                    && matches!(
+                        insn.code(),
+                        Code::VEX_Vmovshdup_xmm_xmmm128 | Code::VEX_Vmovshdup_ymm_ymmm256
+                    ) =>
+            {
+                self.step_vmovshdup(insn);
+                return;
+            }
+            Mnemonic::Vmovhlps if is_vex && insn.code() == Code::VEX_Vmovhlps_xmm_xmm_xmm => {
+                self.step_vmovhlps(insn);
+                return;
+            }
             Mnemonic::Vaddss => {
                 self.step_simd_binop(
                     insn,
@@ -1116,8 +1307,8 @@ impl SymState {
         }
 
         // Handle FMA3 ops (`vfmadd*`/`vfmsub*`/`vfnmadd*`/`vfnmsub*`).
-        if let Some((kind, order, is_scalar)) = classify_fma(insn.code()) {
-            self.step_fma(insn, kind, order, is_scalar);
+        if let Some((kind, order, is_scalar, is_f64)) = classify_fma(insn.code()) {
+            self.step_fma(insn, kind, order, is_scalar, is_f64);
             return;
         }
 
@@ -1258,49 +1449,111 @@ fn classify_simd_binop(code: Code) -> Option<(SimdBinKind, bool, bool)> {
     })
 }
 
-fn classify_fma(code: Code) -> Option<(FmaKind, (u32, u32, u32), bool)> {
+/// Returns `(kind, operand_order_abc, is_scalar, is_f64)` for all VEX FMA3 instructions.
+fn classify_fma(code: Code) -> Option<(FmaKind, (u32, u32, u32), bool, bool)> {
     use Code::*;
     use FmaKind::*;
     Some(match code {
+        // vfmadd: +(a * b) + c
         VEX_Vfmadd132ps_xmm_xmm_xmmm128 | VEX_Vfmadd132ps_ymm_ymm_ymmm256 => {
-            (Fmadd, (0, 2, 1), false)
+            (Fmadd, (0, 2, 1), false, false)
         }
         VEX_Vfmadd213ps_xmm_xmm_xmmm128 | VEX_Vfmadd213ps_ymm_ymm_ymmm256 => {
-            (Fmadd, (1, 0, 2), false)
+            (Fmadd, (1, 0, 2), false, false)
         }
         VEX_Vfmadd231ps_xmm_xmm_xmmm128 | VEX_Vfmadd231ps_ymm_ymm_ymmm256 => {
-            (Fmadd, (1, 2, 0), false)
+            (Fmadd, (1, 2, 0), false, false)
         }
-        VEX_Vfmadd132ss_xmm_xmm_xmmm32 => (Fmadd, (0, 2, 1), true),
-        VEX_Vfmadd213ss_xmm_xmm_xmmm32 => (Fmadd, (1, 0, 2), true),
-        VEX_Vfmadd231ss_xmm_xmm_xmmm32 => (Fmadd, (1, 2, 0), true),
+        VEX_Vfmadd132pd_xmm_xmm_xmmm128 | VEX_Vfmadd132pd_ymm_ymm_ymmm256 => {
+            (Fmadd, (0, 2, 1), false, true)
+        }
+        VEX_Vfmadd213pd_xmm_xmm_xmmm128 | VEX_Vfmadd213pd_ymm_ymm_ymmm256 => {
+            (Fmadd, (1, 0, 2), false, true)
+        }
+        VEX_Vfmadd231pd_xmm_xmm_xmmm128 | VEX_Vfmadd231pd_ymm_ymm_ymmm256 => {
+            (Fmadd, (1, 2, 0), false, true)
+        }
+        VEX_Vfmadd132ss_xmm_xmm_xmmm32 => (Fmadd, (0, 2, 1), true, false),
+        VEX_Vfmadd213ss_xmm_xmm_xmmm32 => (Fmadd, (1, 0, 2), true, false),
+        VEX_Vfmadd231ss_xmm_xmm_xmmm32 => (Fmadd, (1, 2, 0), true, false),
+        VEX_Vfmadd132sd_xmm_xmm_xmmm64 => (Fmadd, (0, 2, 1), true, true),
+        VEX_Vfmadd213sd_xmm_xmm_xmmm64 => (Fmadd, (1, 0, 2), true, true),
+        VEX_Vfmadd231sd_xmm_xmm_xmmm64 => (Fmadd, (1, 2, 0), true, true),
+        // vfmsub: +(a * b) - c
         VEX_Vfmsub132ps_xmm_xmm_xmmm128 | VEX_Vfmsub132ps_ymm_ymm_ymmm256 => {
-            (Fmsub, (0, 2, 1), false)
+            (Fmsub, (0, 2, 1), false, false)
         }
         VEX_Vfmsub213ps_xmm_xmm_xmmm128 | VEX_Vfmsub213ps_ymm_ymm_ymmm256 => {
-            (Fmsub, (1, 0, 2), false)
+            (Fmsub, (1, 0, 2), false, false)
         }
         VEX_Vfmsub231ps_xmm_xmm_xmmm128 | VEX_Vfmsub231ps_ymm_ymm_ymmm256 => {
-            (Fmsub, (1, 2, 0), false)
+            (Fmsub, (1, 2, 0), false, false)
         }
+        VEX_Vfmsub132pd_xmm_xmm_xmmm128 | VEX_Vfmsub132pd_ymm_ymm_ymmm256 => {
+            (Fmsub, (0, 2, 1), false, true)
+        }
+        VEX_Vfmsub213pd_xmm_xmm_xmmm128 | VEX_Vfmsub213pd_ymm_ymm_ymmm256 => {
+            (Fmsub, (1, 0, 2), false, true)
+        }
+        VEX_Vfmsub231pd_xmm_xmm_xmmm128 | VEX_Vfmsub231pd_ymm_ymm_ymmm256 => {
+            (Fmsub, (1, 2, 0), false, true)
+        }
+        VEX_Vfmsub132ss_xmm_xmm_xmmm32 => (Fmsub, (0, 2, 1), true, false),
+        VEX_Vfmsub213ss_xmm_xmm_xmmm32 => (Fmsub, (1, 0, 2), true, false),
+        VEX_Vfmsub231ss_xmm_xmm_xmmm32 => (Fmsub, (1, 2, 0), true, false),
+        VEX_Vfmsub132sd_xmm_xmm_xmmm64 => (Fmsub, (0, 2, 1), true, true),
+        VEX_Vfmsub213sd_xmm_xmm_xmmm64 => (Fmsub, (1, 0, 2), true, true),
+        VEX_Vfmsub231sd_xmm_xmm_xmmm64 => (Fmsub, (1, 2, 0), true, true),
+        // vfnmadd: -(a * b) + c  (== c - a * b)
         VEX_Vfnmadd132ps_xmm_xmm_xmmm128 | VEX_Vfnmadd132ps_ymm_ymm_ymmm256 => {
-            (Fnmadd, (0, 2, 1), false)
+            (Fnmadd, (0, 2, 1), false, false)
         }
         VEX_Vfnmadd213ps_xmm_xmm_xmmm128 | VEX_Vfnmadd213ps_ymm_ymm_ymmm256 => {
-            (Fnmadd, (1, 0, 2), false)
+            (Fnmadd, (1, 0, 2), false, false)
         }
         VEX_Vfnmadd231ps_xmm_xmm_xmmm128 | VEX_Vfnmadd231ps_ymm_ymm_ymmm256 => {
-            (Fnmadd, (1, 2, 0), false)
+            (Fnmadd, (1, 2, 0), false, false)
         }
+        VEX_Vfnmadd132pd_xmm_xmm_xmmm128 | VEX_Vfnmadd132pd_ymm_ymm_ymmm256 => {
+            (Fnmadd, (0, 2, 1), false, true)
+        }
+        VEX_Vfnmadd213pd_xmm_xmm_xmmm128 | VEX_Vfnmadd213pd_ymm_ymm_ymmm256 => {
+            (Fnmadd, (1, 0, 2), false, true)
+        }
+        VEX_Vfnmadd231pd_xmm_xmm_xmmm128 | VEX_Vfnmadd231pd_ymm_ymm_ymmm256 => {
+            (Fnmadd, (1, 2, 0), false, true)
+        }
+        VEX_Vfnmadd132ss_xmm_xmm_xmmm32 => (Fnmadd, (0, 2, 1), true, false),
+        VEX_Vfnmadd213ss_xmm_xmm_xmmm32 => (Fnmadd, (1, 0, 2), true, false),
+        VEX_Vfnmadd231ss_xmm_xmm_xmmm32 => (Fnmadd, (1, 2, 0), true, false),
+        VEX_Vfnmadd132sd_xmm_xmm_xmmm64 => (Fnmadd, (0, 2, 1), true, true),
+        VEX_Vfnmadd213sd_xmm_xmm_xmmm64 => (Fnmadd, (1, 0, 2), true, true),
+        VEX_Vfnmadd231sd_xmm_xmm_xmmm64 => (Fnmadd, (1, 2, 0), true, true),
+        // vfnmsub: -(a * b) - c
         VEX_Vfnmsub132ps_xmm_xmm_xmmm128 | VEX_Vfnmsub132ps_ymm_ymm_ymmm256 => {
-            (Fnmsub, (0, 2, 1), false)
+            (Fnmsub, (0, 2, 1), false, false)
         }
         VEX_Vfnmsub213ps_xmm_xmm_xmmm128 | VEX_Vfnmsub213ps_ymm_ymm_ymmm256 => {
-            (Fnmsub, (1, 0, 2), false)
+            (Fnmsub, (1, 0, 2), false, false)
         }
         VEX_Vfnmsub231ps_xmm_xmm_xmmm128 | VEX_Vfnmsub231ps_ymm_ymm_ymmm256 => {
-            (Fnmsub, (1, 2, 0), false)
+            (Fnmsub, (1, 2, 0), false, false)
         }
+        VEX_Vfnmsub132pd_xmm_xmm_xmmm128 | VEX_Vfnmsub132pd_ymm_ymm_ymmm256 => {
+            (Fnmsub, (0, 2, 1), false, true)
+        }
+        VEX_Vfnmsub213pd_xmm_xmm_xmmm128 | VEX_Vfnmsub213pd_ymm_ymm_ymmm256 => {
+            (Fnmsub, (1, 0, 2), false, true)
+        }
+        VEX_Vfnmsub231pd_xmm_xmm_xmmm128 | VEX_Vfnmsub231pd_ymm_ymm_ymmm256 => {
+            (Fnmsub, (1, 2, 0), false, true)
+        }
+        VEX_Vfnmsub132ss_xmm_xmm_xmmm32 => (Fnmsub, (0, 2, 1), true, false),
+        VEX_Vfnmsub213ss_xmm_xmm_xmmm32 => (Fnmsub, (1, 0, 2), true, false),
+        VEX_Vfnmsub231ss_xmm_xmm_xmmm32 => (Fnmsub, (1, 2, 0), true, false),
+        VEX_Vfnmsub132sd_xmm_xmm_xmmm64 => (Fnmsub, (0, 2, 1), true, true),
+        VEX_Vfnmsub213sd_xmm_xmm_xmmm64 => (Fnmsub, (1, 0, 2), true, true),
+        VEX_Vfnmsub231sd_xmm_xmm_xmmm64 => (Fnmsub, (1, 2, 0), true, true),
         _ => return None,
     })
 }
@@ -1318,45 +1571,207 @@ fn lane_is_live(mask: u8, lane32: usize) -> bool {
     }
 }
 
+fn mul32_matches(expr: &Expr, fa: &Expr, fb: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::FpMul32(ma, mb)
+            if (ma.as_ref() == fa && mb.as_ref() == fb)
+                || (ma.as_ref() == fb && mb.as_ref() == fa)
+    )
+}
+
+fn mul64_matches(pair: &ExprPair64, fa: &ExprPair64, fb: &ExprPair64) -> bool {
+    matches!(
+        (pair.0.as_ref(), pair.1.as_ref()),
+        (
+            Expr::FpMul64 {
+                lhs: la,
+                rhs: lb,
+                half: 0,
+            },
+            Expr::FpMul64 {
+                lhs: ha,
+                rhs: hb,
+                half: 1,
+            },
+        ) if la == ha && lb == hb && ((la == fa && lb == fb) || (la == fb && lb == fa))
+    )
+}
+
+fn add64_pair(pair: &ExprPair64) -> Option<(&ExprPair64, &ExprPair64)> {
+    match (pair.0.as_ref(), pair.1.as_ref()) {
+        (
+            Expr::FpAdd64 {
+                lhs: ll,
+                rhs: lr,
+                half: 0,
+            },
+            Expr::FpAdd64 {
+                lhs: hl,
+                rhs: hr,
+                half: 1,
+            },
+        ) if ll == hl && lr == hr => Some((ll, lr)),
+        _ => None,
+    }
+}
+
+fn sub64_pair(pair: &ExprPair64) -> Option<(&ExprPair64, &ExprPair64)> {
+    match (pair.0.as_ref(), pair.1.as_ref()) {
+        (
+            Expr::FpSub64 {
+                lhs: ll,
+                rhs: lr,
+                half: 0,
+            },
+            Expr::FpSub64 {
+                lhs: hl,
+                rhs: hr,
+                half: 1,
+            },
+        ) if ll == hl && lr == hr => Some((ll, lr)),
+        _ => None,
+    }
+}
+
 fn expr_equal_with_mode(a: &Expr, b: &Expr, mode: OptMode) -> bool {
     if a == b {
         return true;
     }
-    if mode == OptMode::Contract {
-        if let (
-            Expr::FpAdd32(mul_expr, c_expr),
-            Expr::FpFma32 {
-                kind: FmaKind::Fmadd,
-                a: fa,
-                b: fb,
-                c: fc,
-            },
-        ) = (a, b)
-        {
-            if let Expr::FpMul32(ma, mb) = mul_expr.as_ref() {
-                if ((ma == fa && mb == fb) || (ma == fb && mb == fa)) && c_expr == fc {
-                    return true;
-                }
-            }
-        }
-        if let (
-            Expr::FpAdd32(c_expr, mul_expr),
-            Expr::FpFma32 {
-                kind: FmaKind::Fmadd,
-                a: fa,
-                b: fb,
-                c: fc,
-            },
-        ) = (a, b)
-        {
-            if let Expr::FpMul32(ma, mb) = mul_expr.as_ref() {
-                if ((ma == fa && mb == fb) || (ma == fb && mb == fa)) && c_expr == fc {
-                    return true;
-                }
-            }
-        }
+    if mode != OptMode::Contract {
+        return false;
     }
-    false
+    match (a, b) {
+        (
+            Expr::FpAdd32(lhs, rhs),
+            Expr::FpFma32 {
+                kind: FmaKind::Fmadd,
+                a: fa,
+                b: fb,
+                c: fc,
+            },
+        ) => (mul32_matches(lhs, fa, fb) && rhs == fc) || (mul32_matches(rhs, fa, fb) && lhs == fc),
+        (
+            Expr::FpSub32(lhs, rhs),
+            Expr::FpFma32 {
+                kind: FmaKind::Fmsub,
+                a: fa,
+                b: fb,
+                c: fc,
+            },
+        ) => mul32_matches(lhs, fa, fb) && rhs == fc,
+        (
+            Expr::FpSub32(lhs, rhs),
+            Expr::FpFma32 {
+                kind: FmaKind::Fnmadd,
+                a: fa,
+                b: fb,
+                c: fc,
+            },
+        ) => lhs == fc && mul32_matches(rhs, fa, fb),
+        (
+            Expr::FpSub32(lhs, rhs),
+            Expr::FpFma32 {
+                kind: FmaKind::Fnmsub,
+                a: fa,
+                b: fb,
+                c: fc,
+            },
+        ) => {
+            let neg_mul_sub_c = matches!(
+                lhs.as_ref(),
+                Expr::FpSub32(z, m) if z.is_zero() && mul32_matches(m, fa, fb)
+            ) && rhs == fc;
+            let neg_c_sub_mul = matches!(
+                lhs.as_ref(),
+                Expr::FpSub32(z, cc) if z.is_zero() && cc == fc
+            ) && mul32_matches(rhs, fa, fb);
+            let neg_sum = lhs.is_zero()
+                && matches!(
+                    rhs.as_ref(),
+                    Expr::FpAdd32(x, y)
+                        if (mul32_matches(x, fa, fb) && y == fc)
+                            || (mul32_matches(y, fa, fb) && x == fc)
+                );
+            neg_mul_sub_c || neg_c_sub_mul || neg_sum
+        }
+        (
+            Expr::FpAdd64 {
+                lhs,
+                rhs,
+                half: a_half,
+            },
+            Expr::FpFma64 {
+                kind: FmaKind::Fmadd,
+                a: fa,
+                b: fb,
+                c: fc,
+                half: b_half,
+            },
+        ) if a_half == b_half => {
+            (mul64_matches(lhs, fa, fb) && rhs == fc) || (mul64_matches(rhs, fa, fb) && lhs == fc)
+        }
+        (
+            Expr::FpSub64 {
+                lhs,
+                rhs,
+                half: a_half,
+            },
+            Expr::FpFma64 {
+                kind: FmaKind::Fmsub,
+                a: fa,
+                b: fb,
+                c: fc,
+                half: b_half,
+            },
+        ) if a_half == b_half => mul64_matches(lhs, fa, fb) && rhs == fc,
+        (
+            Expr::FpSub64 {
+                lhs,
+                rhs,
+                half: a_half,
+            },
+            Expr::FpFma64 {
+                kind: FmaKind::Fnmadd,
+                a: fa,
+                b: fb,
+                c: fc,
+                half: b_half,
+            },
+        ) if a_half == b_half => lhs == fc && mul64_matches(rhs, fa, fb),
+        (
+            Expr::FpSub64 {
+                lhs,
+                rhs,
+                half: a_half,
+            },
+            Expr::FpFma64 {
+                kind: FmaKind::Fnmsub,
+                a: fa,
+                b: fb,
+                c: fc,
+                half: b_half,
+            },
+        ) if a_half == b_half => {
+            let neg_mul_sub_c = matches!(
+                sub64_pair(lhs),
+                Some((z, m)) if z.is_zero() && mul64_matches(m, fa, fb)
+            ) && rhs == fc;
+            let neg_c_sub_mul = matches!(
+                sub64_pair(lhs),
+                Some((z, cc)) if z.is_zero() && cc == fc
+            ) && mul64_matches(rhs, fa, fb);
+            let neg_sum = lhs.is_zero()
+                && matches!(
+                    add64_pair(rhs),
+                    Some((x, y))
+                        if (mul64_matches(x, fa, fb) && y == fc)
+                            || (mul64_matches(y, fa, fb) && x == fc)
+                );
+            neg_mul_sub_c || neg_c_sub_mul || neg_sum
+        }
+        _ => false,
+    }
 }
 
 fn flags_equal(a: &FlagExpr, b: &FlagExpr) -> bool {
@@ -1736,6 +2151,46 @@ fn step_concrete(s: &mut ConcreteState, insn: &Instruction) {
                     s.simd[d_reg.number()][l] = 0;
                 }
             }
+        }
+        Mnemonic::Vmovshdup
+            if is_vex
+                && matches!(
+                    insn.code(),
+                    Code::VEX_Vmovshdup_xmm_xmmm128 | Code::VEX_Vmovshdup_ymm_ymmm256
+                )
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register =>
+        {
+            let d_reg = insn.op0_register();
+            let d = d_reg.number();
+            let is_ymm = d_reg.is_ymm();
+            let src = s.simd[insn.op1_register().number()];
+            s.simd[d][0] = src[1];
+            s.simd[d][1] = src[1];
+            s.simd[d][2] = src[3];
+            s.simd[d][3] = src[3];
+            if is_ymm {
+                s.simd[d][4] = src[5];
+                s.simd[d][5] = src[5];
+                s.simd[d][6] = src[7];
+                s.simd[d][7] = src[7];
+            } else {
+                for l in 4..8 {
+                    s.simd[d][l] = 0;
+                }
+            }
+        }
+        Mnemonic::Vmovhlps
+            if is_vex
+                && insn.code() == Code::VEX_Vmovhlps_xmm_xmm_xmm
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && insn.op2_kind() == OpKind::Register =>
+        {
+            let d = insn.op0_register().number();
+            let s1 = s.simd[insn.op1_register().number()];
+            let s2 = s.simd[insn.op2_register().number()];
+            s.simd[d] = [s2[2], s2[3], s1[2], s1[3], 0, 0, 0, 0];
         }
         _ => s.supported = false,
     }
@@ -2676,5 +3131,1043 @@ mod tests {
             .status,
             VerificationStatus::Proven
         );
+    }
+
+    #[test]
+    fn vmovshdup_xmm_ymm_exact_semantics_and_upper_zero() {
+        let mut live_all = [0u8; 16];
+        live_all[0] = LANE_LOW_128 | LANE_128_256;
+
+        // XMM: vmovshdup xmm0, xmm1 == vshufps xmm0, xmm1, xmm1, 0xF5 (and zeros [255:128]).
+        let shdup_xmm = encode_all(&[Instruction::with2(
+            Code::VEX_Vmovshdup_xmm_xmmm128,
+            Register::XMM0,
+            Register::XMM1,
+        )
+        .unwrap()]);
+        let shuf_xmm = encode_all(&[Instruction::with4(
+            Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM1,
+            0xf5,
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &shuf_xmm,
+                &shdup_xmm,
+                OptMode::Strict,
+                "vmovshdup_xmm",
+                0,
+                &live_all,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Wrong shuffle mask [1, 1, 2, 3] must be rejected.
+        let bad_shuf_xmm = encode_all(&[Instruction::with4(
+            Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM1,
+            0xe5,
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &bad_shuf_xmm,
+                &shdup_xmm,
+                OptMode::Strict,
+                "vmovshdup_xmm_bad",
+                0,
+                &live_all,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        // YMM: vmovshdup ymm0, ymm1 == vshufps ymm0, ymm1, ymm1, 0xF5.
+        let shdup_ymm = encode_all(&[Instruction::with2(
+            Code::VEX_Vmovshdup_ymm_ymmm256,
+            Register::YMM0,
+            Register::YMM1,
+        )
+        .unwrap()]);
+        let shuf_ymm = encode_all(&[Instruction::with4(
+            Code::VEX_Vshufps_ymm_ymm_ymmm256_imm8,
+            Register::YMM0,
+            Register::YMM1,
+            Register::YMM1,
+            0xf5,
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &shuf_ymm,
+                &shdup_ymm,
+                OptMode::Strict,
+                "vmovshdup_ymm",
+                0,
+                &live_all,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // vhaddps dot-product using vmovshdup + vaddss proves when only lane 0 is live.
+        let orig_dot = encode_all(&[Instruction::with3(
+            Code::VEX_Vhaddps_xmm_xmm_xmmm128,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM1,
+        )
+        .unwrap()]);
+        let repl_dot = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovshdup_xmm_xmmm128,
+                Register::XMM3,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vaddss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let mut live_lane0 = [0u8; 16];
+        live_lane0[0] = LANE_0_32;
+        assert_eq!(
+            verify_candidate(
+                &orig_dot,
+                &repl_dot,
+                OptMode::Strict,
+                "vhadd_dot_shdup",
+                0,
+                &live_lane0,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Confirm VEX-128 vmovshdup zeros upper 128 bits (vs known-nonzero init).
+        let orig_noop = encode_all(&[Instruction::with2(
+            Code::VEX_Vmovaps_ymm_ymmm256,
+            Register::YMM0,
+            Register::YMM0,
+        )
+        .unwrap()]);
+        let mut live_upper = [0u8; 16];
+        live_upper[0] = LANE_128_256;
+        assert_eq!(
+            verify_candidate(
+                &orig_noop,
+                &shdup_xmm,
+                OptMode::Strict,
+                "vmovshdup_upper_zero",
+                0,
+                &live_upper,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+    }
+
+    #[test]
+    fn vmovhlps_exact_operand_order_and_upper_zero() {
+        let mut live_all = [0u8; 16];
+        live_all[0] = LANE_LOW_128 | LANE_128_256;
+
+        // Intel SDM: vmovhlps xmm0, xmm1, xmm2 -> [xmm2[2], xmm2[3], xmm1[2], xmm1[3], 0, 0, 0, 0]
+        // Equivalent to: vshufps xmm0, xmm2, xmm1, 0xEE
+        let hlps = encode_all(&[Instruction::with3(
+            Code::VEX_Vmovhlps_xmm_xmm_xmm,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let good_shuf = encode_all(&[Instruction::with4(
+            Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+            Register::XMM0,
+            Register::XMM2,
+            Register::XMM1,
+            0xee,
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &good_shuf,
+                &hlps,
+                OptMode::Strict,
+                "vmovhlps_exact",
+                0,
+                &live_all,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Proven
+        );
+
+        // Swapped src1/src2 must be rejected (catches [src1[2], src1[3], src2[2], src2[3]] bug!).
+        let bad_shuf = encode_all(&[Instruction::with4(
+            Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+            0xee,
+        )
+        .unwrap()]);
+        assert_eq!(
+            verify_candidate(
+                &bad_shuf,
+                &hlps,
+                OptMode::Strict,
+                "vmovhlps_swapped",
+                0,
+                &live_all,
+                0,
+                0,
+                false
+            )
+            .status,
+            VerificationStatus::Counterexample
+        );
+
+        // Concrete counterexample when comparing swapped vmovhlps directly.
+        let bad_hlps = encode_all(&[Instruction::with3(
+            Code::VEX_Vmovhlps_xmm_xmm_xmm,
+            Register::XMM0,
+            Register::XMM2,
+            Register::XMM1,
+        )
+        .unwrap()]);
+        let ce = verify_candidate(
+            &hlps,
+            &bad_hlps,
+            OptMode::Strict,
+            "vmovhlps_order",
+            0,
+            &live_all,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(ce.status, VerificationStatus::Counterexample);
+        assert!(
+            ce.counterexample
+                .as_deref()
+                .unwrap()
+                .contains("COUNTEREXAMPLE")
+        );
+    }
+
+    #[test]
+    fn fma_all_kinds_ps_pd_ss_sd_and_sign_neg_ctrls() {
+        let mut live_xmm = [0u8; 16];
+        live_xmm[0] = LANE_LOW_128;
+        let mut live_ymm = [0u8; 16];
+        live_ymm[0] = LANE_LOW_128 | LANE_128_256;
+        let mut live_s0 = [0u8; 16];
+        live_s0[0] = LANE_0_32;
+        let mut live_d0 = [0u8; 16];
+        live_d0[0] = LANE_0_32 | LANE_32_64;
+
+        let check = |orig: &[Instruction],
+                     repl: &[Instruction],
+                     live: &[u8; 16],
+                     rule: &str,
+                     expect_contract: VerificationStatus| {
+            let strict = verify_candidate(orig, repl, OptMode::Strict, rule, 0, live, 0, 0, false);
+            assert_eq!(
+                strict.status,
+                VerificationStatus::Counterexample,
+                "{rule} must be rejected in Strict mode"
+            );
+            let contract =
+                verify_candidate(orig, repl, OptMode::Contract, rule, 0, live, 0, 0, false);
+            assert_eq!(
+                contract.status, expect_contract,
+                "{rule} Contract status mismatch: {:?}",
+                contract
+            );
+        };
+
+        // --- Packed single (ps, YMM) ---
+        let mul_ps = encode_all(&[Instruction::with3(
+            Code::VEX_Vmulps_ymm_ymm_ymmm256,
+            Register::YMM0,
+            Register::YMM1,
+            Register::YMM2,
+        )
+        .unwrap()]);
+        let add_ps = encode_all(&[
+            mul_ps[0],
+            Instruction::with3(
+                Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+        ]);
+        let sub_mul_minus_c_ps = encode_all(&[
+            mul_ps[0],
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+        ]);
+        let sub_c_minus_mul_ps = encode_all(&[
+            mul_ps[0],
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+                Register::YMM0,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_orig_ps = encode_all(&[
+            Instruction::with3(
+                Code::VEX_Vxorps_ymm_ymm_ymmm256,
+                Register::YMM4,
+                Register::YMM4,
+                Register::YMM4,
+            )
+            .unwrap(),
+            mul_ps[0],
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM4,
+                Register::YMM0,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+        ]);
+
+        let fmadd_231_ps = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                Register::YMM2,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_132_ps = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmsub132ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+                Register::YMM2,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_213_ps = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmadd213ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                Register::YMM3,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_231_ps = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmsub231ps_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                Register::YMM2,
+            )
+            .unwrap(),
+        ]);
+
+        check(
+            &add_ps,
+            &fmadd_231_ps,
+            &live_ymm,
+            "vfmadd231ps",
+            VerificationStatus::Proven,
+        );
+        check(
+            &sub_mul_minus_c_ps,
+            &fmsub_132_ps,
+            &live_ymm,
+            "vfmsub132ps",
+            VerificationStatus::Proven,
+        );
+        check(
+            &sub_c_minus_mul_ps,
+            &fnmadd_213_ps,
+            &live_ymm,
+            "vfnmadd213ps",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fnmsub_orig_ps,
+            &fnmsub_231_ps,
+            &live_ymm,
+            "vfnmsub231ps",
+            VerificationStatus::Proven,
+        );
+
+        // Sign-mismatch negative controls (ps):
+        check(
+            &sub_mul_minus_c_ps,
+            &fmadd_231_ps,
+            &live_ymm,
+            "neg_fmsub_vs_fmadd",
+            VerificationStatus::Counterexample,
+        );
+        check(
+            &sub_mul_minus_c_ps,
+            &fnmadd_213_ps,
+            &live_ymm,
+            "neg_fmsub_vs_fnmadd",
+            VerificationStatus::Counterexample,
+        );
+        check(
+            &sub_c_minus_mul_ps,
+            &fmsub_132_ps,
+            &live_ymm,
+            "neg_fnmadd_vs_fmsub",
+            VerificationStatus::Counterexample,
+        );
+        check(
+            &add_ps,
+            &fnmsub_231_ps,
+            &live_ymm,
+            "neg_fmadd_vs_fnmsub",
+            VerificationStatus::Counterexample,
+        );
+        check(
+            &fnmsub_orig_ps,
+            &fnmadd_213_ps,
+            &live_ymm,
+            "neg_fnmsub_vs_fnmadd",
+            VerificationStatus::Counterexample,
+        );
+
+        // --- Packed double (pd, XMM) ---
+        let mul_pd = encode_all(&[Instruction::with3(
+            Code::VEX_Vmulpd_xmm_xmm_xmmm128,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let add_pd = encode_all(&[
+            mul_pd[0],
+            Instruction::with3(
+                Code::VEX_Vaddpd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let sub_mul_minus_c_pd = encode_all(&[
+            mul_pd[0],
+            Instruction::with3(
+                Code::VEX_Vsubpd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let sub_c_minus_mul_pd = encode_all(&[
+            mul_pd[0],
+            Instruction::with3(
+                Code::VEX_Vsubpd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM0,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_orig_pd = encode_all(&[
+            Instruction::with3(
+                Code::VEX_Vxorpd_xmm_xmm_xmmm128,
+                Register::XMM4,
+                Register::XMM4,
+                Register::XMM4,
+            )
+            .unwrap(),
+            mul_pd[0],
+            Instruction::with3(
+                Code::VEX_Vaddpd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubpd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM4,
+                Register::XMM0,
+            )
+            .unwrap(),
+        ]);
+
+        let fmadd_132_pd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd132pd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_213_pd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmsub213pd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_231_pd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmadd231pd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_132_pd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmsub132pd_xmm_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+
+        check(
+            &add_pd,
+            &fmadd_132_pd,
+            &live_xmm,
+            "vfmadd132pd",
+            VerificationStatus::Proven,
+        );
+        check(
+            &sub_mul_minus_c_pd,
+            &fmsub_213_pd,
+            &live_xmm,
+            "vfmsub213pd",
+            VerificationStatus::Proven,
+        );
+        check(
+            &sub_c_minus_mul_pd,
+            &fnmadd_231_pd,
+            &live_xmm,
+            "vfnmadd231pd",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fnmsub_orig_pd,
+            &fnmsub_132_pd,
+            &live_xmm,
+            "vfnmsub132pd",
+            VerificationStatus::Proven,
+        );
+        check(
+            &sub_c_minus_mul_pd,
+            &fmsub_213_pd,
+            &live_xmm,
+            "neg_fnmadd_pd_vs_fmsub_pd",
+            VerificationStatus::Counterexample,
+        );
+
+        // --- Scalar single (ss) ---
+        let mul_ss = encode_all(&[Instruction::with3(
+            Code::VEX_Vmulss_xmm_xmm_xmmm32,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let add_ss = encode_all(&[
+            mul_ss[0],
+            Instruction::with3(
+                Code::VEX_Vaddss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_orig_ss = encode_all(&[
+            mul_ss[0],
+            Instruction::with3(
+                Code::VEX_Vsubss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_orig_ss = encode_all(&[
+            mul_ss[0],
+            Instruction::with3(
+                Code::VEX_Vsubss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM0,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_orig_ss = encode_all(&[
+            Instruction::with3(
+                Code::VEX_Vxorps_xmm_xmm_xmmm128,
+                Register::XMM4,
+                Register::XMM4,
+                Register::XMM4,
+            )
+            .unwrap(),
+            mul_ss[0],
+            Instruction::with3(
+                Code::VEX_Vsubss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM4,
+                Register::XMM0,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+
+        let fmadd_213_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd213ss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM2,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_231_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmsub231ss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_132_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmadd132ss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_213_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmsub213ss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+
+        check(
+            &add_ss,
+            &fmadd_213_ss,
+            &live_xmm,
+            "vfmadd213ss_upper_from_op0",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fmsub_orig_ss,
+            &fmsub_231_ss,
+            &live_s0,
+            "vfmsub231ss",
+            VerificationStatus::Proven,
+        );
+        let fnmadd_231_ss = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovaps_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmadd231ss_xmm_xmm_xmmm32,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        check(
+            &fnmadd_orig_ss,
+            &fnmadd_132_ss,
+            &live_s0,
+            "vfnmadd132ss",
+            VerificationStatus::Proven,
+        );
+        // fnmadd_orig_ss preserves xmm3[127:32], so fnmadd_132_ss (op0=xmm1) fails full-xmm...
+        check(
+            &fnmadd_orig_ss,
+            &fnmadd_132_ss,
+            &live_xmm,
+            "neg_vfnmadd132ss_wrong_upper_op0",
+            VerificationStatus::Counterexample,
+        );
+        // ...whereas fnmadd_231_ss (op0=xmm3) matches xmm3[127:32] and proves full-xmm!
+        check(
+            &fnmadd_orig_ss,
+            &fnmadd_231_ss,
+            &live_xmm,
+            "vfnmadd231ss_upper_from_op0",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fnmsub_orig_ss,
+            &fnmsub_213_ss,
+            &live_s0,
+            "vfnmsub213ss",
+            VerificationStatus::Proven,
+        );
+        // Upper lanes [127:32] come from op0 (xmm3 here, NOT xmm1!), so full-xmm check rejects fmsub_231_ss!
+        check(
+            &fmsub_orig_ss,
+            &fmsub_231_ss,
+            &live_xmm,
+            "neg_vfmsub231ss_wrong_upper_op0",
+            VerificationStatus::Counterexample,
+        );
+
+        // --- Scalar double (sd) ---
+        let mul_sd = encode_all(&[Instruction::with3(
+            Code::VEX_Vmulsd_xmm_xmm_xmmm64,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let add_sd = encode_all(&[
+            mul_sd[0],
+            Instruction::with3(
+                Code::VEX_Vaddsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_orig_sd = encode_all(&[
+            mul_sd[0],
+            Instruction::with3(
+                Code::VEX_Vsubsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_orig_sd = encode_all(&[
+            mul_sd[0],
+            Instruction::with3(
+                Code::VEX_Vsubsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM0,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_orig_sd = encode_all(&[
+            Instruction::with3(
+                Code::VEX_Vxorpd_xmm_xmm_xmmm128,
+                Register::XMM4,
+                Register::XMM4,
+                Register::XMM4,
+            )
+            .unwrap(),
+            mul_sd[0],
+            Instruction::with3(
+                Code::VEX_Vsubsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM4,
+                Register::XMM0,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vsubsd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+
+        let fmadd_231_sd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmadd231sd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fmsub_132_sd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM1,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfmsub132sd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM3,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+        let fnmadd_213_sd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM2,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmadd213sd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM3,
+            )
+            .unwrap(),
+        ]);
+        let fnmsub_231_sd = encode_all(&[
+            Instruction::with2(
+                Code::VEX_Vmovapd_xmm_xmmm128,
+                Register::XMM0,
+                Register::XMM3,
+            )
+            .unwrap(),
+            Instruction::with3(
+                Code::VEX_Vfnmsub231sd_xmm_xmm_xmmm64,
+                Register::XMM0,
+                Register::XMM1,
+                Register::XMM2,
+            )
+            .unwrap(),
+        ]);
+
+        check(
+            &add_sd,
+            &fmadd_231_sd,
+            &live_d0,
+            "vfmadd231sd",
+            VerificationStatus::Proven,
+        );
+        // Scalar sd preserves op0[127:64]: xmm0 initialized from xmm1 matches add_sd's upper lanes!
+        check(
+            &fmsub_orig_sd,
+            &fmsub_132_sd,
+            &live_xmm,
+            "vfmsub132sd_upper_from_op0",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fnmadd_orig_sd,
+            &fnmadd_213_sd,
+            &live_d0,
+            "vfnmadd213sd",
+            VerificationStatus::Proven,
+        );
+        check(
+            &fnmsub_orig_sd,
+            &fnmsub_231_sd,
+            &live_d0,
+            "vfnmsub231sd",
+            VerificationStatus::Proven,
+        );
+        // Upper lanes [127:64] come from op0 (xmm3 here, NOT xmm1!), so full-xmm check rejects!
+        check(
+            &add_sd,
+            &fmadd_231_sd,
+            &live_xmm,
+            "neg_vfmadd231sd_wrong_upper_op0",
+            VerificationStatus::Counterexample,
+        );
+    }
+
+    #[test]
+    fn fma_scalar_preserves_op0_upper_and_zeros_ymm_hi() {
+        // Explicit check: vfmadd213ss xmm0, xmm1, xmm2 preserves xmm0[127:32] and zeros [255:128].
+        let fma_ss = encode_all(&[Instruction::with3(
+            Code::VEX_Vfmadd213ss_xmm_xmm_xmmm32,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let mut s = SymState::new(0);
+        s.step(&fma_ss[0], false);
+        assert_eq!(s.simd[0][1], Expr::InitSimdLane { reg: 0, lane32: 1 });
+        assert_eq!(s.simd[0][2], Expr::InitSimdLane { reg: 0, lane32: 2 });
+        assert_eq!(s.simd[0][3], Expr::InitSimdLane { reg: 0, lane32: 3 });
+        for l in 4..8 {
+            assert_eq!(s.simd[0][l], Expr::Const64(0));
+        }
+
+        // Explicit check: vfmadd231sd xmm0, xmm1, xmm2 preserves xmm0[127:64] and zeros [255:128].
+        let fma_sd = encode_all(&[Instruction::with3(
+            Code::VEX_Vfmadd231sd_xmm_xmm_xmmm64,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap()]);
+        let mut s2 = SymState::new(0);
+        s2.step(&fma_sd[0], false);
+        assert!(matches!(
+            &s2.simd[0][0],
+            Expr::FpFma64 {
+                kind: FmaKind::Fmadd,
+                half: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &s2.simd[0][1],
+            Expr::FpFma64 {
+                kind: FmaKind::Fmadd,
+                half: 1,
+                ..
+            }
+        ));
+        assert_eq!(s2.simd[0][2], Expr::InitSimdLane { reg: 0, lane32: 2 });
+        assert_eq!(s2.simd[0][3], Expr::InitSimdLane { reg: 0, lane32: 3 });
+        for l in 4..8 {
+            assert_eq!(s2.simd[0][l], Expr::Const64(0));
+        }
     }
 }
