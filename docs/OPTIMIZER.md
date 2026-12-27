@@ -36,3 +36,9 @@ Each ELF variant must match 327,680 scalar values. The timed workload calls 64 t
 The default fixture clears upper lanes first. The late-clear fixture starts with unknown upper state and places the clear immediately before the stores. For the latter, a backward pass tracks which registers will have their upper lanes overwritten before any possible use. The pass crosses only supported register copies and packed integer operations, stopping at memory, transfers, unknown instructions or possible floating-point exceptions. JSON distinguishes `zero_before` from `cleared_before_read`.
 
 The initial Linux scan of libaom.so.3, libavcodec.so.61, libjpeg.so.62 and libopus.so.0 found 298, 137, 15 and 0 pairs. None passed the forward upper-zero screen. Investigate backward upper-lane use before relaxing any constraints. Unknown upper state must remain a rejection unless the difference is proven unobservable.
+
+## 4. Eliminate duplicate unpacks without AVX
+
+`python3 scripts/bench_vex.py --reduction` exercises a second rule. A full XMM register copy followed by PUNPCKLDQ, PUNPCKHDQ, PUNPCKLQDQ or PUNPCKHQDQ on two copies of the same value becomes one legacy PSHUFD. It preserves upper lanes even if they contain arbitrary data. The selectors are 0x50, 0xfa, 0x44 and 0xee respectively. The harness requires 32 matching folds and compares all four lanes with a scalar wrapping sum. Raw results go to `reduction.json`.
+
+A static scan on this Linux VM found 457 such candidates across 11 libraries with 1,509 potential instruction bytes saved before padding. The counts were libaom 91, libavcodec 2, libopus 6, libdav1d 14, libvpx 290, libwebp 5, libx264 1 and libx265 48. Libjpeg, libswscale and libtheora had none. All 1,109 copy-plus-add pairs in the same scan still lacked upper-lane evidence. These figures say nothing about execution frequency.

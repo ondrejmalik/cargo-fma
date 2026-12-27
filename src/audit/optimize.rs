@@ -8,8 +8,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 const HELP: &str = "Usage: cargo fma optimize <binary> --analyze [--cpu znver2] [--top N] [--json]
-Scan x86-64 PE, ELF and COFF for adjacent XMM register copies and PADDD.
-Propose AVX VPADDD only with locally zero or unobserved upper lanes. No rewriting or execution.
+Scan x86-64 PE, ELF and COFF for XMM register copies followed by PADDD or duplicate unpack.
+SSE2 PSHUFD preserves upper lanes. AVX VPADDD requires locally zero or unobserved upper lanes.
+Static analysis only. No rewriting or execution.
 --top limits ranked functions (default 10). Totals cover all decoded spans.
 ";
 
@@ -22,12 +23,14 @@ struct Totals {
     unknown_upper: usize,
     interior_entry: usize,
     candidates: usize,
+    shuffle_candidates: usize,
     potential_bytes_saved: usize,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum UpperEvidence {
+    Preserved,
     ZeroBefore,
     ClearedBeforeRead,
 }
@@ -122,22 +125,55 @@ fn upper_dead_after(span: &FunctionSpan) -> Vec<u16> {
     after
 }
 
+#[derive(Clone, Copy)]
+enum Fold {
+    Add,
+    Shuffle(u32),
+}
+
+fn fold(mov: &Instruction, op: &Instruction) -> Option<Fold> {
+    let dst = mov.op0_register();
+    let rhs = op.op1_register();
+    if op.op0_register() != dst || !rhs.is_xmm() {
+        return None;
+    }
+    if op.code() == Code::Paddd_xmm_xmmm128 {
+        return Some(Fold::Add);
+    }
+    if rhs != dst && rhs != mov.op1_register() {
+        return None;
+    }
+    Some(Fold::Shuffle(match op.code() {
+        Code::Punpckldq_xmm_xmmm128 => 0x50,
+        Code::Punpckhdq_xmm_xmmm128 => 0xfa,
+        Code::Punpcklqdq_xmm_xmmm128 => 0x44,
+        Code::Punpckhqdq_xmm_xmmm128 => 0xee,
+        _ => return None,
+    }))
+}
+
 fn candidate(
     span: &FunctionSpan,
     base: u64,
     mov: &Instruction,
-    add: &Instruction,
+    op: &Instruction,
+    rule: Fold,
     upper_evidence: UpperEvidence,
 ) -> Result<Candidate, String> {
     let dst = mov.op0_register();
     let src = mov.op1_register();
-    let rhs = if add.op1_register() == dst {
-        src
-    } else {
-        add.op1_register()
-    };
-    let replacement = Instruction::with3(Code::VEX_Vpaddd_xmm_xmm_xmmm128, dst, src, rhs)
-        .map_err(|e| e.to_string())?;
+    let replacement = match rule {
+        Fold::Add => {
+            let rhs = if op.op1_register() == dst {
+                src
+            } else {
+                op.op1_register()
+            };
+            Instruction::with3(Code::VEX_Vpaddd_xmm_xmm_xmmm128, dst, src, rhs)
+        }
+        Fold::Shuffle(mask) => Instruction::with3(Code::Pshufd_xmm_xmmm128_imm8, dst, src, mask),
+    }
+    .map_err(|e| e.to_string())?;
     let mut encoder = Encoder::new(64);
     encoder
         .encode(&replacement, mov.ip())
@@ -146,9 +182,9 @@ fn candidate(
     Ok(Candidate {
         rva: mov.ip() - base,
         upper_evidence,
-        original: format!("{mov} ; {add}"),
+        original: format!("{mov} ; {op}"),
         replacement: replacement.to_string(),
-        original_bytes: span.bytes[start..start + mov.len() + add.len()].to_vec(),
+        original_bytes: span.bytes[start..start + mov.len() + op.len()].to_vec(),
         replacement_bytes: encoder.take_buffer(),
     })
 }
@@ -203,32 +239,35 @@ fn analyze(image: &LoadedImage, top: usize) -> Result<Report, String> {
             }
             if i.code() == Code::Paddd_xmm_xmmm128 && i.op1_register().is_xmm() {
                 totals.register_paddd += 1;
-                if let Some((mov, mid_copy)) = previous
-                    && mov.op0_register() == i.op0_register()
-                {
-                    totals.pairs += 1;
-                    if mid_copy || entry {
-                        totals.interior_entry += 1;
-                    } else {
-                        let mask = 1 << i.op0_register().number();
-                        let evidence = if known & mask != 0 {
-                            Some(UpperEvidence::ZeroBefore)
-                        } else if dead.get_or_insert_with(|| upper_dead_after(span))[index] & mask
-                            != 0
+            }
+            if let Some((mov, mid_copy)) = previous
+                && let Some(rule) = fold(&mov, &i)
+            {
+                totals.pairs += 1;
+                if mid_copy || entry {
+                    totals.interior_entry += 1;
+                } else {
+                    let mask = 1 << i.op0_register().number();
+                    let evidence = match rule {
+                        Fold::Shuffle(_) => Some(UpperEvidence::Preserved),
+                        Fold::Add if known & mask != 0 => Some(UpperEvidence::ZeroBefore),
+                        Fold::Add
+                            if dead.get_or_insert_with(|| upper_dead_after(span))[index] & mask
+                                != 0 =>
                         {
                             Some(UpperEvidence::ClearedBeforeRead)
-                        } else {
-                            None
-                        };
-                        if let Some(evidence) = evidence {
-                            let c = candidate(span, image.image_base, &mov, &i, evidence)?;
-                            totals.candidates += 1;
-                            totals.potential_bytes_saved +=
-                                c.original_bytes.len() - c.replacement_bytes.len();
-                            candidates.push(c);
-                        } else {
-                            totals.unknown_upper += 1;
                         }
+                        Fold::Add => None,
+                    };
+                    if let Some(evidence) = evidence {
+                        let c = candidate(span, image.image_base, &mov, &i, rule, evidence)?;
+                        totals.candidates += 1;
+                        totals.shuffle_candidates += usize::from(matches!(rule, Fold::Shuffle(_)));
+                        totals.potential_bytes_saved +=
+                            c.original_bytes.len() - c.replacement_bytes.len();
+                        candidates.push(c);
+                    } else {
+                        totals.unknown_upper += 1;
                     }
                 }
             }
@@ -265,7 +304,7 @@ fn analyze(image: &LoadedImage, top: usize) -> Result<Report, String> {
 fn render(report: &Report) -> String {
     let t = &report.totals;
     let mut out = format!(
-        "Static AVX candidates | {:?} | {} | no rewriting\nLegacy XMM: {}   register copies: {}   register PADDD: {}\nPairs: {}   unknown upper lanes: {}   interior entries: {}\nCandidates: {}   potential savings before padding: {} instructions, {} bytes\n",
+        "Static SIMD candidates | {:?} | {} | no rewriting\nLegacy XMM: {}   register copies: {}   register PADDD: {}\nPairs: {}   unknown upper lanes: {}   interior entries: {}\nCandidates: {} ({} PSHUFD, {} VPADDD)   potential savings before padding: {} instructions, {} bytes\n",
         report.format,
         report.cpu,
         t.legacy_xmm,
@@ -275,6 +314,8 @@ fn render(report: &Report) -> String {
         t.unknown_upper,
         t.interior_entry,
         t.candidates,
+        t.shuffle_candidates,
+        t.candidates - t.shuffle_candidates,
         t.candidates,
         t.potential_bytes_saved
     );
@@ -448,6 +489,35 @@ mod tests {
             assert_eq!(report.totals.unknown_upper, 1, "{barrier:x?}");
             assert!(report.functions.is_empty());
         }
+    }
+
+    #[test]
+    fn legacy_unpack_folds_preserve_upper_lanes_and_permute_the_original_source() {
+        for (opcode, lanes) in [
+            (0x62, [0, 0, 1, 1]),
+            (0x6a, [2, 2, 3, 3]),
+            (0x6c, [0, 1, 0, 1]),
+            (0x6d, [2, 3, 2, 3]),
+        ] {
+            for rm in [0xc0, 0xc1] {
+                let report = scan(&[COPY, &[0x66, 0x0f, opcode, rm]]);
+                assert_eq!(report.totals.shuffle_candidates, 1);
+                let c = &report.functions[0].candidates[0];
+                assert!(matches!(c.upper_evidence, UpperEvidence::Preserved));
+                assert_eq!(&c.replacement_bytes[..4], &[0x66, 0x0f, 0x70, 0xc1]);
+                let selector = c.replacement_bytes[4];
+                assert_eq!([0, 2, 4, 6].map(|shift| (selector >> shift) & 3u8), lanes);
+            }
+            for rm in [0xc2, 0x02, 0xd1] {
+                assert_eq!(
+                    scan(&[COPY, &[0x66, 0x0f, opcode, rm]]).totals.candidates,
+                    0
+                );
+            }
+        }
+        let split = scan(&[COPY, &[0x66, 0x0f, 0x6d, 0xc1, 0xeb, 0xfa]]);
+        assert_eq!(split.totals.interior_entry, 1);
+        assert!(split.functions.is_empty());
     }
 
     #[test]

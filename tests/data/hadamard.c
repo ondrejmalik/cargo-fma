@@ -5,7 +5,7 @@
 extern void transform(const uint32_t *input, uint32_t *output, unsigned blocks);
 
 int main(int argc, char **argv) {
-    if (!__builtin_cpu_supports("avx")) return 2;
+    if (!REDUCTION && !__builtin_cpu_supports("avx")) return 2;
     enum { blocks = 64, words = blocks * 32 };
     _Alignas(64) uint32_t input[words], output[words];
     uint32_t seed = 1234567;
@@ -20,9 +20,13 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < words; ++i) {
             unsigned row = (i / 4) % 8;
             uint32_t expected = 0;
-            for (unsigned j = 0; j < 8; ++j) {
-                uint32_t value = input[(i / 32) * 32 + j * 4 + i % 4];
-                expected += __builtin_parity(row & j) ? -value : value;
+            if (REDUCTION) {
+                for (unsigned j = 0; j < 4; ++j) expected += input[(i / 4) * 4 + j];
+            } else {
+                for (unsigned j = 0; j < 8; ++j) {
+                    uint32_t value = input[(i / 32) * 32 + j * 4 + i % 4];
+                    expected += __builtin_parity(row & j) ? -value : value;
+                }
             }
             if (expected != output[i]) return 1;
         }
