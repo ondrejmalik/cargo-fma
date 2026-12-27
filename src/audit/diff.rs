@@ -219,8 +219,10 @@ impl BinaryDelta {
         Self {
             insns: CountDelta::new(a.stats.total_instructions(), b.stats.total_instructions()),
             text_bytes,
-            text_percent: (a.text_bytes != 0)
-                .then(|| text_bytes.delta as f64 * 100.0 / a.text_bytes as f64),
+            text_percent: match a.text_bytes {
+                0 => None,
+                bytes => Some(text_bytes.delta as f64 * 100.0 / bytes as f64),
+            },
             isa: IsaGen::ALL
                 .into_iter()
                 .map(|g| {
