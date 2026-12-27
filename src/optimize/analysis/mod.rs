@@ -5,18 +5,16 @@ pub mod cfg;
 pub mod dependencies;
 pub mod liveness;
 
-pub use cfg::{BasicBlock, FunctionCfg, NaturalLoop, WholeImageTargets};
+pub use cfg::{FunctionCfg, WholeImageTargets};
 pub use dependencies::{
-    BYTE_MASK_8H, BYTE_MASK_8L, BYTE_MASK_16, BYTE_MASK_32, BYTE_MASK_64, BlockDag, DepEdge,
-    DepKind, EFLAGS_AF, EFLAGS_ARITH_MASK, EFLAGS_CF, EFLAGS_DF, EFLAGS_OF, EFLAGS_PF, EFLAGS_SF,
-    EFLAGS_ZF, LANE_0_32, LANE_32_64, LANE_64_128, LANE_128_256, LANE_256_512, LANE_ALL_256,
-    LANE_ALL_512, LANE_LOW_64, LANE_LOW_128, LANE_UPPER_128_256, LANE_UPPER_256_512,
-    LANE_UPPER_ALL, MachineInsn, MemAccess, MemAccessDir, RegAccess, SimdLaneBehavior, StackSlot,
-    gpr_info, rflags_bits_to_mask, vec_info,
+    BYTE_MASK_64, BlockDag, DepKind, EFLAGS_AF, EFLAGS_ARITH_MASK, EFLAGS_CF, EFLAGS_OF, EFLAGS_PF,
+    EFLAGS_SF, EFLAGS_ZF, LANE_0_32, LANE_ALL_256, LANE_ALL_512, LANE_LOW_64, LANE_LOW_128,
+    LANE_UPPER_ALL, MachineInsn, MemAccessDir, SimdLaneBehavior, gpr_info, rflags_bits_to_mask,
+    vec_info,
 };
 pub use liveness::{
-    BlockLiveness, FunctionLiveness, LaneState, LaneStateTable, NUM_GPRS, NUM_LANES, NUM_SIMD,
-    RegState, StackSlotKey, analyze_function_liveness, upper_known_zero_in_table,
+    FunctionLiveness, NUM_GPRS, NUM_SIMD, RegState, StackSlotKey, analyze_function_liveness,
+    upper_known_zero_in_table,
 };
 
 use crate::audit::model::LoadedImage;

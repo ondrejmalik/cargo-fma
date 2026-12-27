@@ -1,142 +1,188 @@
 //! Whole-image target discovery, basic-block CFG construction, dominator
 //! tree computation, and natural loop detection.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ops::{Bound, Range};
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use rayon::prelude::*;
 
-use crate::audit::model::{FunctionSpan, LoadedImage};
+#[cfg(test)]
+use crate::audit::model::FunctionSpan;
+use crate::audit::model::LoadedImage;
 
-/// Conservative set of virtual addresses that may be jumped to, called, or
-/// entered from anywhere in the loaded image.
+const RDATA_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Conservative sorted, deduplicated set of virtual addresses that may be
+/// jumped to, called, or entered from anywhere in the loaded image.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WholeImageTargets {
-    targets: BTreeSet<u64>,
+    targets: Vec<u64>,
 }
 
 impl WholeImageTargets {
     /// Collect direct branch/call targets, symbol/export/IAT entries, function
     /// entry points, and code pointers stored in `.rdata`.
     pub fn build(image: &LoadedImage) -> Self {
-        let mut targets = BTreeSet::new();
-
-        for &va in image.native_symbols.keys() {
-            targets.insert(va);
-        }
-        for &va in image.iat_thunks.keys() {
-            targets.insert(va);
-        }
-        for span in &image.functions {
-            targets.insert(span.start_va);
-        }
-
-        let text_ranges: Vec<(u64, u64)> = if !image.text_sections.is_empty() {
+        let mut text_ranges: Vec<(u64, u64)> = if !image.text_sections.is_empty() {
             image
                 .text_sections
                 .iter()
-                .map(|sec| {
-                    (
-                        sec.start_va,
-                        sec.start_va.saturating_add(sec.bytes.len() as u64),
-                    )
+                .filter_map(|sec| {
+                    let end = sec.start_va.saturating_add(sec.bytes.len() as u64);
+                    (sec.start_va < end).then_some((sec.start_va, end))
                 })
                 .collect()
         } else {
             image
                 .functions
                 .iter()
-                .map(|span| (span.start_va, span.end_va))
+                .filter_map(|span| {
+                    (span.start_va < span.end_va).then_some((span.start_va, span.end_va))
+                })
                 .collect()
         };
-
-        let in_text = |va: u64| -> bool {
-            text_ranges
-                .iter()
-                .any(|&(start, end)| va >= start && va < end)
-        };
-
-        if !image.text_sections.is_empty() {
-            for sec in &image.text_sections {
-                collect_code_targets(&sec.bytes, sec.start_va, &in_text, &mut targets);
-            }
-        } else {
-            for span in &image.functions {
-                collect_code_targets(&span.bytes, span.start_va, &in_text, &mut targets);
+        text_ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged_ranges: Vec<(u64, u64)> = Vec::with_capacity(text_ranges.len());
+        for (start, end) in text_ranges {
+            if let Some(last) = merged_ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged_ranges.push((start, end));
             }
         }
+
+        let min_text_va = merged_ranges.first().map_or(0, |&(s, _)| s);
+        let max_text_va = merged_ranges.last().map_or(0, |&(_, e)| e);
+        let in_text = |va: u64| -> bool {
+            if va < min_text_va || va >= max_text_va {
+                return false;
+            }
+            if merged_ranges.len() == 1 {
+                return true;
+            }
+            let idx = merged_ranges.partition_point(|&(start, _)| start <= va);
+            idx > 0 && va < merged_ranges[idx - 1].1
+        };
+
+        let mut targets = if !image.functions.is_empty() {
+            image
+                .functions
+                .par_iter()
+                .fold(Vec::new, |mut local, span| {
+                    collect_code_targets(&span.bytes, span.start_va, &in_text, &mut local);
+                    local
+                })
+                .reduce(Vec::new, merge_vecs)
+        } else {
+            image
+                .text_sections
+                .par_iter()
+                .fold(Vec::new, |mut local, sec| {
+                    collect_code_targets(&sec.bytes, sec.start_va, &in_text, &mut local);
+                    local
+                })
+                .reduce(Vec::new, merge_vecs)
+        };
 
         // Conservatively treat aligned 64-bit pointers in read-only data that
         // land inside executable ranges as possible indirect-branch/vtable targets.
+        let mut rdata_chunks: Vec<&[u8]> = Vec::new();
         for (&base_va, bytes) in &image.rdata_bytes {
             let align_skip = ((8 - (base_va % 8)) % 8) as usize;
-            let mut offset = align_skip;
-            while offset + 8 <= bytes.len() {
-                let ptr = u64::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                    bytes[offset + 4],
-                    bytes[offset + 5],
-                    bytes[offset + 6],
-                    bytes[offset + 7],
-                ]);
-                if in_text(ptr) {
-                    targets.insert(ptr);
-                }
-                offset += 8;
+            if let Some(aligned) = bytes.get(align_skip..) {
+                rdata_chunks.extend(aligned.chunks(RDATA_CHUNK_BYTES));
             }
         }
+        let rdata_targets = rdata_chunks
+            .into_par_iter()
+            .fold(Vec::new, |mut local, chunk| {
+                let (slots, _) = chunk.as_chunks::<8>();
+                for slot in slots {
+                    let ptr = u64::from_le_bytes(*slot);
+                    if in_text(ptr) {
+                        local.push(ptr);
+                    }
+                }
+                local
+            })
+            .reduce(Vec::new, merge_vecs);
+
+        targets.reserve(
+            image.native_symbols.len()
+                + image.iat_thunks.len()
+                + image.functions.len()
+                + rdata_targets.len(),
+        );
+        targets.extend(image.native_symbols.keys().copied());
+        targets.extend(image.iat_thunks.keys().copied());
+        targets.extend(image.functions.iter().map(|span| span.start_va));
+        targets.extend(rdata_targets);
+
+        targets.par_sort_unstable();
+        targets.dedup();
 
         Self { targets }
     }
 
+    #[cfg(test)]
     pub fn from_targets(targets: BTreeSet<u64>) -> Self {
-        Self { targets }
+        Self {
+            targets: targets.into_iter().collect(),
+        }
     }
 
+    #[cfg(test)]
     pub fn contains(&self, va: u64) -> bool {
-        self.targets.contains(&va)
+        self.targets.binary_search(&va).is_ok()
     }
 
     /// Returns `true` if any known target lies strictly inside `(start_va, end_va)`.
     /// Entry at `start_va` itself is permitted.
     pub fn has_interior(&self, start_va: u64, end_va: u64) -> bool {
-        if start_va >= end_va {
+        if start_va.saturating_add(1) >= end_va {
             return false;
         }
-        self.targets
-            .range((Bound::Excluded(start_va), Bound::Excluded(end_va)))
-            .next()
-            .is_some()
+        let idx = self.targets.partition_point(|&va| va <= start_va);
+        self.targets.get(idx).is_some_and(|&va| va < end_va)
     }
 
-    pub fn targets_in_range(&self, start_va: u64, end_va: u64) -> Vec<u64> {
-        self.targets
-            .range((Bound::Included(start_va), Bound::Excluded(end_va)))
-            .copied()
-            .collect()
-    }
-
-    pub fn targets(&self) -> &BTreeSet<u64> {
-        &self.targets
+    pub fn targets_in_range(&self, start_va: u64, end_va: u64) -> &[u64] {
+        if start_va >= end_va {
+            return &[];
+        }
+        let start = self.targets.partition_point(|&va| va < start_va);
+        let end = self.targets[start..].partition_point(|&va| va < end_va) + start;
+        &self.targets[start..end]
     }
 
     pub fn len(&self) -> usize {
         self.targets.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
+}
+
+fn merge_vecs(mut a: Vec<u64>, mut b: Vec<u64>) -> Vec<u64> {
+    if a.len() < b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.extend(b);
+    a
 }
 
 fn collect_code_targets(
     bytes: &[u8],
     start_va: u64,
     in_text: &impl Fn(u64) -> bool,
-    targets: &mut BTreeSet<u64>,
+    targets: &mut Vec<u64>,
 ) {
     let mut decoder = Decoder::with_ip(64, bytes, start_va, DecoderOptions::NONE);
     let mut instr = Instruction::default();
@@ -150,7 +196,7 @@ fn collect_code_targets(
             | FlowControl::ConditionalBranch
             | FlowControl::Call => {
                 if let Some(target) = direct_branch_target(&instr) {
-                    targets.insert(target);
+                    targets.push(target);
                 }
             }
             _ => {}
@@ -158,7 +204,7 @@ fn collect_code_targets(
         if instr.is_ip_rel_memory_operand() {
             let mem_va = instr.ip_rel_memory_address();
             if in_text(mem_va) {
-                targets.insert(mem_va);
+                targets.push(mem_va);
             }
         }
     }
@@ -193,6 +239,7 @@ pub struct BasicBlock {
 }
 
 /// A natural loop identified via dominator back-edges.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NaturalLoop {
     pub header: usize,
@@ -200,20 +247,23 @@ pub struct NaturalLoop {
     pub blocks: BTreeSet<usize>,
 }
 
-/// Per-function control-flow graph with dominators and natural loops.
+/// Per-function control-flow graph.
 #[derive(Clone, Debug)]
 pub struct FunctionCfg {
-    pub start_va: u64,
-    pub end_va: u64,
     pub insns: Vec<Instruction>,
     pub blocks: Vec<BasicBlock>,
+    #[cfg(test)]
     pub idom: Vec<Option<usize>>,
+    #[cfg(test)]
     pub loops: Vec<NaturalLoop>,
+    #[cfg(test)]
     pub has_unknown_cf: bool,
+    #[cfg(test)]
     pub has_interior_target: bool,
 }
 
 impl FunctionCfg {
+    #[cfg(test)]
     pub fn build(span: &FunctionSpan, whole_targets: Option<&WholeImageTargets>) -> Self {
         let mut decoder = Decoder::with_ip(64, &span.bytes, span.start_va, DecoderOptions::NONE);
         let mut insns = Vec::new();
@@ -233,13 +283,15 @@ impl FunctionCfg {
     ) -> Self {
         if insns.is_empty() {
             return Self {
-                start_va,
-                end_va,
                 insns,
                 blocks: Vec::new(),
+                #[cfg(test)]
                 idom: Vec::new(),
+                #[cfg(test)]
                 loops: Vec::new(),
+                #[cfg(test)]
                 has_unknown_cf: false,
+                #[cfg(test)]
                 has_interior_target: false,
             };
         }
@@ -253,22 +305,30 @@ impl FunctionCfg {
         let mut leaders: BTreeSet<usize> = BTreeSet::new();
         leaders.insert(0);
 
+        #[cfg(test)]
         let mut has_unknown_cf = false;
+        #[cfg(test)]
         let mut has_interior_target = false;
 
         if let Some(wt) = whole_targets {
-            for target_va in wt.targets_in_range(start_va, end_va) {
+            for &target_va in wt.targets_in_range(start_va, end_va) {
                 if let Some(&idx) = insn_starts.get(&target_va) {
                     leaders.insert(idx);
-                } else if target_va > start_va {
-                    has_interior_target = true;
+                } else {
+                    #[cfg(test)]
+                    if target_va > start_va {
+                        has_interior_target = true;
+                    }
                 }
             }
         }
 
         for (idx, insn) in insns.iter().enumerate() {
             if insn.is_invalid() {
-                has_unknown_cf = true;
+                #[cfg(test)]
+                {
+                    has_unknown_cf = true;
+                }
                 if idx + 1 < insns.len() {
                     leaders.insert(idx + 1);
                 }
@@ -279,8 +339,11 @@ impl FunctionCfg {
                     if let Some(target) = direct_branch_target(insn) {
                         if let Some(&t_idx) = insn_starts.get(&target) {
                             leaders.insert(t_idx);
-                        } else if target >= start_va && target < end_va {
-                            has_interior_target = true;
+                        } else {
+                            #[cfg(test)]
+                            if target >= start_va && target < end_va {
+                                has_interior_target = true;
+                            }
                         }
                     }
                     if idx + 1 < insns.len() {
@@ -291,8 +354,11 @@ impl FunctionCfg {
                     if let Some(target) = direct_branch_target(insn) {
                         if let Some(&t_idx) = insn_starts.get(&target) {
                             leaders.insert(t_idx);
-                        } else if target >= start_va && target < end_va {
-                            has_interior_target = true;
+                        } else {
+                            #[cfg(test)]
+                            if target >= start_va && target < end_va {
+                                has_interior_target = true;
+                            }
                         }
                     }
                     if idx + 1 < insns.len() {
@@ -300,18 +366,25 @@ impl FunctionCfg {
                     }
                 }
                 FlowControl::IndirectBranch => {
-                    has_unknown_cf = true;
+                    #[cfg(test)]
+                    {
+                        has_unknown_cf = true;
+                    }
                     if idx + 1 < insns.len() {
                         leaders.insert(idx + 1);
                     }
                 }
                 FlowControl::IndirectCall => {
-                    has_unknown_cf = true;
+                    #[cfg(test)]
+                    {
+                        has_unknown_cf = true;
+                    }
                 }
                 FlowControl::Return
                 | FlowControl::Exception
                 | FlowControl::Interrupt
                 | FlowControl::XbeginXabortXend => {
+                    #[cfg(test)]
                     if matches!(
                         insn.flow_control(),
                         FlowControl::Exception
@@ -325,6 +398,7 @@ impl FunctionCfg {
                     }
                 }
                 FlowControl::Call => {
+                    #[cfg(test)]
                     if let Some(target) = direct_branch_target(insn)
                         && target > start_va
                         && target < end_va
@@ -353,7 +427,10 @@ impl FunctionCfg {
                 for insn in &insns[start_idx..end_idx] {
                     if wt.has_interior(insn.ip(), insn.next_ip()) {
                         block_interior = true;
-                        has_interior_target = true;
+                        #[cfg(test)]
+                        {
+                            has_interior_target = true;
+                        }
                         break;
                     }
                 }
@@ -457,21 +534,26 @@ impl FunctionCfg {
             }
         }
 
+        #[cfg(test)]
         let idom = compute_dominators(&blocks);
+        #[cfg(test)]
         let loops = detect_natural_loops(&blocks, &idom);
 
         Self {
-            start_va,
-            end_va,
             insns,
             blocks,
+            #[cfg(test)]
             idom,
+            #[cfg(test)]
             loops,
+            #[cfg(test)]
             has_unknown_cf,
+            #[cfg(test)]
             has_interior_target,
         }
     }
 
+    #[cfg(test)]
     pub fn block_containing_va(&self, va: u64) -> Option<usize> {
         let idx = self
             .blocks
@@ -484,6 +566,7 @@ impl FunctionCfg {
     }
 
     /// Returns `true` if `dominator` dominates `node` (including `dominator == node`).
+    #[cfg(test)]
     pub fn dominates(&self, dominator: usize, node: usize) -> bool {
         if dominator >= self.blocks.len() || node >= self.blocks.len() {
             return false;
@@ -506,14 +589,7 @@ impl FunctionCfg {
         false
     }
 
-    pub fn loop_blocks(&self) -> BTreeSet<usize> {
-        let mut set = BTreeSet::new();
-        for lp in &self.loops {
-            set.extend(&lp.blocks);
-        }
-        set
-    }
-
+    #[cfg(test)]
     pub fn is_in_loop(&self, block_id: usize) -> bool {
         self.loops.iter().any(|lp| lp.blocks.contains(&block_id))
     }
@@ -552,6 +628,7 @@ fn compute_rpo(blocks: &[BasicBlock]) -> Vec<usize> {
 }
 
 /// Cooper-Harvey-Kennedy iterative dominator algorithm.
+#[cfg(test)]
 fn compute_dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
     let n = blocks.len();
     if n == 0 {
@@ -621,6 +698,7 @@ fn compute_dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
     idom
 }
 
+#[cfg(test)]
 fn dominates_in(idom: &[Option<usize>], dominator: usize, node: usize) -> bool {
     if dominator == node {
         return true;
@@ -640,6 +718,7 @@ fn dominates_in(idom: &[Option<usize>], dominator: usize, node: usize) -> bool {
     false
 }
 
+#[cfg(test)]
 fn detect_natural_loops(blocks: &[BasicBlock], idom: &[Option<usize>]) -> Vec<NaturalLoop> {
     let mut by_header: BTreeMap<usize, NaturalLoop> = BTreeMap::new();
 
@@ -795,5 +874,107 @@ mod tests {
         };
         let targets = WholeImageTargets::build(&image);
         assert!(targets.contains(0x1001));
+    }
+
+    #[test]
+    fn whole_image_targets_range_and_interior_queries() {
+        let targets = WholeImageTargets::from_targets(BTreeSet::from([10, 20, 30]));
+        assert_eq!(targets.len(), 3);
+        assert!(!targets.is_empty());
+        assert!(targets.contains(10));
+        assert!(targets.contains(20));
+        assert!(!targets.contains(15));
+
+        assert!(!targets.has_interior(10, 10));
+        assert!(!targets.has_interior(10, 11));
+        assert!(!targets.has_interior(10, 20));
+        assert!(targets.has_interior(10, 21));
+        assert!(targets.has_interior(9, 11));
+        assert!(!targets.has_interior(9, 10));
+        assert!(!targets.has_interior(30, 40));
+        assert!(!targets.has_interior(u64::MAX - 1, u64::MAX));
+        assert!(!targets.has_interior(u64::MAX, u64::MAX));
+
+        assert_eq!(targets.targets_in_range(10, 20), &[10]);
+        assert_eq!(targets.targets_in_range(10, 21), &[10, 20]);
+        assert_eq!(targets.targets_in_range(10, 31), &[10, 20, 30]);
+        assert_eq!(targets.targets_in_range(20, 20), &[] as &[u64]);
+        assert_eq!(targets.targets_in_range(30, 10), &[] as &[u64]);
+        assert_eq!(targets.targets_in_range(31, 40), &[] as &[u64]);
+        assert_eq!(targets.targets_in_range(0, 10), &[] as &[u64]);
+
+        let empty = WholeImageTargets::default();
+        assert!(empty.is_empty());
+        assert!(!empty.contains(10));
+        assert!(!empty.has_interior(0, u64::MAX));
+        assert_eq!(empty.targets_in_range(0, u64::MAX), &[] as &[u64]);
+    }
+
+    #[test]
+    fn whole_image_targets_falls_back_to_text_sections_when_functions_empty() {
+        // nop (0x1000), jmp 0x1000 (0x1001..0x1003), ret (0x1003)
+        let code = vec![0x90, 0xeb, 0xfd, 0xc3];
+        let image = LoadedImage {
+            format: BinaryFormat::Pe64,
+            abi: CallAbi::Win64,
+            image_base: 0x1000,
+            image_size: 0x100,
+            text_sections: vec![TextSection {
+                name: ".text".into(),
+                start_va: 0x1000,
+                bytes: code,
+            }],
+            functions: Vec::new(),
+            ..LoadedImage::default()
+        };
+        let targets = WholeImageTargets::build(&image);
+        assert!(targets.contains(0x1000));
+        assert_eq!(targets.len(), 1);
+    }
+
+    #[test]
+    fn whole_image_targets_parallel_rdata_scans_across_chunks() {
+        let code = vec![0x90; 0x20];
+        // Unaligned base_va (skip 5 bytes to reach 0x2008 alignment).
+        let base_va = 0x2003u64;
+        let align_skip = 5usize;
+        let mut rdata = vec![0u8; align_skip + RDATA_CHUNK_BYTES + 16];
+        // Pointer at start of chunk 0 (0x2008).
+        rdata[align_skip..align_skip + 8].copy_from_slice(&0x1004u64.to_le_bytes());
+        // Pointer right at end of chunk 0.
+        let end_c0 = align_skip + RDATA_CHUNK_BYTES - 8;
+        rdata[end_c0..end_c0 + 8].copy_from_slice(&0x1008u64.to_le_bytes());
+        // Pointer at start of chunk 1.
+        let start_c1 = align_skip + RDATA_CHUNK_BYTES;
+        rdata[start_c1..start_c1 + 8].copy_from_slice(&0x100cu64.to_le_bytes());
+        // Duplicate pointer and out-of-range pointer.
+        rdata[start_c1 + 8..start_c1 + 16].copy_from_slice(&0x100cu64.to_le_bytes());
+
+        let image = LoadedImage {
+            format: BinaryFormat::Pe64,
+            abi: CallAbi::Win64,
+            image_base: 0x1000,
+            image_size: 0x100000,
+            text_sections: vec![TextSection {
+                name: ".text".into(),
+                start_va: 0x1000,
+                bytes: code.clone(),
+            }],
+            functions: vec![FunctionSpan {
+                start_va: 0x1000,
+                end_va: 0x1020,
+                bytes: code,
+                raw_name: None,
+                section_index: Some(0),
+            }],
+            rdata_bytes: BTreeMap::from([(base_va, rdata)]),
+            ..LoadedImage::default()
+        };
+
+        let targets = WholeImageTargets::build(&image);
+        assert_eq!(
+            targets.targets_in_range(0x1000, 0x1020),
+            &[0x1000, 0x1004, 0x1008, 0x100c]
+        );
     }
 }
