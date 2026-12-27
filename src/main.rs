@@ -1,6 +1,7 @@
 mod audit;
 mod ir;
 mod linker;
+mod optimize;
 
 use std::env;
 use std::io::Write as _;
@@ -18,6 +19,8 @@ SUBCOMMANDS:
     nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
     audit      Disassemble a binary/object and report SSE, VEX 128/256, EVEX/AVX-512, and FMA3
                Run cargo fma audit --help for audit options.
+    optimize   Analyze and rewrite Windows PE64 binaries for AMD Zen 2 (fail-closed, fixed-address)
+               Run cargo fma optimize --help for optimizer options.
     completions bash|powershell
                Emit shell completion definitions for cargo-fma and cargo fma.
 
@@ -56,6 +59,8 @@ FILTERS:
 VIEWS AND ANALYSIS:
     --matrix <width|op|mem|enc>,<width|op|mem|enc>
     --fma-window <N>     Maximum mul-to-add/sub instruction distance (default: 8)
+    --vex-opportunities  Static SSE copy folds, assumptions and exact RVAs
+                        One-shot view with --top N and/or --json. Requires no AVX host.
     --sym <REGEX>        Select functions by symbol
     --crate <PREFIX>     Select functions by namespace prefix
     --top <N>            Rank and display the top N functions
@@ -114,6 +119,29 @@ EXAMPLES:
     cargo fma audit --diff base.exe new.exe --top 10 --sort fma-delta
     cargo fma audit new.exe --json --fail-on-unfused 0 --fail-on-hazards 0
     cargo fma audit my_app --top 10 --mca --interactive
+"#;
+
+const OPTIMIZE_HELP: &str = r#"cargo-fma optimize — Fail-closed fixed-address PE64 optimizer for AMD Zen 2
+
+USAGE:
+    cargo fma optimize <BINARY> [OPTIONS]
+
+OPTIONS:
+    --analyze              Run machine-level IR/CFG/liveness analysis (default)
+    --inspect <0xRVA>      Inspect a single function by hexadecimal RVA
+    --passes <CSV>         Comma-separated pass list (e.g. sse_to_vex,zeroing,addressing)
+    --mode <strict|contract> Semantic mode (default: strict; FMA requires contract)
+    --cpu <CPU>            Target CPU model (default: znver2)
+    --top <N>              Number of top functions to display (default: 10)
+    --json                 Emit structured JSON report or apply manifest
+    --verify               Verify candidate transformations before emitting plan
+    --plan <PATH>          Write serialized TransformPlan JSON to PATH
+    --apply <PLAN|auto>    Apply verified TransformPlan (or auto-plan) to --output
+    --output <PATH>        Output PE64 path (never overwrites input in-place)
+    --mca                  Cross-check candidates with llvm-mca when available
+    --profile <PATH>       Load zen2top.exe JSON report or normalized ProfileData JSON
+    --budget <MS>          Time budget in milliseconds for search/superopt
+    -h, --help             Show optimize help.
 "#;
 
 const BASH_COMPLETIONS: &str = r###"# cargo-fma completion (Bash). Source this generated script.
@@ -244,6 +272,7 @@ fn complete_arguments(args: &[String]) -> Result<(), String> {
         let prefix = args.first().map_or("", String::as_str);
         [
             "audit",
+            "optimize",
             "fast",
             "contract",
             "nuclear",
@@ -558,6 +587,17 @@ fn main() -> ExitCode {
                 print_help(AUDIT_HELP)
             } else {
                 audit::run_cli(rest)
+            }
+        }
+        Some(("optimize", rest)) => {
+            if rest
+                .iter()
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+            {
+                print_help(OPTIMIZE_HELP)
+            } else {
+                optimize::run_cli(rest)
             }
         }
         Some((other, _)) => Err(format!(

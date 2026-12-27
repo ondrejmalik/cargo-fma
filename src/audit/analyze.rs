@@ -16,6 +16,8 @@ use super::model::{
 
 #[path = "inspect.rs"]
 pub(super) mod inspect;
+#[path = "vex.rs"]
+pub(super) mod vex;
 
 /// Decode each span independently, sharing scratch storage within each Rayon job.
 pub(super) fn analyze_image(

@@ -1,12 +1,12 @@
 mod analyze;
 mod interactive;
-mod loader;
-mod mca;
+pub(crate) mod loader;
+pub(crate) mod mca;
 #[expect(
     dead_code,
     reason = "Later audit stages consume the remaining shared model"
 )]
-mod model;
+pub(crate) mod model;
 pub(crate) mod presentation;
 mod render;
 mod symbols;
@@ -66,6 +66,7 @@ fn sort_key(value: &str) -> Result<SortKey, String> {
 #[derive(Clone, Default)]
 struct OutputOptions {
     baseline: Option<PathBuf>,
+    vex_opportunities: bool,
     json: bool,
     color: ColorChoice,
     width: Option<usize>,
@@ -94,8 +95,14 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     // A non-option immediately after a leading --dbghelp is the binary
     // unless a second positional path establishes it as the proxy DLL.
     let mut ambiguous_dbghelp = false;
+    let mut other_view = false;
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
+        other_view |= arg.starts_with('-')
+            && !matches!(
+                arg.as_str(),
+                "--vex-opportunities" | "--top" | "--json" | "--"
+            );
         let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
         if matches!(option, "--color" | "--width") {
             let value = arg
@@ -147,6 +154,10 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             "--spill" => f.with_mem(MemMode::StackSpill),
             "--leg" => f.with_encoding(Encoding::Legacy),
             "--vex" => f.with_encoding(Encoding::Vex),
+            "--vex-opportunities" => {
+                output.vex_opportunities = true;
+                f
+            }
             "--evex" => f.with_encoding(Encoding::Evex),
             "--pdb" => {
                 let value = args
@@ -392,6 +403,9 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
             }
         };
     }
+    if output.vex_opportunities && other_view {
+        return Err("--vex-opportunities accepts one binary and only --top and --json".into());
+    }
     if config.dbghelp.is_none() && (config.dbghelp_no_map || config.dbghelp_fuzzy) {
         return Err("--dbghelp-no-map and --dbghelp-fuzzy require --dbghelp".into());
     }
@@ -448,7 +462,7 @@ fn parse_cli(args: &[String]) -> Result<(PathBuf, AuditConfig, OutputOptions), S
     if output.json && (config.print_asm_cmds || config.fast_mode_hint || config.fma_obj.is_some()) {
         return Err("--json exports structured metrics; text-only assembly views cannot be combined with it".into());
     }
-    if output.json && !config.diff && config.top.is_none() {
+    if output.json && !output.vex_opportunities && !config.diff && config.top.is_none() {
         config.top = Some(5);
     }
     if output.interactive && (output.json || output.has_thresholds()) {
@@ -493,6 +507,7 @@ const AUDIT_FLAGS: &[&str] = &[
     "--spill",
     "--leg",
     "--vex",
+    "--vex-opportunities",
     "--evex",
     "--isa",
     "--matrix",
@@ -1615,6 +1630,11 @@ fn audit_output_with_options(
     config: &AuditConfig,
     options: &OutputOptions,
 ) -> Result<AuditOutput, String> {
+    if options.vex_opportunities {
+        let image =
+            loader::load_image(path, false).map_err(|error| safe_legacy_output(error, false))?;
+        return analyze::vex::output(&image, config.top, options.json).map(|s| (s, Ok(())));
+    }
     if let Some(baseline) = options.baseline.as_deref() {
         return diff_output(baseline, path, config, options);
     }
@@ -2078,6 +2098,9 @@ impl AuditSession {
         } else {
             parse_cli(args)?
         };
+        if options.vex_opportunities {
+            return Err("run --vex-opportunities as a one-shot audit".into());
+        }
         options.interactive = true;
         if !args
             .iter()

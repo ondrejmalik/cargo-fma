@@ -15,7 +15,7 @@ use super::model::{BinaryFormat, CallAbi, FunctionSpan, LoadedImage, TextSection
 type Range = (u64, u64);
 
 /// Read a supported binary or a JIT disassembly without executing it.
-pub(super) fn load_image(path: &Path, require_jit_footer: bool) -> Result<LoadedImage, String> {
+pub(crate) fn load_image(path: &Path, require_jit_footer: bool) -> Result<LoadedImage, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     load_bytes(&bytes, require_jit_footer).map_err(|e| format!("{}: {e}", path.display()))
 }
