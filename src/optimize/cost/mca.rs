@@ -272,15 +272,6 @@ pub fn compare_with_mca(
     })
 }
 
-/// Returns `true` when `llvm-mca` confirms no throughput/cycle regression and at least
-/// one improvement in reciprocal throughput, cycles, or uops.
-pub fn is_mca_improvement(delta: &McaPairDelta) -> bool {
-    const EPS: f64 = 1e-6;
-    delta.rthroughput_delta <= EPS
-        && delta.cycles_delta <= 0
-        && (delta.rthroughput_delta < -EPS || delta.cycles_delta < 0 || delta.uops_delta < 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

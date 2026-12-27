@@ -148,6 +148,7 @@ impl RegState {
         self.is_simd_lane_live(idx, LANE_UPPER_ALL)
     }
 
+    #[cfg(test)]
     pub const fn is_flag_live(&self, flag_mask: u32) -> bool {
         (self.flags & flag_mask) != 0
     }
@@ -173,15 +174,6 @@ pub struct FunctionLiveness {
 }
 
 impl FunctionLiveness {
-    /// Returns `true` if all upper lanes (`128..512`) of `reg_idx` are proven zero
-    /// upon entering `block_id`.
-    pub fn upper_known_zero_at_block_entry(&self, block_id: usize, reg_idx: u8) -> bool {
-        let Some(blk) = self.blocks.get(block_id) else {
-            return false;
-        };
-        upper_known_zero_in_table(&blk.lane_state_in, reg_idx)
-    }
-
     /// Returns a 16-bit mask of vector registers whose upper lanes are proven zero
     /// immediately BEFORE `insns[insn_idx]` in `block_id`.
     pub fn upper_known_zero_before_insn(
@@ -404,8 +396,8 @@ fn abi_return_live_out(abi: CallAbi) -> RegState {
             }
             // XMM0 (return) + XMM6..XMM15 low-128 NV.
             state.simd[0] = LANE_LOW_128;
-            for idx in 6..NUM_SIMD {
-                state.simd[idx] = LANE_LOW_128;
+            for slot in &mut state.simd[6..NUM_SIMD] {
+                *slot = LANE_LOW_128;
             }
         }
         CallAbi::SysV => {
@@ -468,38 +460,37 @@ pub fn transfer_liveness_backward(state: &mut RegState, insn: &MachineInsn, abi:
     }
 
     // 3. Handle register zero idioms: they define their dst without reading it.
-    if insn.is_zero_idiom {
-        if let Some(dst) = insn.explicit_writes.first()
-            && !dst.is_cond_write
+    if insn.is_zero_idiom
+        && let Some(dst) = insn.explicit_writes.first()
+        && !dst.is_cond_write
+    {
+        if let Some((idx, _, zext)) = gpr_info(dst.reg)
+            && (idx as usize) < NUM_GPRS
         {
-            if let Some((idx, _, zext)) = gpr_info(dst.reg)
-                && (idx as usize) < NUM_GPRS
-            {
-                state.gprs[idx as usize] &= if zext { 0 } else { !dst.byte_mask };
-                return;
-            }
-            if let Some((idx, _)) = vec_info(dst.reg)
-                && (idx as usize) < NUM_SIMD
-            {
-                match insn.simd_lane_behavior {
-                    SimdLaneBehavior::PreserveUpper { written_lanes, .. } => {
-                        state.simd[idx as usize] &= !written_lanes;
-                    }
-                    SimdLaneBehavior::ZeroUpper {
-                        written_lanes,
-                        zeroed_lanes,
-                    } => {
-                        state.simd[idx as usize] &= !(written_lanes | zeroed_lanes);
-                    }
-                    SimdLaneBehavior::FullWrite { written_lanes } => {
-                        state.simd[idx as usize] &= !written_lanes;
-                    }
-                    _ => {
-                        state.simd[idx as usize] &= !LANE_LOW_128;
-                    }
+            state.gprs[idx as usize] &= if zext { 0 } else { !dst.byte_mask };
+            return;
+        }
+        if let Some((idx, _)) = vec_info(dst.reg)
+            && (idx as usize) < NUM_SIMD
+        {
+            match insn.simd_lane_behavior {
+                SimdLaneBehavior::PreserveUpper { written_lanes, .. } => {
+                    state.simd[idx as usize] &= !written_lanes;
                 }
-                return;
+                SimdLaneBehavior::ZeroUpper {
+                    written_lanes,
+                    zeroed_lanes,
+                } => {
+                    state.simd[idx as usize] &= !(written_lanes | zeroed_lanes);
+                }
+                SimdLaneBehavior::FullWrite { written_lanes } => {
+                    state.simd[idx as usize] &= !written_lanes;
+                }
+                _ => {
+                    state.simd[idx as usize] &= !LANE_LOW_128;
+                }
             }
+            return;
         }
     }
 
@@ -615,8 +606,8 @@ fn apply_call_backward(state: &mut RegState, abi: CallAbi) {
             for idx in [0, 1, 2, 8, 9] {
                 state.gprs[idx] = BYTE_MASK_64;
             }
-            for idx in 0..4 {
-                state.simd[idx] |= LANE_LOW_128;
+            for slot in &mut state.simd[..4] {
+                *slot |= LANE_LOW_128;
             }
         }
         CallAbi::SysV => {
@@ -624,8 +615,8 @@ fn apply_call_backward(state: &mut RegState, abi: CallAbi) {
             for idx in [0, 1, 2, 6, 7, 8, 9] {
                 state.gprs[idx] = BYTE_MASK_64;
             }
-            for idx in 0..8 {
-                state.simd[idx] |= LANE_LOW_128;
+            for slot in &mut state.simd[..8] {
+                *slot |= LANE_LOW_128;
             }
         }
         CallAbi::Unknown => {
@@ -646,12 +637,12 @@ pub fn transfer_lane_state_forward(table: &mut LaneStateTable, insn: &MachineIns
         match abi {
             CallAbi::Win64 => {
                 // XMM0..XMM5 fully clobbered; XMM6..XMM15 low-128 preserved, upper volatile.
-                for reg in 0..6 {
-                    table[reg] = [LaneState::Unknown; NUM_LANES];
+                for row in table.iter_mut().take(6) {
+                    *row = [LaneState::Unknown; NUM_LANES];
                 }
-                for reg in 6..NUM_SIMD {
-                    table[reg][3] = LaneState::Unknown;
-                    table[reg][4] = LaneState::Unknown;
+                for row in table.iter_mut().take(NUM_SIMD).skip(6) {
+                    row[3] = LaneState::Unknown;
+                    row[4] = LaneState::Unknown;
                 }
             }
             CallAbi::SysV | CallAbi::Unknown => {

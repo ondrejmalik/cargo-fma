@@ -42,7 +42,6 @@ pub enum PassId {
     MacroFusion,
     MemoryFold,
     SpillElim,
-    VhaddRewrite,
     VzeroupperElim,
     FmaContract,
     Schedule,
@@ -61,7 +60,6 @@ impl PassId {
         Self::MacroFusion,
         Self::MemoryFold,
         Self::SpillElim,
-        Self::VhaddRewrite,
         Self::VzeroupperElim,
         Self::FmaContract,
         Self::Schedule,
@@ -80,7 +78,6 @@ impl PassId {
             Self::MacroFusion => "macro-fusion",
             Self::MemoryFold => "memory-fold",
             Self::SpillElim => "spill-elim",
-            Self::VhaddRewrite => "vhadd-rewrite",
             Self::VzeroupperElim => "vzeroupper-elim",
             Self::FmaContract => "fma-contract",
             Self::Schedule => "schedule",
@@ -100,7 +97,6 @@ impl PassId {
             "macro-fusion" | "macro_fusion" => Some(Self::MacroFusion),
             "memory-fold" | "memory_fold" => Some(Self::MemoryFold),
             "spill-elim" | "spill_elim" => Some(Self::SpillElim),
-            "vhadd-rewrite" | "vhadd_rewrite" => Some(Self::VhaddRewrite),
             "vzeroupper-elim" | "vzeroupper_elim" => Some(Self::VzeroupperElim),
             "fma-contract" | "fma_contract" => Some(Self::FmaContract),
             "schedule" => Some(Self::Schedule),
@@ -203,6 +199,7 @@ pub struct Zen2CostDelta {
 impl Zen2CostDelta {
     /// Returns `true` when `after` strictly improves at least one primary
     /// Zen 2 metric without regressing any of them.
+    #[cfg(test)]
     pub fn is_improvement(&self) -> bool {
         const EPS: f64 = 1e-6;
         let b = &self.before;
@@ -225,16 +222,6 @@ impl Zen2CostDelta {
             && a.bytes <= b.bytes;
         strictly_better && no_regression
     }
-}
-
-/// Encoded fixed-address replacement bytes for a patch site.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EncodedPatch {
-    pub rva: u64,
-    pub orig_bytes: Vec<u8>,
-    pub new_bytes: Vec<u8>,
-    pub orig_asm: String,
-    pub new_asm: String,
 }
 
 /// A single candidate transformation discovered by an optimization pass.
@@ -347,7 +334,7 @@ mod tests {
 
     #[test]
     fn pass_id_round_trips_slugs_and_contract_flag() {
-        assert_eq!(PassId::ALL.len(), 15);
+        assert_eq!(PassId::ALL.len(), 14);
         for &pass in PassId::ALL {
             assert_eq!(PassId::from_slug(pass.as_str()), Some(pass));
             let snake = pass.as_str().replace('-', "_");

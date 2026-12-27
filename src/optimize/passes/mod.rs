@@ -12,7 +12,6 @@ pub mod redundant_test;
 pub mod scheduling;
 pub mod spills;
 pub mod vex;
-pub mod vhadd;
 pub mod vzeroupper;
 pub mod zeroing;
 
@@ -44,7 +43,6 @@ pub struct PassContext<'a> {
     pub image: &'a LoadedImage,
     pub targets: &'a WholeImageTargets,
     pub mode: OptMode,
-    pub cpu: &'a str,
     pub budget_ms: Option<u64>,
     pub next_id: &'a AtomicU64,
 }
@@ -95,16 +93,6 @@ pub fn candidate_benefit_weight(c: &Candidate) -> i128 {
         + i128::from(r.6) * 500
         + i128::from(r.7) * 10;
     score.max(1)
-}
-
-/// Run all enabled passes on one function, collecting accurate binary stats and
-/// returning the maximum-benefit non-overlapping set of verified `Proven` candidates.
-pub fn run_function_passes(
-    ctx: &PassContext<'_>,
-    enabled_passes: &[PassId],
-    span: &FunctionSpan,
-) -> Result<FunctionOptReport, String> {
-    Ok(run_function_passes_with_stats(ctx, enabled_passes, span)?.report)
 }
 
 /// Run all enabled passes on one function and return extra block/zero-load counters.
@@ -216,9 +204,7 @@ pub fn run_function_passes_with_stats(
 
     // Fast skip: do not build CFG, BlockDag, or liveness if no enabled pass can apply.
     let needs_analysis = enabled_passes.iter().any(|p| match p {
-        PassId::SseToVex | PassId::VhaddRewrite | PassId::VzeroupperElim | PassId::FmaContract => {
-            has_simd_or_vex
-        }
+        PassId::SseToVex | PassId::VzeroupperElim | PassId::FmaContract => has_simd_or_vex,
         PassId::RdataZeroIdiom => rdata_zero_loads > 0,
         PassId::SpillElim => has_stack_mem,
         PassId::MacroFusion => has_jcc,
@@ -286,9 +272,6 @@ pub fn run_function_passes_with_stats(
     for &pass in enabled_passes {
         let (mut cands, excl) = match pass {
             PassId::SseToVex => vex::run(ctx, span, &cfg, &liveness, &block_insns, &block_dags),
-            PassId::VhaddRewrite => {
-                vhadd::run(ctx, span, &cfg, &liveness, &block_insns, &block_dags)
-            }
             PassId::VzeroupperElim => {
                 vzeroupper::run(ctx, span, &cfg, &liveness, &block_insns, &block_dags)
             }
@@ -1032,14 +1015,14 @@ mod tests {
 
     fn make_cand(
         id: u64,
-        start_rva: u64,
-        end_rva: u64,
+        span: (u64, u64),
         bytes_saved: i32,
-        crit_before: f64,
-        crit_after: f64,
+        crit: (f64, f64),
         status: VerificationStatus,
         excluded: Option<ExclusionReason>,
     ) -> Candidate {
+        let (start_rva, end_rva) = span;
+        let (crit_before, crit_after) = crit;
         let orig_len = (end_rva - start_rva) as usize;
         let new_len = orig_len.saturating_sub(bytes_saved.max(0) as usize);
         Candidate {
@@ -1083,43 +1066,35 @@ mod tests {
             // Rejected: not proven.
             make_cand(
                 1,
-                0x10,
-                0x15,
+                (0x10, 0x15),
                 3,
-                2.0,
-                1.0,
+                (2.0, 1.0),
                 VerificationStatus::Unsupported,
                 None,
             ),
             // Rejected: already excluded.
             make_cand(
                 2,
-                0x20,
-                0x25,
+                (0x20, 0x25),
                 3,
-                2.0,
-                1.0,
+                (2.0, 1.0),
                 VerificationStatus::Proven,
                 Some(ExclusionReason::FlagsLive),
             ),
             // Duplicate span [0x100, 0x110): id=4 has bigger latency win than id=3.
             make_cand(
                 3,
-                0x100,
-                0x110,
+                (0x100, 0x110),
                 2,
-                3.0,
-                2.0,
+                (3.0, 2.0),
                 VerificationStatus::Proven,
                 None,
             ),
             make_cand(
                 4,
-                0x100,
-                0x110,
+                (0x100, 0x110),
                 1,
-                5.0,
-                2.0,
+                (5.0, 2.0),
                 VerificationStatus::Proven,
                 None,
             ),
@@ -1127,21 +1102,17 @@ mod tests {
             // Combined [0x100, 0x110) + [0x110, 0x120) beats single [0x108, 0x120).
             make_cand(
                 5,
-                0x108,
-                0x120,
+                (0x108, 0x120),
                 4,
-                4.0,
-                2.0,
+                (4.0, 2.0),
                 VerificationStatus::Proven,
                 None,
             ),
             make_cand(
                 6,
-                0x110,
-                0x120,
+                (0x110, 0x120),
                 2,
-                4.0,
-                2.0,
+                (4.0, 2.0),
                 VerificationStatus::Proven,
                 None,
             ),
@@ -1166,11 +1137,9 @@ mod tests {
         let mut exclusions = BTreeMap::new();
         let mut fused = make_cand(
             10,
-            0x200,
-            0x210,
+            (0x200, 0x210),
             0,
-            2.0,
-            2.0,
+            (2.0, 2.0),
             VerificationStatus::Proven,
             None,
         );
@@ -1179,11 +1148,9 @@ mod tests {
         }
         let smaller = make_cand(
             11,
-            0x200,
-            0x210,
+            (0x200, 0x210),
             4,
-            2.0,
-            2.0,
+            (2.0, 2.0),
             VerificationStatus::Proven,
             None,
         );
@@ -1306,7 +1273,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -1386,7 +1352,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -1482,7 +1447,6 @@ mod tests {
             image: &image,
             targets: &interior_targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -1504,7 +1468,6 @@ mod tests {
             image: &image,
             targets: &tmp_targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };

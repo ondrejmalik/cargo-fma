@@ -348,7 +348,6 @@ fn analyze_image(
                 image,
                 targets: &targets,
                 mode: opts.mode,
-                cpu: &opts.cpu,
                 budget_ms: remaining_ms,
                 next_id: &next_id,
             };

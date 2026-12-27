@@ -487,7 +487,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };

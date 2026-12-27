@@ -1067,7 +1067,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode,
-            cpu: "znver2",
             budget_ms: Some(1000),
             next_id: &next_id,
         };
@@ -1163,7 +1162,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: Some(1000),
             next_id: &next_id,
         };
@@ -1266,7 +1264,6 @@ mod tests {
             image: &image,
             targets: &targets,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: Some(1000),
             next_id: &next_id,
         };

@@ -2,8 +2,8 @@
 //! dependency DAG construction (`BlockDag`).
 
 use iced_x86::{
-    CpuidFeature, EncodingKind, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register, RflagsBits,
+    EncodingKind, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register, RflagsBits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,6 @@ pub const LANE_128_256: u8 = 1 << 3;
 pub const LANE_256_512: u8 = 1 << 4;
 pub const LANE_LOW_64: u8 = LANE_0_32 | LANE_32_64;
 pub const LANE_LOW_128: u8 = LANE_0_32 | LANE_32_64 | LANE_64_128;
-pub const LANE_UPPER_128_256: u8 = LANE_128_256;
 pub const LANE_UPPER_256_512: u8 = LANE_256_512;
 pub const LANE_UPPER_ALL: u8 = LANE_128_256 | LANE_256_512;
 pub const LANE_ALL_256: u8 = LANE_LOW_128 | LANE_128_256;
@@ -263,7 +262,6 @@ pub struct MachineInsn {
     pub may_trap: bool,
     pub is_barrier: bool,
     pub is_zero_idiom: bool,
-    pub cpuid_features: Vec<CpuidFeature>,
     pub flow_control: FlowControl,
 }
 
@@ -386,7 +384,6 @@ impl MachineInsn {
         let flags_undef = rflags_bits_to_mask(instr.rflags_undefined());
         let may_trap = detect_may_trap(&instr, &mem_accesses);
         let is_barrier = detect_barrier(&instr);
-        let cpuid_features = instr.cpuid_features().to_vec();
         let len = instr.len() as u8;
 
         Self {
@@ -406,7 +403,6 @@ impl MachineInsn {
             may_trap,
             is_barrier,
             is_zero_idiom,
-            cpuid_features,
             flow_control: instr.flow_control(),
         }
     }
@@ -828,9 +824,7 @@ impl BlockDag {
 
         for i in 0..n {
             let a = &insns[i];
-            for j in (i + 1)..n {
-                let b = &insns[j];
-
+            for (j, b) in insns.iter().enumerate().skip(i + 1) {
                 // Barrier dependency.
                 if a.is_barrier || b.is_barrier {
                     push_edge(i, j, DepKind::Barrier);
@@ -880,14 +874,7 @@ impl BlockDag {
         }
     }
 
-    pub fn preds(&self, idx: usize) -> Vec<&DepEdge> {
-        self.edges.iter().filter(|e| e.to == idx).collect()
-    }
-
-    pub fn succs(&self, idx: usize) -> Vec<&DepEdge> {
-        self.edges.iter().filter(|e| e.from == idx).collect()
-    }
-
+    #[cfg(test)]
     pub fn has_edge(&self, from: usize, to: usize, kind: DepKind) -> bool {
         self.edges
             .iter()

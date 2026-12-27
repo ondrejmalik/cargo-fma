@@ -45,7 +45,6 @@ DEFAULT_ABLATION_PASSES = [
     "macro-fusion",
     "memory-fold",
     "spill-elim",
-    "vhadd-rewrite",
     "vzeroupper-elim",
     "fma-contract",
     "schedule",
@@ -469,6 +468,10 @@ def run_config_matrix(
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", passes_label)
+    if len(safe_label) > 40:
+        import hashlib
+        digest = hashlib.sha1(passes_label.encode("utf-8")).hexdigest()[:10]
+        safe_label = f"{safe_label[:28]}_{digest}"
 
     for spec in KERNELS:
         kmeta = manifest["kernels"][spec.name]
@@ -486,6 +489,27 @@ def run_config_matrix(
                     "mode": mode,
                     "status": "opt_failed",
                     "error": (opt_proc.stderr or opt_proc.stdout).strip()[:400],
+                }
+            )
+            continue
+
+        opt_meta_path = Path(f"{opt_exe}.opt.json")
+        applied_count = None
+        if opt_meta_path.exists():
+            try:
+                opt_meta = json.loads(opt_meta_path.read_text(encoding="utf-8"))
+                applied_count = len(opt_meta.get("applied_patches", []))
+            except (OSError, ValueError):
+                applied_count = None
+        if applied_count == 0:
+            rows.append(
+                {
+                    "kernel": spec.name,
+                    "config": passes_label,
+                    "mode": mode,
+                    "status": "no_patches",
+                    "applied_patches": 0,
+                    "checksum_match": True,
                 }
             )
             continue

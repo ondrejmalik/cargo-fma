@@ -239,7 +239,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -274,7 +273,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -298,7 +296,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -325,7 +322,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -371,7 +367,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -423,7 +418,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -441,7 +435,6 @@ mod tests {
             image: &image2,
             targets: &wt2,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };
@@ -467,7 +460,6 @@ mod tests {
             image: &image,
             targets: &wt,
             mode: OptMode::Strict,
-            cpu: "znver2",
             budget_ms: None,
             next_id: &next_id,
         };

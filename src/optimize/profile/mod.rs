@@ -2,4 +2,4 @@
 
 pub mod zen2top;
 
-pub use zen2top::{classify_bottleneck_shares, load_profile, parse_profile_json};
+pub use zen2top::load_profile;

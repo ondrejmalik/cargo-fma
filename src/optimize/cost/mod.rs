@@ -3,5 +3,5 @@
 pub mod mca;
 pub mod zen2;
 
-pub use mca::{McaPairDelta, McaRegionSummary, compare_with_mca, is_mca_improvement};
+pub use mca::compare_with_mca;
 pub use zen2::{compare_sequences, estimate_sequence, is_pareto_better, zen2_profitable};
