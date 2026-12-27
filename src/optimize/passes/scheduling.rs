@@ -23,7 +23,7 @@ use crate::optimize::model::{
 };
 use crate::optimize::passes::PassContext;
 use crate::optimize::rewrite::{encode_instructions, relocate_rip_relative};
-use crate::optimize::verify::verify_candidate;
+use crate::optimize::verify::{VerifyLiveness, verify_candidate};
 
 const MIN_BLOCK_INSNS: usize = 3;
 const MAX_BLOCK_INSNS: usize = 64;
@@ -263,10 +263,12 @@ pub fn run(
             &repl_insns,
             ctx.mode,
             "zen2-list-schedule",
-            live_gprs,
-            &live_after.simd,
-            live_after.flags,
-            upper_zero,
+            VerifyLiveness {
+                live_gprs,
+                live_simd_lanes: &live_after.simd,
+                live_flags: live_after.flags,
+                orig_upper_known_zero: upper_zero,
+            },
             false,
         );
 

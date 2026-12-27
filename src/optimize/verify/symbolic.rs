@@ -3287,6 +3287,15 @@ fn observable_writes(effects: &[MemEffect]) -> Vec<&MemEffect> {
 // Public verifier entry point
 // ---------------------------------------------------------------------------
 
+/// Liveness and upper-lane state supplied to [`verify_candidate`].
+#[derive(Clone, Copy, Debug)]
+pub struct VerifyLiveness<'a> {
+    pub live_gprs: u16,
+    pub live_simd_lanes: &'a [u8; 16],
+    pub live_flags: u32,
+    pub orig_upper_known_zero: u16,
+}
+
 /// Verify architectural equivalence between `orig` and `repl` under the given liveness,
 /// upper-lane knowledge, `.rdata` zero proof, and optimization mode.
 pub fn verify_candidate(
@@ -3294,12 +3303,15 @@ pub fn verify_candidate(
     repl: &[Instruction],
     mode: OptMode,
     rule_id: &str,
-    live_gprs: u16,
-    live_simd_lanes: &[u8; 16],
-    live_flags: u32,
-    orig_upper_known_zero: u16,
+    liveness: VerifyLiveness<'_>,
     rdata_zero_verified: bool,
 ) -> ProofEvidence {
+    let VerifyLiveness {
+        live_gprs,
+        live_simd_lanes,
+        live_flags,
+        orig_upper_known_zero,
+    } = liveness;
     let mut preconditions = Vec::new();
 
     if orig.is_empty() && repl.is_empty() {
@@ -3570,10 +3582,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "sse_to_vex",
-            0,
-            &live_simd,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ev.status, VerificationStatus::Proven);
@@ -3585,10 +3599,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "sse_to_vex",
-            0,
-            &live_simd,
-            0,
-            1,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 1,
+            },
             false,
         );
         assert_eq!(ev2.status, VerificationStatus::Proven);
@@ -3614,10 +3630,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "sse_to_vex",
-            0,
-            &live_simd,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ev.status, VerificationStatus::Counterexample);
@@ -3650,10 +3668,12 @@ mod tests {
             &bad_repl,
             OptMode::Strict,
             "sse_to_vex",
-            0,
-            &live_simd,
-            0,
-            1,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 1,
+            },
             false,
         );
         assert_eq!(ev.status, VerificationStatus::Counterexample);
@@ -3672,10 +3692,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "cmp0_to_test",
-            0,
-            &[0; 16],
-            FLAG_CF | FLAG_OF | FLAG_SF | FLAG_ZF | FLAG_PF,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &[0; 16],
+                live_flags: FLAG_CF | FLAG_OF | FLAG_SF | FLAG_ZF | FLAG_PF,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ok.status, VerificationStatus::Proven);
@@ -3685,10 +3707,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "cmp0_to_test",
-            0,
-            &[0; 16],
-            FLAG_AF,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &[0; 16],
+                live_flags: FLAG_AF,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(bad.status, VerificationStatus::Counterexample);
@@ -3714,10 +3738,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "imul_to_lea",
-            1,
-            &[0; 16],
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 1,
+                live_simd_lanes: &[0; 16],
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ok.status, VerificationStatus::Proven);
@@ -3727,10 +3753,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "imul_to_lea",
-            1,
-            &[0; 16],
-            FLAG_OF | FLAG_CF,
-            0,
+            VerifyLiveness {
+                live_gprs: 1,
+                live_simd_lanes: &[0; 16],
+                live_flags: FLAG_OF | FLAG_CF,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(bad.status, VerificationStatus::Counterexample);
@@ -3786,10 +3814,12 @@ mod tests {
             &repl,
             OptMode::Strict,
             "fma_contract",
-            0,
-            &live_simd,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(strict.status, VerificationStatus::Counterexample);
@@ -3799,10 +3829,12 @@ mod tests {
             &repl_dst0,
             OptMode::Contract,
             "fma_contract",
-            0,
-            &live_simd,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_simd,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(contract.status, VerificationStatus::Proven);
@@ -3826,10 +3858,12 @@ mod tests {
             &bad_16,
             OptMode::Strict,
             "zeroing",
-            1,
-            &[0; 16],
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 1,
+                live_simd_lanes: &[0; 16],
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(bad.status, VerificationStatus::Counterexample);
@@ -3839,10 +3873,12 @@ mod tests {
             &good_32,
             OptMode::Strict,
             "zeroing",
-            1,
-            &[0; 16],
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 1,
+                live_simd_lanes: &[0; 16],
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(good.status, VerificationStatus::Proven);
@@ -3853,10 +3889,12 @@ mod tests {
             &good_32,
             OptMode::Strict,
             "zeroing",
-            1,
-            &[0; 16],
-            FLAG_CF,
-            0,
+            VerifyLiveness {
+                live_gprs: 1,
+                live_simd_lanes: &[0; 16],
+                live_flags: FLAG_CF,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(bad_flags.status, VerificationStatus::Counterexample);
@@ -3878,11 +3916,13 @@ mod tests {
                 &repl_and,
                 OptMode::Strict,
                 "redundant_test",
-                1,
-                &[0; 16],
-                FLAGS_STATUS_ALL,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAGS_STATUS_ALL,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -3902,11 +3942,13 @@ mod tests {
                 &repl_add,
                 OptMode::Strict,
                 "redundant_test",
-                1,
-                &[0; 16],
-                FLAG_SF | FLAG_ZF | FLAG_PF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_SF | FLAG_ZF | FLAG_PF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -3917,11 +3959,13 @@ mod tests {
                 &repl_add,
                 OptMode::Strict,
                 "redundant_test",
-                1,
-                &[0; 16],
-                FLAG_CF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_CF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -3970,11 +4014,13 @@ mod tests {
                 &repl_full,
                 OptMode::Strict,
                 "vhadd_rewrite",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4011,11 +4057,13 @@ mod tests {
                 &repl_dot,
                 OptMode::Strict,
                 "vhadd_dot",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4027,11 +4075,13 @@ mod tests {
                 &repl_dot,
                 OptMode::Strict,
                 "vhadd_dot",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -4050,11 +4100,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "vzeroupper_elim",
-                0,
-                &live_simd,
-                0,
-                1,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 1,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4065,11 +4117,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "vzeroupper_elim",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -4099,11 +4153,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "rdata_zero_idiom",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Unsupported
@@ -4114,11 +4170,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "rdata_zero_idiom",
-                0,
-                &live_simd,
-                0,
-                0,
-                true
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                true,
             )
             .status,
             VerificationStatus::Proven
@@ -4151,11 +4209,13 @@ mod tests {
                 &shdup_xmm,
                 OptMode::Strict,
                 "vmovshdup_xmm",
-                0,
-                &live_all,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_all,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4176,11 +4236,13 @@ mod tests {
                 &shdup_xmm,
                 OptMode::Strict,
                 "vmovshdup_xmm_bad",
-                0,
-                &live_all,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_all,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -4207,11 +4269,13 @@ mod tests {
                 &shdup_ymm,
                 OptMode::Strict,
                 "vmovshdup_ymm",
-                0,
-                &live_all,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_all,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4248,11 +4312,13 @@ mod tests {
                 &repl_dot,
                 OptMode::Strict,
                 "vhadd_dot_shdup",
-                0,
-                &live_lane0,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_lane0,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4273,11 +4339,13 @@ mod tests {
                 &shdup_xmm,
                 OptMode::Strict,
                 "vmovshdup_upper_zero",
-                0,
-                &live_upper,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_upper,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -4312,11 +4380,13 @@ mod tests {
                 &hlps,
                 OptMode::Strict,
                 "vmovhlps_exact",
-                0,
-                &live_all,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_all,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -4337,11 +4407,13 @@ mod tests {
                 &hlps,
                 OptMode::Strict,
                 "vmovhlps_swapped",
-                0,
-                &live_all,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_all,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -4360,10 +4432,12 @@ mod tests {
             &bad_hlps,
             OptMode::Strict,
             "vmovhlps_order",
-            0,
-            &live_all,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_all,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ce.status, VerificationStatus::Counterexample);
@@ -4391,14 +4465,37 @@ mod tests {
                      live: &[u8; 16],
                      rule: &str,
                      expect_contract: VerificationStatus| {
-            let strict = verify_candidate(orig, repl, OptMode::Strict, rule, 0, live, 0, 0, false);
+            let strict = verify_candidate(
+                orig,
+                repl,
+                OptMode::Strict,
+                rule,
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: live,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
+            );
             assert_eq!(
                 strict.status,
                 VerificationStatus::Counterexample,
                 "{rule} must be rejected in Strict mode"
             );
-            let contract =
-                verify_candidate(orig, repl, OptMode::Contract, rule, 0, live, 0, 0, false);
+            let contract = verify_candidate(
+                orig,
+                repl,
+                OptMode::Contract,
+                rule,
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: live,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
+            );
             assert_eq!(
                 contract.status, expect_contract,
                 "{rule} Contract status mismatch: {:?}",
@@ -5183,11 +5280,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "mov_shl_add_to_lea",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5200,11 +5299,13 @@ mod tests {
                     &repl,
                     OptMode::Strict,
                     "mov_shl_add_to_lea_live_flag",
-                    1,
-                    &[0; 16],
-                    flag,
-                    0,
-                    false
+                    VerifyLiveness {
+                        live_gprs: 1,
+                        live_simd_lanes: &[0; 16],
+                        live_flags: flag,
+                        orig_upper_known_zero: 0,
+                    },
+                    false,
                 )
                 .status,
                 VerificationStatus::Counterexample
@@ -5222,11 +5323,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "neg_sub_vs_lea",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5242,11 +5345,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "neg_wrong_base_vs_lea",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5345,11 +5450,13 @@ mod tests {
                 &repl_same,
                 OptMode::Contract,
                 "fma_rip_rel_same_target",
-                0,
-                &live_ymm,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_ymm,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5377,11 +5484,13 @@ mod tests {
                 &repl_diff,
                 OptMode::Contract,
                 "fma_rip_rel_diff_target",
-                0,
-                &live_ymm,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_ymm,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5409,11 +5518,13 @@ mod tests {
                 &lea_repl,
                 OptMode::Strict,
                 "lea_rip_rel_same_target",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5444,11 +5555,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "lea_add_fold",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5460,11 +5573,13 @@ mod tests {
                 &repl,
                 OptMode::Strict,
                 "lea_add_fold_live_flags",
-                1,
-                &[0; 16],
-                FLAG_CF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_CF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5482,11 +5597,13 @@ mod tests {
                 &bad,
                 OptMode::Strict,
                 "lea_add_fold_bad",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5507,11 +5624,13 @@ mod tests {
                 &[],
                 OptMode::Strict,
                 "lea_add_cancel",
-                1,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5531,11 +5650,13 @@ mod tests {
                 &repl_inc,
                 OptMode::Strict,
                 "redundant_test_after_inc",
-                1,
-                &[0; 16],
-                FLAG_ZF | FLAG_SF | FLAG_PF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_ZF | FLAG_SF | FLAG_PF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5547,11 +5668,13 @@ mod tests {
                     &repl_inc,
                     OptMode::Strict,
                     "redundant_test_after_inc_bad_flag",
-                    1,
-                    &[0; 16],
-                    f,
-                    0,
-                    false
+                    VerifyLiveness {
+                        live_gprs: 1,
+                        live_simd_lanes: &[0; 16],
+                        live_flags: f,
+                        orig_upper_known_zero: 0,
+                    },
+                    false,
                 )
                 .status,
                 VerificationStatus::Counterexample
@@ -5569,11 +5692,13 @@ mod tests {
                 &repl_dec,
                 OptMode::Strict,
                 "redundant_test_after_dec",
-                1,
-                &[0; 16],
-                FLAG_ZF | FLAG_SF | FLAG_PF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_ZF | FLAG_SF | FLAG_PF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5587,11 +5712,13 @@ mod tests {
                 &repl_inc,
                 OptMode::Strict,
                 "add1_vs_inc_live_cf",
-                1,
-                &[0; 16],
-                FLAG_CF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_CF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5602,11 +5729,13 @@ mod tests {
                 &repl_inc,
                 OptMode::Strict,
                 "add1_vs_inc_dead_cf",
-                1,
-                &[0; 16],
-                FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_OF | FLAG_AF,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_OF | FLAG_AF,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5649,11 +5778,13 @@ mod tests {
                 &repl_ss,
                 OptMode::Strict,
                 "mem_fold_vmovss",
-                0,
-                &live_ymm,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_ymm,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5688,11 +5819,13 @@ mod tests {
                 &repl_sd,
                 OptMode::Strict,
                 "mem_fold_vmovsd",
-                0,
-                &live_ymm,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_ymm,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5728,10 +5861,12 @@ mod tests {
             &bad_rr_ss,
             OptMode::Strict,
             "vmovss_reg_swap",
-            0,
-            &live_xmm,
-            0,
-            0,
+            VerifyLiveness {
+                live_gprs: 0,
+                live_simd_lanes: &live_xmm,
+                live_flags: 0,
+                orig_upper_known_zero: 0,
+            },
             false,
         );
         assert_eq!(ce.status, VerificationStatus::Counterexample);
@@ -5761,11 +5896,13 @@ mod tests {
                 &repl_dead,
                 OptMode::Strict,
                 "dead_stack_store",
-                0,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5787,11 +5924,13 @@ mod tests {
                 &repl_disjoint,
                 OptMode::Strict,
                 "dead_stack_store_disjoint_load",
-                1u16 << Register::RCX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RCX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -5823,11 +5962,13 @@ mod tests {
                 &repl_alias,
                 OptMode::Strict,
                 "dead_stack_store_may_alias",
-                1u16 << Register::RCX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RCX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5846,11 +5987,13 @@ mod tests {
                 &repl_partial,
                 OptMode::Strict,
                 "dead_stack_store_partial",
-                0,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5872,11 +6015,13 @@ mod tests {
                 &repl_same_load,
                 OptMode::Strict,
                 "dead_stack_store_observed_load",
-                1u16 << Register::RCX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RCX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -5959,10 +6104,12 @@ mod tests {
                 std::slice::from_ref(insn),
                 OptMode::Strict,
                 "oob_reg_guard",
-                1,
-                &[LANE_LOW_128; 16],
-                0,
-                0,
+                VerifyLiveness {
+                    live_gprs: 1,
+                    live_simd_lanes: &[LANE_LOW_128; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
                 false,
             );
             assert_eq!(
@@ -6086,11 +6233,13 @@ mod tests {
                 &repl_ymm,
                 OptMode::Strict,
                 "redundant_load_store_ymm",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6112,11 +6261,13 @@ mod tests {
                 &repl_gpr,
                 OptMode::Strict,
                 "redundant_load_store_gpr",
-                1u16 << Register::RAX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RAX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6135,11 +6286,13 @@ mod tests {
                 &repl_gpr32,
                 OptMode::Strict,
                 "redundant_load_store_gpr32",
-                1u16 << Register::RAX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RAX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6160,11 +6313,13 @@ mod tests {
                 &repl_narrow,
                 OptMode::Strict,
                 "redundant_load_store_ymm_to_xmm",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6186,11 +6341,13 @@ mod tests {
                 &repl_sls,
                 OptMode::Strict,
                 "redundant_sls_ymm",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6224,11 +6381,13 @@ mod tests {
                 &repl_mod_reg,
                 OptMode::Strict,
                 "neg_ctrl_mod_reg",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6251,11 +6410,13 @@ mod tests {
                 &repl_overlap,
                 OptMode::Strict,
                 "neg_ctrl_overlap_mem",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6287,11 +6448,13 @@ mod tests {
                 &repl_alias,
                 OptMode::Strict,
                 "neg_ctrl_unknown_alias",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6312,11 +6475,13 @@ mod tests {
                 &repl_wider,
                 OptMode::Strict,
                 "neg_ctrl_wider_store",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6335,11 +6500,13 @@ mod tests {
                 &repl_gpr_wider,
                 OptMode::Strict,
                 "neg_ctrl_gpr_wider_store",
-                1u16 << Register::RAX.number(),
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RAX.number(),
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6361,11 +6528,13 @@ mod tests {
                 &repl_seg,
                 OptMode::Strict,
                 "neg_ctrl_segment_mismatch",
-                0,
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6387,11 +6556,13 @@ mod tests {
                 &repl_rsp_mod,
                 OptMode::Strict,
                 "neg_ctrl_rsp_modified",
-                1u16 << Register::RSP.number(),
-                &live_simd,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 1u16 << Register::RSP.number(),
+                    live_simd_lanes: &live_simd,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6467,11 +6638,13 @@ mod tests {
                 &repl_fma,
                 OptMode::Contract,
                 "interleaved_fma_contract",
-                0,
-                &live_fma,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_fma,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6482,11 +6655,13 @@ mod tests {
                 &repl_fma,
                 OptMode::Strict,
                 "interleaved_fma_strict",
-                0,
-                &live_fma,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_fma,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6499,11 +6674,13 @@ mod tests {
                 &repl_fma,
                 OptMode::Contract,
                 "interleaved_fma_live_tmp",
-                0,
-                &live_fma,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_fma,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6567,11 +6744,13 @@ mod tests {
                 &repl_dual_chain,
                 OptMode::Contract,
                 "dual_interleaved_fma_contract",
-                0,
-                &live_y1_only,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_y1_only,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6582,11 +6761,13 @@ mod tests {
                 &repl_dual_chain,
                 OptMode::Strict,
                 "dual_interleaved_fma_strict",
-                0,
-                &live_y1_only,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_y1_only,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6614,11 +6795,13 @@ mod tests {
                 &repl_dual_bad,
                 OptMode::Contract,
                 "dual_interleaved_fma_bad",
-                0,
-                &live_y1_only,
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: 0,
+                    live_simd_lanes: &live_y1_only,
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample
@@ -6648,11 +6831,13 @@ mod tests {
                 &repl_lea,
                 OptMode::Strict,
                 "lea_copy_prop",
-                rax_bit,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: rax_bit,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Proven
@@ -6663,11 +6848,13 @@ mod tests {
                 &repl_lea,
                 OptMode::Strict,
                 "lea_copy_prop_live_r11",
-                rax_bit | r11_bit,
-                &[0; 16],
-                0,
-                0,
-                false
+                VerifyLiveness {
+                    live_gprs: rax_bit | r11_bit,
+                    live_simd_lanes: &[0; 16],
+                    live_flags: 0,
+                    orig_upper_known_zero: 0,
+                },
+                false,
             )
             .status,
             VerificationStatus::Counterexample

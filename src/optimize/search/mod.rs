@@ -28,7 +28,7 @@ use crate::optimize::model::{
 };
 use crate::optimize::passes::PassContext;
 use crate::optimize::rewrite::{encode_instructions, relocate_rip_relative};
-use crate::optimize::verify::verify_candidate;
+use crate::optimize::verify::{VerifyLiveness, verify_candidate};
 
 /// Fixed seed for deterministic tie-breaking and search ordering.
 const SEARCH_SEED: u64 = 0x50FE_0B71_2026_0001;
@@ -235,10 +235,12 @@ pub fn run(
                                     &reloc,
                                     ctx.mode,
                                     &rule_id,
-                                    live_gprs,
-                                    &live_after.simd,
-                                    live_after.flags,
-                                    upper_zero,
+                                    VerifyLiveness {
+                                        live_gprs,
+                                        live_simd_lanes: &live_after.simd,
+                                        live_flags: live_after.flags,
+                                        orig_upper_known_zero: upper_zero,
+                                    },
                                     all_rip_zero,
                                 );
                                 if proof.status == VerificationStatus::Proven {

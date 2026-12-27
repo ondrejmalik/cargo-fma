@@ -18,7 +18,7 @@ use crate::optimize::analysis::{
 use crate::optimize::cost::{compare_sequences, zen2_profitable};
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
 use crate::optimize::rewrite::encode_instructions;
-use crate::optimize::verify::verify_candidate;
+use crate::optimize::verify::{VerifyLiveness, verify_candidate};
 
 use super::PassContext;
 
@@ -93,10 +93,12 @@ pub fn run(
                 &repl_decoded,
                 ctx.mode,
                 "redundant-test-elim",
-                live_gprs,
-                &live_after[i + 1].simd,
-                live_flags_after,
-                upper_zero_before[i],
+                VerifyLiveness {
+                    live_gprs,
+                    live_simd_lanes: &live_after[i + 1].simd,
+                    live_flags: live_flags_after,
+                    orig_upper_known_zero: upper_zero_before[i],
+                },
                 false,
             );
             if proof.status != VerificationStatus::Proven {

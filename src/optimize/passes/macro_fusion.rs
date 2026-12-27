@@ -18,7 +18,7 @@ use crate::optimize::analysis::{
 use crate::optimize::cost::compare_sequences;
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
 use crate::optimize::rewrite::{encode_instructions, relocate_rip_relative};
-use crate::optimize::verify::verify_candidate;
+use crate::optimize::verify::{VerifyLiveness, verify_candidate};
 
 use super::PassContext;
 
@@ -120,10 +120,12 @@ pub fn run(
                 &repl_decoded,
                 ctx.mode,
                 "macro-fusion-reorder",
-                live_gprs,
-                &live_after[j].simd,
-                live_after[j].flags | jcc.flags_read,
-                upper_zero_before[i],
+                VerifyLiveness {
+                    live_gprs,
+                    live_simd_lanes: &live_after[j].simd,
+                    live_flags: live_after[j].flags | jcc.flags_read,
+                    orig_upper_known_zero: upper_zero_before[i],
+                },
                 false,
             );
             if proof.status != VerificationStatus::Proven {

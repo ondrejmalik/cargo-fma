@@ -2,4 +2,4 @@
 
 pub mod symbolic;
 
-pub use symbolic::verify_candidate;
+pub use symbolic::{VerifyLiveness, verify_candidate};

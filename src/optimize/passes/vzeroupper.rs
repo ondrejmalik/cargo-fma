@@ -13,7 +13,7 @@ use crate::optimize::cost::{compare_sequences, zen2_profitable};
 use crate::optimize::model::{Candidate, ExclusionReason, PassId, VerificationStatus};
 use crate::optimize::rewrite::encode_instructions;
 use crate::optimize::rewrite::encoder::format_disassembly;
-use crate::optimize::verify::verify_candidate;
+use crate::optimize::verify::{VerifyLiveness, verify_candidate};
 
 use super::PassContext;
 
@@ -109,10 +109,12 @@ pub fn run(
                 &repl,
                 ctx.mode,
                 rule_id,
-                live_gprs,
-                &live_simd,
-                live_flags,
-                upper_zero_mask,
+                VerifyLiveness {
+                    live_gprs,
+                    live_simd_lanes: &live_simd,
+                    live_flags,
+                    orig_upper_known_zero: upper_zero_mask,
+                },
                 false,
             );
             if proof.status != VerificationStatus::Proven {
