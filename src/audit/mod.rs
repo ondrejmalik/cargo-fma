@@ -7,6 +7,7 @@ mod mca;
     reason = "Later audit stages consume the remaining shared model"
 )]
 mod model;
+pub(crate) mod optimize;
 pub(crate) mod presentation;
 mod render;
 mod symbols;

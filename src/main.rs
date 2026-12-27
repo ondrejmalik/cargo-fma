@@ -18,6 +18,7 @@ SUBCOMMANDS:
     nuclear    Method 2b: Fat-LTO + inject LLVM IR `reassoc contract` on all FP ops & relink
     audit      Disassemble a binary/object and report SSE, VEX 128/256, EVEX/AVX-512, and FMA3
                Run cargo fma audit --help for audit options.
+    optimize   Analyze packed integer copy elimination. Run cargo fma optimize --help.
     completions bash|powershell
                Emit shell completion definitions for cargo-fma and cargo fma.
 
@@ -244,6 +245,7 @@ fn complete_arguments(args: &[String]) -> Result<(), String> {
         let prefix = args.first().map_or("", String::as_str);
         [
             "audit",
+            "optimize",
             "fast",
             "contract",
             "nuclear",
@@ -549,6 +551,7 @@ fn main() -> ExitCode {
         Some(("nuclear", rest)) => run_build(BuildMode::Nuclear, rest),
         Some(("completions", rest)) => emit_completions(rest),
         Some(("__complete", rest)) => complete_arguments(rest),
+        Some(("optimize", rest)) => audit::optimize::run_cli(rest),
         Some(("audit", rest)) => {
             if rest
                 .iter()
