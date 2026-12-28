@@ -751,6 +751,31 @@ mod tests {
     }
 
     #[test]
+    fn folds_sse_pair_before_indirect_call_and_tail_exit() {
+        let seq = [
+            Instruction::with2(Code::Movaps_xmm_xmmm128, Register::XMM6, Register::XMM1).unwrap(),
+            Instruction::with2(Code::Addps_xmm_xmmm128, Register::XMM6, Register::XMM2).unwrap(),
+            Instruction::with1(Code::Call_rm64, Register::RAX).unwrap(),
+            Instruction::with1(Code::Jmp_rm64, Register::RCX).unwrap(),
+        ];
+        let (image, span, _, _, _, _, wt) = build_fixture(&seq, CallAbi::Win64, BTreeSet::new());
+        let ctx = PassContext {
+            image: &image,
+            targets: &wt,
+            mode: OptMode::Contract,
+            budget_ms: None,
+            next_id: &AtomicU64::new(1),
+        };
+        let result =
+            super::super::run_function_passes_with_stats(&ctx, &[PassId::SseToVex], &span).unwrap();
+        assert_eq!(result.report.candidates.len(), 1);
+        assert_eq!(
+            result.report.candidates[0].proof.as_ref().unwrap().status,
+            VerificationStatus::Proven
+        );
+    }
+
+    #[test]
     fn rejects_upper_lane_live_for_sse_to_vex() {
         // YMM0 upper lanes are read by vaddps ymm3, ymm0, ymm4 right after the SSE op.
         let seq = [

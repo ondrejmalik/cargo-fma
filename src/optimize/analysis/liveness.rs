@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::model::CallAbi;
+use crate::audit::model::{BinaryFormat, CallAbi};
 
 use super::cfg::FunctionCfg;
 use super::dependencies::{
@@ -244,14 +244,47 @@ pub fn upper_known_zero_in_table(table: &LaneStateTable, reg_idx: u8) -> bool {
     table[idx][3] == LaneState::KnownZero && table[idx][4] == LaneState::KnownZero
 }
 
-/// Analyze backward liveness and forward SIMD lane state across a function CFG.
+/// Most unit fixtures model PE64 code without building a LoadedImage.
+#[cfg(test)]
 pub fn analyze_function_liveness(
     cfg: &FunctionCfg,
     insns: &[MachineInsn],
     abi: CallAbi,
 ) -> FunctionLiveness {
+    analyze_image_liveness(cfg, insns, abi, BinaryFormat::Pe64)
+}
+
+fn uses_wide_state(insn: &MachineInsn) -> bool {
+    // iced reports the implicit high-bit clear of a VEX.128 destination as a
+    // full-register write. Only the explicit XMM result carries data there.
+    let wide = |reg: Register| reg.is_ymm() || reg.is_zmm();
+    insn.instr.is_invalid()
+        || insn.instr.is_save_restore_instruction()
+        || insn.all_reads().any(|r| wide(r.reg))
+        || insn.explicit_writes.iter().any(|w| wide(w.reg))
+        || (!matches!(insn.simd_lane_behavior, SimdLaneBehavior::ZeroUpper { .. })
+            && insn.implicit_writes.iter().any(|w| wide(w.reg)))
+}
+
+/// Analyze backward liveness and forward SIMD lane state across a function CFG.
+pub fn analyze_image_liveness(
+    cfg: &FunctionCfg,
+    insns: &[MachineInsn],
+    abi: CallAbi,
+    format: BinaryFormat,
+) -> FunctionLiveness {
     let num_blocks = cfg.blocks.len();
     let mut blocks = vec![BlockLiveness::default(); num_blocks];
+
+    // Win64 returns and call arguments already generate only low-128 uses.
+    // Indirect calls, jump tables and tail exits also feed the unknown-edge
+    // seed into the CFG. If no instruction anywhere in the function observes
+    // wide state, that seed is the only remaining source of upper liveness.
+    // Volatility makes those bits dead, never known zero.
+    let mut unknown_exit = RegState::all_live();
+    if format == BinaryFormat::Pe64 && abi == CallAbi::Win64 && !insns.iter().any(uses_wide_state) {
+        unknown_exit.simd.fill(LANE_LOW_128);
+    }
 
     // --- Pass 1: Backward liveness fixed point ---
     // Cover ALL blocks (not just `rpo()`) so unreachable / jump-table target blocks
@@ -275,7 +308,7 @@ pub fn analyze_function_liveness(
         if block.is_return {
             blocks[block.id].live_out = abi_return_live_out(abi);
         } else if block.succs.is_empty() || block.has_unknown_cf {
-            blocks[block.id].live_out = RegState::all_live();
+            blocks[block.id].live_out = unknown_exit.clone();
         }
     }
 
@@ -292,9 +325,7 @@ pub fn analyze_function_liveness(
             let mut out = if block.is_return {
                 abi_return_live_out(abi)
             } else if block.succs.is_empty() {
-                // Treat dead-end non-return blocks (including unreachable/jump-table
-                // or unknown-CF exits) conservatively as all-live.
-                RegState::all_live()
+                unknown_exit.clone()
             } else {
                 RegState::empty()
             };
@@ -303,7 +334,7 @@ pub fn analyze_function_liveness(
                 out.merge_from(&blocks[succ].live_in);
             }
             if block.has_unknown_cf && !block.is_return {
-                out.merge_from(&RegState::all_live());
+                out.merge_from(&unknown_exit);
             }
 
             let mut cur = out.clone();
@@ -833,6 +864,65 @@ mod tests {
         let after_add = live.live_after_insn(&cfg, &insns, 0, 0);
         assert!(after_add.is_flag_live(EFLAGS_ZF));
         assert!(!after_add.is_flag_live(EFLAGS_CF));
+    }
+
+    #[test]
+    fn pe64_narrow_calls_and_tail_exit_keep_only_low_simd_live() {
+        let code = [
+            0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+            0xff, 0xd0, // call rax (unknown edge, with fallthrough)
+            0xeb, 0x00, // jmp next block
+            0xe8, 0, 0, 0, 0, // call next
+            0xff, 0xe1, // jmp rcx (tail exit)
+        ];
+        let (cfg, insns, live) = analyze(&code, CallAbi::Win64);
+        assert_eq!(cfg.blocks.len(), 2);
+        for (block, facts) in cfg.blocks.iter().zip(&live.blocks) {
+            assert_eq!(facts.live_in.simd, [LANE_LOW_128; NUM_SIMD]);
+            assert_eq!(facts.live_out.simd, [LANE_LOW_128; NUM_SIMD]);
+            assert_eq!(facts.live_out.gprs, RegState::all_live().gprs);
+            assert_eq!(facts.live_out.flags, EFLAGS_ARITH_MASK);
+            for i in block.insn_range.clone() {
+                let after = live.live_after_insn(&cfg, &insns, block.id, i);
+                assert_eq!(after.simd, [LANE_LOW_128; NUM_SIMD]);
+                assert_eq!(
+                    live.upper_known_zero_before_insn(&cfg, &insns, block.id, i),
+                    0
+                );
+            }
+        }
+
+        for (abi, format) in [
+            (CallAbi::Win64, BinaryFormat::Coff),
+            (CallAbi::SysV, BinaryFormat::Elf),
+            (CallAbi::Unknown, BinaryFormat::Pe64),
+        ] {
+            let other = analyze_image_liveness(&cfg, &insns, abi, format);
+            assert!(other.blocks[0].live_in.is_upper_lanes_live(0));
+        }
+    }
+
+    #[test]
+    fn wide_or_undecodable_state_anywhere_keeps_conservative_exits() {
+        for suffix in [
+            &[0xc5, 0xfc, 0x11, 0x01][..],         // vmovups [rcx], ymm0
+            &[0xc5, 0xfc, 0x10, 0x01],             // vmovups ymm0, [rcx]
+            &[0x62, 0xf1, 0x7c, 0x48, 0x11, 0x01], // vmovups [rcx], zmm0
+            &[0x0f, 0xae, 0x21],                   // xsave [rcx]
+            &[0x0f],                               // truncated opcode
+        ] {
+            let mut code = vec![0xff, 0xe0]; // jmp rax, disconnected suffix
+            code.extend_from_slice(suffix);
+            let (_, _, live) = analyze(&code, CallAbi::Win64);
+            assert_eq!(live.blocks[0].live_out, RegState::all_live(), "{suffix:x?}");
+        }
+    }
+
+    #[test]
+    fn vex128_implicit_clear_does_not_count_as_wide_data() {
+        // vaddps xmm0, xmm1, xmm2; jmp rax
+        let (_, _, live) = analyze(&[0xc5, 0xf0, 0x58, 0xc2, 0xff, 0xe0], CallAbi::Win64);
+        assert_eq!(live.blocks[0].live_out.simd, [LANE_LOW_128; NUM_SIMD]);
     }
 
     #[test]

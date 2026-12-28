@@ -12,8 +12,10 @@ pub use dependencies::{
     LANE_UPPER_ALL, MachineInsn, MemAccessDir, SimdLaneBehavior, gpr_info, rflags_bits_to_mask,
     vec_info,
 };
+#[cfg(test)]
+pub use liveness::analyze_function_liveness;
 pub use liveness::{
-    FunctionLiveness, NUM_GPRS, NUM_SIMD, RegState, StackSlotKey, analyze_function_liveness,
+    FunctionLiveness, NUM_GPRS, NUM_SIMD, RegState, StackSlotKey, analyze_image_liveness,
     upper_known_zero_in_table,
 };
 

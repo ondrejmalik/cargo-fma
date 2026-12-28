@@ -26,7 +26,7 @@ use iced_x86::{
 use crate::audit::model::{FunctionSpan, LoadedImage};
 use crate::optimize::analysis::{
     BlockDag, FunctionCfg, FunctionLiveness, MachineInsn, WholeImageTargets,
-    analyze_function_liveness, is_rdata_all_zero,
+    analyze_image_liveness, is_rdata_all_zero,
 };
 use crate::optimize::cost::compare_sequences;
 use crate::optimize::model::{
@@ -266,7 +266,8 @@ pub fn run_function_passes_with_stats(
     } else {
         vec![BlockDag::default(); block_insns.len()]
     };
-    let liveness: FunctionLiveness = analyze_function_liveness(&cfg, &all_machine, ctx.image.abi);
+    let liveness: FunctionLiveness =
+        analyze_image_liveness(&cfg, &all_machine, ctx.image.abi, ctx.image.format);
 
     let mut all_candidates = Vec::new();
     for &pass in enabled_passes {
